@@ -879,7 +879,7 @@ def cargar_configuracion_general():
         "escaner_ocr": "Sí", "escaner_idioma_ocr": "Automático", "escaner_optimizar": "Sí",
         "escaner_modo": "Automático (sin ventanas)", "escaner_carpeta": "",
         "orden_operativos": ["clientes", "ordenes_cliente", "cronograma", "ordenes", "proveedores", "flota", "choferes"],
-        "orden_finanzas": ["ventas", "compras", "libro_diario", "libro_mayor", "impuestos", "cobranza", "dashboard", "banco", "nomina"],
+        "orden_finanzas": ["ventas", "compras", "libro_diario", "libro_mayor", "impuestos", "cobranza", "dashboard", "banco", "cuentas", "nomina"],
         "orden_ajustes": ["configuracion", "usuarios", "bitacora"]
     }
     try:
@@ -1643,6 +1643,7 @@ class ControlGeneralEventos:
             "cobranza": "💰 Cálculo de Cobranza",
             "dashboard": "📈 Dashboard Gerencial",
             "banco": "🏦 Banco (Saldos y Conciliación)",
+            "cuentas": "📋 Cuentas por Cobrar / Pagar",
             "nomina": "🧾 Nómina y Asistencia",
             "configuracion": "⚙️ Configuración General",
             "usuarios": "🛠️ Configurar Usuarios",
@@ -1667,6 +1668,7 @@ class ControlGeneralEventos:
             "cobranza": self.abrir_modulo_cobranza,
             "dashboard": self.abrir_estadisticas_financiera,
             "banco": self.abrir_modulo_banco,
+            "cuentas": self.abrir_modulo_cuentas,
             "nomina": self.abrir_modulo_nomina,
             "configuracion": self.abrir_configuracion_general,
             "usuarios": self.abrir_gestion_usuarios,
@@ -2013,11 +2015,11 @@ class ControlGeneralEventos:
         fondo_seguro = c_fondo if str(c_fondo).startswith("#") else "#1a252c"
         
         orden_ops = config.get("orden_operativos", ["clientes", "ordenes_cliente", "cronograma", "ordenes", "proveedores", "flota", "choferes"])
-        orden_fin = config.get("orden_finanzas", ["ventas", "compras", "libro_diario", "libro_mayor", "impuestos", "cobranza", "dashboard", "banco"])
+        orden_fin = config.get("orden_finanzas", ["ventas", "compras", "libro_diario", "libro_mayor", "impuestos", "cobranza", "dashboard", "banco", "cuentas"])
         orden_aju = config.get("orden_ajustes", ["configuracion", "usuarios", "bitacora"])
         # Los módulos Banco y Nómina siempre se ubican en Finanzas y Reportes
-        orden_ops = [m for m in orden_ops if m not in ("banco", "nomina")]
-        for modulo_fin in ("banco", "nomina"):
+        orden_ops = [m for m in orden_ops if m not in ("banco", "nomina", "cuentas")]
+        for modulo_fin in ("banco", "nomina", "cuentas"):
             if modulo_fin not in orden_fin:
                 orden_fin.append(modulo_fin)
         todas = orden_ops + orden_fin + orden_aju
@@ -3509,6 +3511,14 @@ class ControlGeneralEventos:
             importlib.reload(modulo_banco)
             return modulo_banco.ModuloBancoApp(cuerpo, self.usuario_activo)
         self.abrir_ventana_modulo("banco", self._titulo_modulo("banco"), construir)
+
+    def abrir_modulo_cuentas(self):
+        if not self.tiene_permiso("banco"): return messagebox.showerror("Denegado", "No tiene permisos.")
+        def construir(cuerpo):
+            import modulo_cuentas
+            importlib.reload(modulo_cuentas)
+            return modulo_cuentas.ModuloCuentasApp(cuerpo, self.usuario_activo)
+        self.abrir_ventana_modulo("cuentas", self._titulo_modulo("cuentas"), construir)
 
     def abrir_modulo_nomina(self):
         if not self.tiene_permiso("nomina"): return messagebox.showerror("Denegado", "No tiene permisos.")
@@ -5026,14 +5036,14 @@ class ControlGeneralEventos:
             return lb
             
         default_ops = ["clientes", "ordenes_cliente", "cronograma", "ordenes", "proveedores", "flota", "choferes"]
-        default_fin = ["ventas", "compras", "libro_diario", "libro_mayor", "impuestos", "dashboard", "banco", "nomina"]
+        default_fin = ["ventas", "compras", "libro_diario", "libro_mayor", "impuestos", "dashboard", "banco", "cuentas", "nomina"]
         default_aju = ["configuracion", "usuarios", "bitacora"]
         ops = config_actual.get("orden_operativos", default_ops)
         fin = config_actual.get("orden_finanzas", default_fin)
         aju = config_actual.get("orden_ajustes", default_aju)
         # Los módulos Banco y Nómina siempre se ubican en Finanzas y Reportes
-        ops = [m for m in ops if m not in ("banco", "nomina")]
-        for modulo_fin in ("banco", "nomina"):
+        ops = [m for m in ops if m not in ("banco", "nomina", "cuentas")]
+        for modulo_fin in ("banco", "nomina", "cuentas"):
             if modulo_fin not in fin:
                 fin.append(modulo_fin)
         todas = ops + fin + aju
