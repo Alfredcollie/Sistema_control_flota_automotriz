@@ -450,40 +450,79 @@ def etiqueta_unidad(placa, marca, chofer=""):
 
 
 def refrescar_etiquetas_unidades(unidades):
-    """Reescribe el nombre de las unidades ya asignadas con el formato nuevo.
+    """Reescribe el nombre de las unidades con el chofer vigente de cada placa.
 
-    Usa el vehículo de la flota (id_vehiculo) y el chofer asignado a esa placa.
-    Las unidades sin vehículo de flota se quedan como están.
+    Usa ``id_vehiculo`` cuando existe. Para registros antiguos, donde
+    ``clientes_unidades.id_vehiculo`` quedó NULL, deduce la placa del texto
+    «PLACA — MARCA — CHOFER» y busca el vehículo por placa. Así un chofer
+    recién asignado en el módulo de Choferes aparece aunque la unidad se haya
+    guardado antes con el chofer anterior.
     """
-    ids = [u.get("id_vehiculo") for u in (unidades or []) if u.get("id_vehiculo")]
-    if not ids:
+    unidades = list(unidades or [])
+    if not unidades:
         return
+
+    ids = []
+    placas = set()
+    for u in unidades:
+        try:
+            idv = u.get("id_vehiculo")
+            if idv:
+                ids.append(int(idv))
+            else:
+                m = re.match(r"^\s*([A-Z0-9][A-Z0-9\-]{2,11})\s*[—–-]",
+                             str(u.get("unidad") or ""), re.IGNORECASE)
+                if m:
+                    placas.add(m.group(1).strip().upper())
+        except Exception:
+            continue
+
+    if not ids and not placas:
+        return
+
     conn = conectar_db(silencioso=True)
     if not conn:
         return
-    datos = {}
+    datos_por_id = {}
+    datos_por_placa = {}
     try:
         cursor = conn.cursor()
         cursor.execute("""
             SELECT id, COALESCE(placa, ''), COALESCE(marca, '')
-            FROM flota_vehiculos WHERE id = ANY(%s)
-        """, (ids,))
+            FROM flota_vehiculos
+            WHERE id = ANY(%s) OR UPPER(placa) = ANY(%s)
+        """, (ids or [0], list(placas) or [""]))
         for idv, placa, marca in cursor.fetchall():
-            datos[idv] = (str(placa or ""), str(marca or ""))
+            datos_por_id[int(idv)] = (int(idv), str(placa or ""), str(marca or ""))
+            if placa:
+                datos_por_placa[str(placa).strip().upper()] = (
+                    int(idv), str(placa or ""), str(marca or ""))
         cursor.close()
     except Exception as e:
         print("[Etiquetas de unidades]", e)
     finally:
         liberar_conexion(conn)
-    if not datos:
+    if not datos_por_id and not datos_por_placa:
         return
+
     choferes = choferes_por_placa_detalle()
     for u in unidades:
-        info = datos.get(u.get("id_vehiculo"))
+        info = None
+        try:
+            if u.get("id_vehiculo"):
+                info = datos_por_id.get(int(u.get("id_vehiculo")))
+            if info is None:
+                m = re.match(r"^\s*([A-Z0-9][A-Z0-9\-]{2,11})\s*[—–-]",
+                             str(u.get("unidad") or ""), re.IGNORECASE)
+                if m:
+                    info = datos_por_placa.get(m.group(1).strip().upper())
+        except Exception:
+            info = None
         if not info:
             continue
-        placa, marca = info
+        idv, placa, marca = info
         datos_chofer = choferes.get(placa.strip().upper()) or {}
+        u["id_vehiculo"] = idv
         u["_placa"] = placa
         u["_chofer"] = str(datos_chofer.get("nombres") or "")
         u["_chofer_estado"] = str(datos_chofer.get("estado") or "")
@@ -2702,8 +2741,10 @@ class CalculoCobranzaApp:
             pd = self._leer_float(u["precio_domingo"], "Precio Domingo")
             pf = self._leer_float(u["precio_feriado"], "Precio Feriado")
             horas_dia = self._leer_float(u["horas_dia"], "Horas al día")
-            if horas_dia <= 0:
-                horas_dia = 24.0  # respaldo si no se definió jornada
+            # Si la unidad tiene 0 horas/día, NO se le inventa una jornada de 24 h:
+            # su base debe ser cero. Solo se cobran sus horas extras registradas.
+            if horas_dia < 0:
+                horas_dia = 0.0
             precio_cat = {"normal": pn, "domingo": pd, "feriado": pf, "festivo": pf}
 
             base_u = 0.0
@@ -3251,6 +3292,11 @@ class CalculoCobranzaApp:
                 return
             if not self.guardar_quincena():
                 return
+        else:
+            # 🖨️ Si se agregaron deducciones u horas extras y se pulsa PDF
+            #    sin guardar, el PDF saldría con la versión anterior.
+            if not self.guardar_quincena():
+                return
         try:
             ruta = self._generar_pdf_desde_registro(self.registro_editando)
         except Exception as e:
@@ -3604,6 +3650,70 @@ class CalculoCobranzaApp:
             y -= SALTO_TITULO
             c.setFont("Helvetica-Bold", 10)
             c.drawString(40, y, f"Total días: {len(detalle)}  |  Días Normales (Lun–Sáb): {c_lunvie}  |  Domingos: {c_dom}  |  Feriados: {c_fer}  |  Festivos: {c_fest}")
+
+            # 📅 Detalle día por día: el PDF debe mostrar TODOS los registros
+            # de la quincena, no solo el resumen. Se usa una tabla compacta
+            # en dos columnas para que no desplace el cuadro de cobro.
+            if detalle:
+                _dias_izq = list(detalle[:8])
+                _dias_der = list(detalle[8:])
+                _filas_dias = max(len(_dias_izq), len(_dias_der))
+                _alto_dias = 12.0 + _filas_dias * 9.5 + 5.0
+                if y - _alto_dias < 58.0:
+                    c.showPage()
+                    y = 750.0
+                    c.setFillColorRGB(0, 0, 0)
+                    c.setFont("Helvetica-Bold", 11)
+                    c.drawString(40, y, "DETALLE DE DÍAS DE LA QUINCENA")
+                    y -= 14.0
+                y -= 10.0
+                _anchos_dias = [62.0, 38.0, 112.0]
+                _xs_dias = [40.0, 302.0]
+                _nombres_dia = ("LUN", "MAR", "MIÉ", "JUE", "VIE", "SÁB", "DOM")
+                # Encabezados de ambas columnas
+                c.setFillColorRGB(0.9, 0.93, 0.97)
+                for _x in _xs_dias:
+                    c.rect(_x, y - 10.0, sum(_anchos_dias), 10.0, stroke=0, fill=1)
+                c.setFillColorRGB(0, 0, 0)
+                c.setFont("Helvetica-Bold", 6.6)
+                for _x in _xs_dias:
+                    c.drawCentredString(_x + _anchos_dias[0] / 2, y - 7.0, "FECHA")
+                    c.drawCentredString(_x + _anchos_dias[0] + _anchos_dias[1] / 2, y - 7.0, "DÍA")
+                    c.drawCentredString(_x + _anchos_dias[0] + _anchos_dias[1] + _anchos_dias[2] / 2,
+                                        y - 7.0, "TIPO")
+                y -= 10.0
+                c.setFont("Helvetica", 6.6)
+                for _i in range(_filas_dias):
+                    for _bloque, _x in ((_dias_izq, _xs_dias[0]), (_dias_der, _xs_dias[1])):
+                        if _i >= len(_bloque):
+                            continue
+                        _fecha_d, _cat_d, _nombre_d = _bloque[_i]
+                        _fecha_txt = fecha_para_pdf(_fecha_d)
+                        _dia_txt = ""
+                        try:
+                            _dia_txt = _nombres_dia[
+                                datetime.strptime(_fecha_txt, "%d/%m/%Y").weekday()]
+                        except Exception:
+                            pass
+                        _tipo_d = {"normal": "Normal", "domingo": "Domingo",
+                                   "feriado": "Feriado", "festivo": "Festivo"}.get(
+                                       str(_cat_d or "").lower(), str(_cat_d or "").title())
+                        if str(_cat_d or "").lower() in ("feriado", "festivo") and _nombre_d:
+                            _tipo_d += " · " + str(_nombre_d)
+                        c.setFillColorRGB(0, 0, 0)
+                        c.drawCentredString(_x + _anchos_dias[0] / 2, y - 6.5, _fecha_txt)
+                        c.drawCentredString(_x + _anchos_dias[0] + _anchos_dias[1] / 2,
+                                            y - 6.5, _dia_txt)
+                        c.drawString(_x + _anchos_dias[0] + _anchos_dias[1] + 3, y - 6.5,
+                                     _recortar_texto(c, _tipo_d, _anchos_dias[2] - 5,
+                                                     "Helvetica", 6.4))
+                    c.setStrokeColorRGB(0.88, 0.88, 0.88)
+                    c.setLineWidth(0.4)
+                    c.line(40, y - 9.0, 40 + sum(_anchos_dias) * 2 + 30, y - 9.0)
+                    y -= 9.5
+                c.setStrokeColorRGB(0, 0, 0)
+                c.setLineWidth(1)
+                y -= 4.0
         y -= SALTO_BLOQUE
 
         if viajes_pdf:
@@ -3699,7 +3809,7 @@ class CalculoCobranzaApp:
                 c.setFont("Helvetica", FUENTE_TABLA)
                 y -= ALTO_CAB
 
-            if y < 100:
+            if y - (ALTO_CAB + ALTO_FILA) < 58.0:
                 c.showPage()
                 y = 750.0
             _cabecera_filas()
@@ -3708,7 +3818,7 @@ class CalculoCobranzaApp:
                 (fecha_f, zona_f, dia_f, cant_f, precio_f, monto_f) = fila_f[:6]
                 espera_pct_f = float(fila_f[6]) if len(fila_f) > 6 and fila_f[6] else 0.0
                 espera_f = float(fila_f[7]) if len(fila_f) > 7 and fila_f[7] else 0.0
-                if y < 70:
+                if y - ALTO_FILA < 58.0:
                     c.showPage()
                     y = 750.0
                     _cabecera_filas()
@@ -3807,10 +3917,13 @@ class CalculoCobranzaApp:
                 c.setFont("Helvetica", FUENTE_UNIDADES)
                 y -= ALTO_CAB
 
+            if y - (ALTO_CAB + ALTO_FILA) < 58.0:
+                c.showPage()
+                y = 750.0
             _cabecera_unidades()
             for (uni, pn, pd, pf, hd, cn, cdom, cfer,
                  dn, dd, df, mn, md, mf, mded, sub) in unidades:
-                if y < 70:
+                if y - ALTO_FILA < 58.0:
                     c.showPage()
                     y = 750.0
                     _cabecera_unidades()
@@ -3887,7 +4000,7 @@ class CalculoCobranzaApp:
             total_asientos = 0.0
             for (plan_d, unidad_d, fecha_d, cat_d, horas_d, min_d, cant_d,
                  desde_d, hasta_d, precio_d, motivo_d, monto_d, tipo_d) in filas:
-                if y < 70:
+                if y - ALTO_FILA < 58.0:
                     c.showPage()
                     y = 750.0
                     _cabecera()
@@ -3952,6 +4065,24 @@ class CalculoCobranzaApp:
                         extras_pdf, "TOTAL HORAS EXTRAS", "+ ")
         _tabla_asientos("DETALLE DE HORAS DE FERIADO (YA INCLUIDAS EN EL PRECIO FERIADO)",
                         feriados_pdf, "TOTAL HORAS DE FERIADO", "= ")
+
+        # ---- Resumen de deducciones y horas extras ----
+        # Se imprime siempre, aunque sea S/ 0,00, para que el PDF deje claro
+        # qué se descontó y qué se agregó antes del total.
+        if y < 92.0:
+            c.showPage()
+            y = 750.0
+        c.setFont("Helvetica-Bold", 9)
+        c.setFillColorRGB(0.25, 0.25, 0.25)
+        c.drawString(40, y, "RESUMEN DE DEDUCCIONES Y HORAS EXTRAS")
+        c.setFont("Helvetica", 8.5)
+        c.drawString(40, y - 11.0,
+                     "Base: %s %s    ·    Deducciones: -%s %s    ·    Horas extras: +%s %s"
+                     % (simbolo, formatear_numero(round(float(m_base or 0), 2)),
+                        simbolo, formatear_numero(round(float(m_ded or 0), 2)),
+                        simbolo, formatear_numero(round(float(m_extras_pdf or 0), 2))))
+        c.setFillColorRGB(0, 0, 0)
+        y -= 22.0
 
         # ---- Total ----
         c.setFillColorRGB(0.9, 0.97, 0.93)
@@ -4510,6 +4641,9 @@ class CalculoCobranzaApp:
                         "ded": {"normal": [float(d_normal or 0), 0.0], "domingo": [float(d_dom or 0), 0.0],
                                 "feriado": [float(d_fer or 0), 0.0]},
                     })
+            # Nombre actual de la unidad: si el chofer cambió en el padrón,
+            # el registro histórico debe mostrar al chofer vigente.
+            refrescar_etiquetas_unidades(self.unidades)
             # Asientos con fecha de cada unidad: deducciones y horas extras
             ded_por_unidad = {}
             extras_por_unidad = {}
@@ -4954,7 +5088,10 @@ class DialogoUnidad(ctk.CTkToplevel):
             asientos = self._leer_asientos_filas(destino)
             precios = {"normal": self._leer_num(self.ent_pn, "Precio Día Normal"),
                        "domingo": self._leer_num(self.ent_pd, "Precio Domingo"),
-                       "feriado": self._leer_num(self.ent_pf, "Precio Feriado")}
+                       "feriado": self._leer_num(self.ent_pf, "Precio Feriado"),
+                       # El festivo usa el mismo precio feriado en este diálogo;
+                       # se incluye para que los asientos festivos no rompan la ventana.
+                       "festivo": self._leer_num(self.ent_pf, "Precio Feriado")}
         except Exception:
             return
         agrupado = ded_agrupada_desde_asientos(asientos)
