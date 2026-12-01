@@ -252,15 +252,6 @@
   "estado": "conciliado"
  },
  {
-  "id": 1087,
-  "banco": "BCP",
-  "cuenta": "1937218112021",
-  "fecha": "2026-09-14",
-  "monto": 18845.7,
-  "descripcion": "TRAN.CTAS.TERC.BM BPI 111-023 133893 16:30 BMO724 2701",
-  "estado": "conciliado"
- },
- {
   "id": 1088,
   "banco": "BCP",
   "cuenta": "1937218112021",

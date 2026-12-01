@@ -4574,13 +4574,16 @@ class FacturasEmitidasTab:
             except Exception:
                 cobros = []
 
+            if cobros:
+                return messagebox.showwarning(
+                    "No se puede eliminar",
+                    "Esta factura tiene %d cobro(s) registrado(s).\n\n"
+                    "Elimine o reasigne esos cobros primero; si no, quedarían huérfanos "
+                    "y afectarían el saldo del Banco." % len(cobros),
+                    parent=v_edit)
+
             aviso = ("⚠️ ¿Desea eliminar completamente este registro?\n\n"
                      "Se borrará de la base de datos y el archivo físico asociado.")
-            if cobros:
-                total_cobrado = sum(float(cc[0] or 0) for cc in cobros)
-                aviso += (f"\n\n💰 También se eliminarán {len(cobros)} cobro(s) registrado(s) de esta "
-                          f"factura (total {formatear_moneda(total_cobrado)}) junto con sus comprobantes.\n"
-                          f"Si no se borraran, seguirían contando como ingreso en el saldo de bancos.")
             if messagebox.askyesno("Confirmar Eliminación", aviso, parent=v_edit):
                 try:
                     conn = conectar_db()
@@ -6788,6 +6791,11 @@ class CuentasPorCobrarTab:
                         return
                     conn = conectar_db(); cursor = conn.cursor()
                     cursor.execute("UPDATE pagos_clientes SET monto_pagado = %s, fecha_pago = %s, cuenta_destino = %s, numero_operacion = %s WHERE id = %s", (nuevo_monto, nueva_fecha, nueva_cuenta, ent_mod_oper.get().strip(), id_pago))
+                    # 🔄 Si se corrige el cobro, quitar el descarte y la conciliación
+                    #    anterior para que Banco lo vuelva a considerar con la fecha nueva.
+                    cursor.execute("DELETE FROM conciliacion_ignorados WHERE tabla='pagos_clientes' AND id_movimiento=%s", (id_pago,))
+                    cursor.execute("DELETE FROM conciliacion_bancaria WHERE origen='s:pagos_clientes' AND id_movimiento=%s", (id_pago,))
+                    cursor.execute("DELETE FROM conciliacion_rechazos WHERE tabla='pagos_clientes' AND id_asiento=%s", (id_pago,))
                     conn.commit(); liberar_conexion(conn)
                     cache_sistema.invalidar()
                     registrar_auditoria(self.app_padre.usuario_activo, "Cuentas por Cobrar", f"Modificó el cobro ID {id_pago} a {formatear_moneda(nuevo_monto)}")

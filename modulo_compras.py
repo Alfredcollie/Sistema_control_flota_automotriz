@@ -10489,6 +10489,27 @@ class FacturasRecibidasTab:
         """Elimina la factura (y sus pagos) previa confirmación."""
         if not id_factura:
             return
+        # 🛡️ No dejar pagos huérfanos si se elimina la factura.
+        try:
+            _c_p = conectar_db(silencioso=True)
+            if _c_p:
+                try:
+                    with _c_p.cursor() as _cp:
+                        _cp.execute("SELECT COUNT(*) FROM pagos_comprobantes WHERE id_factura = %s",
+                                    (id_factura,))
+                        _n_pagos = int(_cp.fetchone()[0] or 0)
+                finally:
+                    liberar_conexion(_c_p)
+            else:
+                _n_pagos = 0
+        except Exception:
+            _n_pagos = 0
+        if _n_pagos:
+            return messagebox.showwarning(
+                "No se puede eliminar",
+                "Esta factura tiene %d pago(s) registrado(s).\n\n"
+                "Elimine o reasigne esos pagos primero; si no, quedarían huérfanos "
+                "y afectarían el saldo del Banco." % _n_pagos)
         if not messagebox.askyesno("Borrar factura",
                                    "¿Eliminar la factura #%s y sus pagos?" % id_factura):
             return
@@ -11248,6 +11269,28 @@ COALESCE((SELECT SUM(p.monto_pagado) FROM pagos_comprobantes p WHERE p.id_factur
                           f"     {etiqueta_b} | {mov_banco[3]} | {formatear_moneda(mov_banco[4])}"
                           f"\n\nEl movimiento bancario y el pago se eliminarán también, "
                           f"para que los dos módulos queden sincronizados.")
+
+            # 🛡️ No permitir pagos huérfanos.
+            _n_pagos_edit = 0
+            try:
+                _c_p_edit = conectar_db(silencioso=True)
+                if _c_p_edit:
+                    try:
+                        with _c_p_edit.cursor() as _cp_edit:
+                            _cp_edit.execute("SELECT COUNT(*) FROM pagos_comprobantes WHERE id_factura = %s",
+                                             (id_doc,))
+                            _n_pagos_edit = int(_cp_edit.fetchone()[0] or 0)
+                    finally:
+                        liberar_conexion(_c_p_edit)
+            except Exception:
+                _n_pagos_edit = 0
+            if _n_pagos_edit:
+                return messagebox.showwarning(
+                    "No se puede eliminar",
+                    "Esta factura tiene %d pago(s) registrado(s).\n\n"
+                    "Elimine o reasigne esos pagos primero; si no, quedarían huérfanos "
+                    "y afectarían el saldo del Banco." % _n_pagos_edit,
+                    parent=v_edit)
 
             if messagebox.askyesno("Confirmar Eliminación", aviso, parent=v_edit):
                 try:
@@ -13585,6 +13628,10 @@ class CuentasPorPagarTab:
                         return
                     conn = conectar_db(); cursor = conn.cursor()
                     cursor.execute("UPDATE pagos_comprobantes SET monto_pagado = %s, fecha_pago = %s, cuenta_origen = %s, numero_operacion = %s, comision = %s WHERE id = %s", (monto_total, nueva_fecha, nueva_cuenta, nueva_oper, comision_nueva, id_pago))
+                    # 🔄 Al corregir el pago, quitar el descarte y la conciliación anterior.
+                    cursor.execute("DELETE FROM conciliacion_ignorados WHERE tabla='pagos_comprobantes' AND id_movimiento=%s", (id_pago,))
+                    cursor.execute("DELETE FROM conciliacion_bancaria WHERE origen='s:pagos_comprobantes' AND id_movimiento=%s", (id_pago,))
+                    cursor.execute("DELETE FROM conciliacion_rechazos WHERE tabla='pagos_comprobantes' AND id_asiento=%s", (id_pago,))
                     conn.commit(); liberar_conexion(conn)
                     cache_sistema.invalidar()
                     registrar_auditoria(self.app_padre.usuario_activo, "Cuentas por Pagar", f"Modificó el pago ID {id_pago} a {formatear_moneda(monto_total)} (comisión {formatear_moneda(comision_nueva)})")
