@@ -8009,6 +8009,24 @@ class FacturasRecibidasTab:
                     etiqueta = f"{principal} - {s}".strip()
                     if etiqueta and etiqueta not in base_cats:
                         base_cats.append(etiqueta)
+        # 🧾 Categorías ya usadas en facturas registradas: se mantienen en el
+        #    desplegable aunque no estén en la lista guardada.
+        try:
+            conn_cat = conectar_db(silencioso=True)
+            if conn_cat:
+                try:
+                    with conn_cat.cursor() as cur_cat:
+                        cur_cat.execute(
+                            "SELECT DISTINCT categoria FROM facturas_recibidas "
+                            "WHERE categoria IS NOT NULL AND TRIM(categoria) <> ''")
+                        for (cat_usada,) in cur_cat.fetchall():
+                            cat_usada = str(cat_usada or "").strip()
+                            if cat_usada and cat_usada not in base_cats:
+                                base_cats.append(cat_usada)
+                finally:
+                    liberar_conexion(conn_cat)
+        except Exception as e_cat:
+            print("Aviso - categorías usadas en facturas:", e_cat)
         if not base_cats:
             base_cats = ["Gastos Fijos - Alquiler"]
 
