@@ -48,7 +48,7 @@ jobs:
       run: python prueba_compatibilidad.py
 
     - name: Compilar con PyInstaller (Windows)
-      run: pyinstaller --noconfirm --windowed --name "ControlFlota" --icon "Ico_Collie_Software.ico" --add-data "web_app;web_app" --add-data "hoja_membretada.pdf;." --add-data "logo.png;." --add-data "Logo_Collie_Software.png;." --add-data "feriados_peru.json;." --add-data "manuales/INSTRUCTIVO_MODULO_NOMINA.pdf;." --add-binary "$env:RCLONE_BIN;." --collect-all customtkinter --collect-all keyring --collect-all segno --collect-all certifi --collect-all pymupdf --hidden-import keyring.backends.Windows --hidden-import escaner --hidden-import escaner_movil control_general.py
+      run: pyinstaller --noconfirm --windowed --name "ControlFlota" --icon "Ico_Collie_Software.ico" --add-data "web_app;web_app" --add-data "hoja_membretada.pdf;." --add-data "logo.png;." --add-data "Logo_Collie_Software.png;." --add-data "feriados_peru.json;." --add-data "manuales/INSTRUCTIVO_MODULO_NOMINA.pdf;." --add-binary "$env:RCLONE_BIN;." --collect-all customtkinter --collect-all keyring --collect-all segno --collect-all certifi --collect-all pymupdf --hidden-import keyring.backends.Windows --hidden-import escaner --hidden-import escaner_movil --hidden-import ia_gemini --collect-all google.genai control_general.py
 
     - name: Inyectar credenciales de Supabase (config_db.json)
       shell: pwsh
@@ -98,6 +98,7 @@ jobs:
       shell: pwsh
       env:
         CONFIG_LOCAL_JSON: ${{ secrets.CONFIG_LOCAL_JSON }}
+        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       run: |
         if ($env:CONFIG_LOCAL_JSON -and $env:CONFIG_LOCAL_JSON.Length -gt 10) {
           $env:CONFIG_LOCAL_JSON | Out-File -FilePath "config_local.json" -Encoding utf8
@@ -105,6 +106,20 @@ jobs:
           Copy-Item "config_local.ejemplo.json" "config_local.json" -Force
         } else {
           "{}" | Out-File -FilePath "config_local.json" -Encoding utf8
+        }
+        if ($env:GEMINI_API_KEY) {
+          try {
+            $cfg = Get-Content "config_local.json" -Raw | ConvertFrom-Json
+          } catch {
+            $cfg = [pscustomobject]@{}
+          }
+          if ($cfg.PSObject.Properties.Name -contains "gemini_api_key") {
+            $cfg.gemini_api_key = $env:GEMINI_API_KEY
+          } else {
+            $cfg | Add-Member -NotePropertyName gemini_api_key -NotePropertyValue $env:GEMINI_API_KEY
+          }
+          $cfg | ConvertTo-Json -Depth 20 | Out-File -FilePath "config_local.json" -Encoding utf8
+          Write-Host "GEMINI_API_KEY inyectada en config_local.json"
         }
 
     - name: Copiar config_local.json al build (Windows)
@@ -170,7 +185,7 @@ jobs:
       run: python prueba_compatibilidad.py
 
     - name: Compilar con PyInstaller (macOS)
-      run: pyinstaller --noconfirm --windowed --name "ControlFlota" --icon "Ico_Collie_Software.icns" --add-data "web_app:web_app" --add-data "hoja_membretada.pdf:." --add-data "logo.png:." --add-data "Logo_Collie_Software.png:." --add-data "feriados_peru.json:." --add-data "manuales/INSTRUCTIVO_MODULO_NOMINA.pdf:." --add-binary "${RCLONE_BIN}:." --collect-all customtkinter --collect-all keyring --collect-all segno --collect-all certifi --collect-all pymupdf --hidden-import keyring.backends.macOS --hidden-import escaner --hidden-import escaner_movil control_general.py --hidden-import Vision --hidden-import Quartz --hidden-import objc --hidden-import objc._objc
+      run: pyinstaller --noconfirm --windowed --name "ControlFlota" --icon "Ico_Collie_Software.icns" --add-data "web_app:web_app" --add-data "hoja_membretada.pdf:." --add-data "logo.png:." --add-data "Logo_Collie_Software.png:." --add-data "feriados_peru.json:." --add-data "manuales/INSTRUCTIVO_MODULO_NOMINA.pdf:." --add-binary "${RCLONE_BIN}:." --collect-all customtkinter --collect-all keyring --collect-all segno --collect-all certifi --collect-all pymupdf --hidden-import keyring.backends.macOS --hidden-import escaner --hidden-import escaner_movil --hidden-import ia_gemini --collect-all google.genai control_general.py --hidden-import Vision --hidden-import Quartz --hidden-import objc --hidden-import objc._objc
 
     - name: Inyectar credenciales de Supabase (config_db.json)
       run: |
@@ -206,6 +221,7 @@ jobs:
     - name: Crear config_local.json (secret o plantilla)
       env:
         CONFIG_LOCAL_JSON: ${{ secrets.CONFIG_LOCAL_JSON }}
+        GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       run: |
         if [ -n "$CONFIG_LOCAL_JSON" ]; then
           printf '%s' "$CONFIG_LOCAL_JSON" > config_local.json
@@ -213,6 +229,20 @@ jobs:
           cp config_local.ejemplo.json config_local.json
         else
           echo "{}" > config_local.json
+        fi
+        if [ -n "$GEMINI_API_KEY" ]; then
+          python - <<'PY'
+        import json, os
+        ruta = "config_local.json"
+        try:
+            with open(ruta, encoding="utf-8-sig") as f:
+                cfg = json.load(f)
+        except Exception:
+            cfg = {}
+        cfg["gemini_api_key"] = os.environ["GEMINI_API_KEY"]
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=4)
+        PY
         fi
 
     - name: Copiar config_local.json al build (macOS)
