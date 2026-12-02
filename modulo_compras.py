@@ -387,6 +387,33 @@ def _numero_peru(txt):
         return 0.0
 
 
+def _monto_pago_coherente(monto, saldo):
+    """Ajusta el importe leído por OCR al saldo real de la factura.
+
+    El OCR suele perder el punto decimal: un comprobante de S/ 300.00 se lee
+    como «30000». Si el importe leído es mayor que el saldo y al dividirlo
+    entre 100 coincide con el saldo, se usa el valor con decimales. Si aun
+    así sigue siendo mayor que la deuda, se propone el saldo (pago total).
+    """
+    try:
+        m = float(monto or 0)
+        s = float(saldo or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if m <= 0:
+        return 0.0
+    if s <= 0:
+        return m
+    tolerancia = max(0.05, round(s * 0.01, 2))
+    if m <= s + tolerancia:
+        return round(m, 2)
+    for _ in range(3):
+        if abs((m / 100.0) - s) <= tolerancia:
+            return round(m / 100.0, 2)
+        m /= 100.0
+    return round(s, 2)
+
+
 def monto_del_comprobante(texto):
     """💵 Importe leído de un comprobante (0.0 si no se encuentra).
 
@@ -2207,6 +2234,16 @@ def extraer_numero_operacion(texto):
                 # "2026" (un año del documento) no es un N° de operación
                 continue
             return candidato
+    # El OCR puede separar el número en grupos ("0516 6399"). Se unen los
+    # dígitos que vienen después del rótulo antes de rendirse.
+    m = re.search(
+        r"(?:OPERACI[OÓ]N|TRANSACCI[OÓ]N|REFERENCIA|COMPROBANTE)"
+        r"[^\d]{0,25}((?:\d[\d\s\-.]*){4,})", plano)
+    if m:
+        digitos = re.sub(r"\D", "", m.group(1))
+        if 5 <= len(digitos) <= 20:
+            return digitos
+
     # Último recurso: la secuencia más larga de 6 a 20 dígitos, siempre que el
     # comprobante parezca una transferencia/pago (no un RUC de 11).
     if re.search(r"TRANSFERENCIA|INTERBANCARI|OPERACI|CONSTANCIA|DEPOSITO|DEP\u00d3SITO|VOUCHER", plano):
@@ -2217,32 +2254,65 @@ def extraer_numero_operacion(texto):
 
 
 def numero_comprobante_desde_texto(texto):
-    """N° de documento (F001-123, E001-45...) leído del comprobante."""
-    texto = str(texto or "")
-    m = re.search(r"\b([EFB][0-9A-Z]{3})\s*[-:\u2013\u2014]?\s*(\d{1,8})", texto)
-    if m:
-        # Se conservan los ceros y se completa el correlativo a 8 dígitos
-        return normalizar_numero_comprobante(
-            f"{_serie_ocr_normalizada(m.group(1))}-{m.group(2)}")
-    # 🔎 El OCR confunde la letra inicial con un dígito ("F37B" -> "1376")
-    m = re.search(r"\b([0-9][0-9A-Z]{3})\s*[-\u2013\u2014]\s*(\d{5,8})\b", texto)
-    if m:
-        return normalizar_numero_comprobante(f"{m.group(1)}-{m.group(2)}")
-    m = re.search(r"([EFB][0-9A-Z]{3}\s*-\s*\d+)", texto)
-    if m:
-        return normalizar_numero_comprobante(m.group(1).replace(" ", ""))
-    # 🔎 El OCR a veces omite la letra de la serie: "003-00095752" -> "F003-00095752".
-    m = re.search(r"\b(\d{3})\s*[-\u2013\u2014]\s*(\d{7,8})\b", texto)
-    if m:
-        _mayus = texto.upper()
-        if "HONORARIO" in _mayus or "RECIBO POR HONORARIO" in _mayus:
-            _letra = "E"
-        elif "BOLETA" in _mayus and "FACTURA" not in _mayus:
-            _letra = "B"
-        else:
-            _letra = "F"
-        return normalizar_numero_comprobante("%s%s-%s" % (_letra, m.group(1), m.group(2)))
-    return ""
+    """N° de documento (F001-123, E001-45...) leído del comprobante.
+
+    Se prioriza el código de barras / representación impresa, que suele traer
+    la serie y el correlativo juntos (F21600003359 -> F216-00003359). Así no
+    se confunde con la resolución de autorización («Autor. Por Res. ...»).
+    """
+    original = str(texto or "")
+    if not original.strip():
+        return ""
+    plano = " ".join(original.upper().split())
+    compacto = re.sub(r"\s+", "", original.upper())
+    candidatos = []          # (puntaje, número)
+
+    def _ctx(t, pos, radio=60):
+        return t[max(0, pos - radio):pos + radio]
+
+    # 1) 4 caracteres de serie + 8 dígitos, típico del código de barras.
+    for m in re.finditer(r"[EFB][0-9A-Z]{3}\d{8}", compacto):
+        bruto = m.group(0)
+        ctx = _ctx(compacto, m.start())
+        # Es un respaldo: si el número impreso se lee bien, ese manda.
+        puntos = 50
+        if any(p in ctx for p in ("AUTOR", "RESOLUC", "RES.")):
+            puntos -= 90
+        if any(p in ctx for p in ("FACTURA", "BOLETA", "ELECTRONICA")):
+            puntos += 15
+        candidatos.append((puntos, "%s-%s" % (bruto[:4], bruto[4:])))
+
+    # 2) Serie + correlativo con separador (F001-123, E001 45...).
+    for m in re.finditer(r"\b([EFB][0-9A-Z]{3})\s*[-–—:.]?\s*(\d{1,8})\b", plano):
+        serie = _serie_ocr_normalizada(m.group(1))
+        corr = m.group(2)
+        ctx = _ctx(plano, m.start())
+        puntos = 55 + (10 if len(corr) >= 7 else 0)
+        if any(p in ctx for p in ("AUTOR", "RESOLUC", "RES.")):
+            puntos -= 80
+        ctx_corto = _ctx(plano, m.start(), 25)
+        if any(p in ctx_corto for p in ("FACTURA", "BOLETA", "ELECTRONICA")):
+            puntos += 20          # el número impreso junto al título manda
+        elif any(p in ctx for p in ("FACTURA", "BOLETA", "ELECTRONICA", "RUC")):
+            puntos += 5
+        candidatos.append((puntos, "%s-%s" % (serie, corr)))
+
+    # 3) OCR sin la letra de la serie: 003-00095752 -> F003-00095752.
+    mayus = plano
+    letra = "E" if "HONORARIO" in mayus else (
+        "B" if "BOLETA" in mayus and "FACTURA" not in mayus else "F")
+    for m in re.finditer(r"\b(\d{3})\s*[-–—]\s*(\d{7,8})\b", plano):
+        ctx = _ctx(plano, m.start())
+        if any(p in ctx for p in ("AUTOR", "RESOLUC", "RES.")):
+            continue
+        if not any(p in ctx for p in ("FACTURA", "BOLETA", "ELECTRONICA")):
+            continue
+        candidatos.append((45, "%s%s-%s" % (letra, m.group(1), m.group(2))))
+
+    if not candidatos:
+        return ""
+    candidatos.sort(key=lambda x: (-x[0], -len(x[1])))
+    return normalizar_numero_comprobante(candidatos[0][1])
 
 
 def _mismo_proveedor(nombre_a, nombre_b):
@@ -2751,21 +2821,12 @@ def extraer_datos_de_texto(texto):
         serie = str(serie or "").upper()
         return serie[:1] + serie[1:].translate(tabla) if len(serie) > 1 else serie
 
-    m = (re.search(r"\b([EFB][0-9A-Z]{3})\s*[-–—:.]?\s*(\d{1,8})\b", plano) or
-         re.search(r"\b([EFB])\s*0*(\d{2,3})\s*[-–—:.]?\s*(\d{1,8})\b", plano))
-    if m:
-        if m.lastindex == 2:
-            datos["numero"] = normalizar_numero_comprobante(
-                f"{_serie_ocr(m.group(1))}-{m.group(2)}")
-        else:
-            datos["numero"] = normalizar_numero_comprobante(
-                f"{m.group(1)}{int(m.group(2)):03d}-{m.group(3)}")
-
-    if not datos.get("numero"):
-        try:
-            datos["numero"] = numero_comprobante_desde_texto(original)
-        except Exception:
-            pass
+    # Se usa el selector tolerante: prioriza el código de barras/representación
+    # impresa y descarta la resolución de autorización.
+    try:
+        datos["numero"] = numero_comprobante_desde_texto(original)
+    except Exception:
+        datos["numero"] = ""
 
     # --- RUC del EMISOR (proveedor) ---
     #     👉 En una factura hay DOS RUC: el del que emite (arriba, en el membrete)
@@ -3961,15 +4022,23 @@ def texto_de_comprobante(ruta):
 def comision_del_comprobante(texto):
     """Comisión interbancaria impresa en el comprobante (0.0 si no hay)."""
     try:
-        for linea in str(texto or "").splitlines():
+        lineas = str(texto or "").splitlines()
+        for i, linea in enumerate(lineas):
             bajo = linea.lower()
-            pos = bajo.find("comis")
+            pos = bajo.find("comi")
             if pos < 0:
                 continue
-            for crudo in re.findall(r"\d[\d.,]*", linea[pos:]):
-                valor = _numero_peru(crudo)
-                if 0 < valor < 100000:
-                    return float(valor)
+            # La comisión puede estar en la misma línea o en la siguiente.
+            for j in range(i, min(i + 3, len(lineas))):
+                texto_linea = lineas[j]
+                if j > i and ("total" in texto_linea.lower()
+                              or "cobrado" in texto_linea.lower()):
+                    break
+                inicio = pos if j == i else 0
+                for crudo in re.findall(r"\d[\d.,]*", texto_linea[inicio:]):
+                    valor = _numero_peru(crudo)
+                    if 0 < valor < 100000:
+                        return float(valor)
     except Exception:
         pass
     return 0.0
@@ -4021,6 +4090,34 @@ def datos_de_comprobante(ruta):
                     datos["monto"] = "%.2f" % (float(solo_digitos) / 100.0)
             except Exception:
                 pass
+
+    # Si no se leyó la comisión, se deduce de «Total cobrado - monto».
+    if not datos.get("comision"):
+        try:
+            m_tot = re.search(r"total\s*cobrado[^\d]{0,15}([\d.,]+)",
+                              texto, re.IGNORECASE)
+            if m_tot:
+                total_cobrado = _numero_peru(m_tot.group(1))
+                monto_base = float(datos.get("monto") or 0)
+                if total_cobrado > monto_base + 0.009:
+                    datos["comision"] = round(total_cobrado - monto_base, 2)
+        except Exception:
+            pass
+
+    # Respaldo: buscar el total cobrado aunque el rótulo venga mal leído.
+    if not datos.get("comision"):
+        try:
+            monto_base = float(datos.get("monto") or 0)
+            candidatos = []
+            for mm in re.finditer(r"S[/.]\s*([\d.,]+)", texto, re.IGNORECASE):
+                valor = _numero_peru(mm.group(1))
+                if monto_base < valor <= monto_base + 100:
+                    candidatos.append(valor)
+            if candidatos:
+                total_cobrado = min(candidatos, key=lambda v: v - monto_base)
+                datos["comision"] = round(total_cobrado - monto_base, 2)
+        except Exception:
+            pass
 
     # 📅 Fecha: primero se usa la función especializada (valida el año y entiende
     #    "23 Octubre 2026"); si no devuelve nada, se usa el formato numérico.
@@ -5125,6 +5222,11 @@ def _aviso_ocr_comprobante(parent):
     """Ventana pequeña mientras se analiza el OCR de un comprobante de pago."""
     try:
         ventana = ctk.CTkToplevel(parent)
+        ventana._parent_cursor = parent
+        try:
+            parent.configure(cursor="watch")
+        except Exception:
+            pass
         ventana.title("Analizando OCR")
         ventana.geometry("400x125")
         ventana.resizable(False, False)
@@ -5138,9 +5240,26 @@ def _aviso_ocr_comprobante(parent):
                      font=("Arial", 13, "bold"), text_color="#1f538d").pack(pady=(18, 4))
         ctk.CTkLabel(ventana, text="Espere, no cierre la ventana.",
                      font=("Arial", 10), text_color="gray").pack()
+        lbl_tiempo = ctk.CTkLabel(ventana, text="⏱ 0 s",
+                                  font=("Arial", 10, "bold"), text_color="#1f538d")
+        lbl_tiempo.pack()
         barra = ctk.CTkProgressBar(ventana, width=330, mode="indeterminate")
         barra.pack(pady=8)
         barra.start()
+        inicio = time.time()
+        def _tick():
+            try:
+                if ventana.winfo_exists():
+                    lbl_tiempo.configure(text="⏱ %d s" % int(time.time() - inicio))
+                    ventana.after(250, _tick)
+            except Exception:
+                pass
+        ventana.after(250, _tick)
+        try:
+            ventana.lift()
+            ventana.focus_force()
+        except Exception:
+            pass
         ventana.update_idletasks()
         ventana.update()
         return ventana
@@ -5151,6 +5270,10 @@ def _aviso_ocr_comprobante(parent):
 def _cerrar_aviso_ocr_comprobante(ventana):
     try:
         ventana.grab_release()
+    except Exception:
+        pass
+    try:
+        ventana._parent_cursor.configure(cursor="")
     except Exception:
         pass
     try:
@@ -5212,20 +5335,11 @@ def _ocr_comprobante_con_reintentos(paginas, intentos=3):
                     import fitz
                     doc = fitz.open(str(ruta))
                     try:
-                        # Se prefiere la imagen nativa del PDF (rápida).
-                        imagenes_pdf = doc[0].get_images(full=True)
-                        extraida = False
-                        if imagenes_pdf:
-                            info = doc.extract_image(imagenes_pdf[0][0])
-                            if info and info.get("image"):
-                                ext = str(info.get("ext") or "png").lower()
-                                base = os.path.join(carpeta, "nativa_%d.%s" % (idx, ext))
-                                with open(base, "wb") as f:
-                                    f.write(info["image"])
-                                extraida = True
-                        if not extraida:
-                            base = os.path.join(carpeta, "pag_%d.png" % idx)
-                            doc[0].get_pixmap(dpi=200).save(base)
+                        # Renderizar a 300 dpi: la imagen nativa de algunos
+                        # escáneres sale girada o con menos resolución y el OCR
+                        # pierde el N° de operación y la comisión.
+                        base = os.path.join(carpeta, "pag_%d.png" % idx)
+                        doc[0].get_pixmap(dpi=300).save(base)
                     finally:
                         doc.close()
                 with Image.open(base) as original:
@@ -5247,6 +5361,31 @@ def _ocr_comprobante_con_reintentos(paginas, intentos=3):
                     ruta_crop = os.path.join(carpeta, "crop_%s_%d.png" % (str(escala).replace(".", "_"), idx))
                     g.save(ruta_crop, "PNG")
                     salida.append(ruta_crop)
+
+                # Zonas del voucher: comisión/total y N° de operación. En los
+                # vouchers BCP el OCR de la página completa pierde estos datos.
+                try:
+                    from PIL import ImageEnhance
+                    zonas = (
+                        ((0.36, 0.27, 0.95, 0.42), 3.0, "monto"),
+                        ((0.38, 0.44, 0.96, 0.63), 4.0, "comision"),
+                        ((0.00, 0.35, 1.00, 0.78), 1.6, "mid"),
+                        ((0.00, 0.55, 1.00, 0.68), 2.2, "operacion"),
+                    )
+                    for (x1, y1, x2, y2), esc, nom in zonas:
+                        rec = imagen.crop((int(ancho * x1), int(alto * y1),
+                                           int(ancho * x2), int(alto * y2)))
+                        gz = ImageOps.autocontrast(ImageOps.grayscale(rec), cutoff=1)
+                        gz = gz.resize((max(1, int(gz.width * esc)),
+                                        max(1, int(gz.height * esc))), Image.LANCZOS)
+                        gz = gz.filter(ImageFilter.UnsharpMask(
+                            radius=2, percent=200, threshold=2))
+                        gz = ImageEnhance.Contrast(gz).enhance(1.35)
+                        ruta_z = os.path.join(carpeta, "zona_%s_%d.png" % (nom, idx))
+                        gz.save(ruta_z, "PNG")
+                        salida.append(ruta_z)
+                except Exception as e_zona:
+                    print("[Compras] Zonas OCR del comprobante:", e_zona)
 
                 # Respaldo: página completa (solo si el recorte no basta).
                 g2 = ImageOps.autocontrast(ImageOps.grayscale(imagen), cutoff=1)
@@ -5272,6 +5411,7 @@ def _ocr_comprobante_con_reintentos(paginas, intentos=3):
 
     mejor = ""
     mejor_puntaje = -1.0
+    textos = []
     try:
         import escaner as _esc
         for variante in variantes:
@@ -5280,6 +5420,7 @@ def _ocr_comprobante_con_reintentos(paginas, intentos=3):
             except Exception as e_ocr:
                 print("[Compras] OCR comprobante variante:", e_ocr)
                 continue
+            textos.append(texto)
             if _tiene_datos(texto):
                 return texto
             puntos = _puntaje(texto)
@@ -5288,6 +5429,24 @@ def _ocr_comprobante_con_reintentos(paginas, intentos=3):
                 mejor = texto
     except Exception as e:
         print("[Compras] OCR del comprobante:", e)
+
+    # Ninguna variante trajo todo junto: se unen las lecturas (monto de una,
+    # operación de otra, comisión de otra) sin repetir líneas.
+    if textos:
+        vistos = set()
+        lineas = []
+        for bloque in textos:
+            for linea in str(bloque or "").splitlines():
+                limpia = " ".join(linea.split())
+                if not limpia:
+                    continue
+                clave = limpia.lower()
+                if clave in vistos:
+                    continue
+                vistos.add(clave)
+                lineas.append(limpia)
+        if lineas:
+            return "\n".join(lineas)
     return mejor
 
 class FacturasRecibidasTab:
@@ -5467,7 +5626,14 @@ class FacturasRecibidasTab:
     def _aviso_procesando(self, mensaje):
         """Ventana pequena "procesando..." mientras se lee el documento (OCR)."""
         try:
-            ventana = ctk.CTkToplevel(getattr(self, "main_root", None))
+            _raiz_aviso = getattr(self, "main_root", None)
+            ventana = ctk.CTkToplevel(_raiz_aviso)
+            ventana._parent_cursor = _raiz_aviso
+            try:
+                if _raiz_aviso is not None:
+                    _raiz_aviso.configure(cursor="watch")
+            except Exception:
+                pass
             ventana.title("Procesando")
             ventana.geometry("380x130")
             ventana.resizable(False, False)
@@ -5478,10 +5644,22 @@ class FacturasRecibidasTab:
             except Exception:
                 pass
             ctk.CTkLabel(ventana, text=mensaje, font=("Arial", 13, "bold"),
-                         wraplength=340, justify="center").pack(pady=(20, 10), padx=16)
+                         wraplength=340, justify="center").pack(pady=(20, 6), padx=16)
+            lbl_tiempo = ctk.CTkLabel(ventana, text="⏱ 0 s",
+                                      font=("Arial", 10, "bold"), text_color="#1f538d")
+            lbl_tiempo.pack()
             barra = ctk.CTkProgressBar(ventana, mode="indeterminate", width=320)
-            barra.pack(pady=(0, 14))
+            barra.pack(pady=(4, 12))
             barra.start()
+            _inicio_reloj = time.time()
+            def _tick_reloj():
+                try:
+                    if ventana.winfo_exists():
+                        lbl_tiempo.configure(text="⏱ %d s" % int(time.time() - _inicio_reloj))
+                        ventana.after(250, _tick_reloj)
+                except Exception:
+                    pass
+            ventana.after(250, _tick_reloj)
             try:
                 ventana._inicio_aviso = time.time()   # para que se vea un minimo de tiempo
             except Exception:
@@ -5512,6 +5690,10 @@ class FacturasRecibidasTab:
                     if restante > 0:
                         ventana.update()
                         time.sleep(min(restante, 2.0))
+            except Exception:
+                pass
+            try:
+                ventana._parent_cursor.configure(cursor="")
             except Exception:
                 pass
             ventana.grab_release()
@@ -6369,7 +6551,7 @@ class FacturasRecibidasTab:
                 self.ent_desc.insert(0, ruc_proveedor)
 
             if nombre_bd:
-                nombre = nombre_bd          # proveedor ya registrado con ese RUC
+                nombre = nombre_bd          # proveedor ya registrado / nombre oficial SUNAT
             else:
                 # 2º) el nombre impreso (si parece una razón social)
                 nombre = nombre_proveedor_desde_texto(texto, ruc_proveedor)
@@ -6380,6 +6562,15 @@ class FacturasRecibidasTab:
                     posibles = [l for l in lineas[:7]
                                 if "R.U.C" not in l.upper() and "RUC" not in l.upper() and len(l) > 4]
                     nombre = posibles[0] if posibles else ""
+                # Si el OCR no leyó el nombre pero sí el RUC, se usa el nombre
+                # oficial de SUNAT para ese RUC.
+                if not nombre and ruc_proveedor:
+                    try:
+                        _d_sunat = datos_proveedor_desde_ruc(ruc_proveedor, timeout=12)
+                        if _d_sunat and _d_sunat.get("nombre"):
+                            nombre = _d_sunat["nombre"]
+                    except Exception:
+                        pass
             if nombre:
                 self.combo_proveedor.set(nombre)
 
@@ -7590,6 +7781,41 @@ class FacturasRecibidasTab:
         if any(str(o).strip().casefold() == texto.casefold() for o in opciones):
             self.al_seleccionar_proveedor()
 
+    def _nuevo_proveedor(self):
+        """Crea un proveedor nuevo desde el formulario de factura."""
+        from tkinter import simpledialog
+        parent = ventana_para_mensaje(self.main_root)
+        nombre = simpledialog.askstring(
+            "Nuevo proveedor", "Nombre o razón social:",
+            initialvalue=self.combo_proveedor.get().strip(), parent=parent)
+        if not nombre or not str(nombre).strip():
+            return
+        ruc = simpledialog.askstring(
+            "Nuevo proveedor", "RUC (11 dígitos):",
+            initialvalue=self.ent_desc.get().strip(), parent=parent)
+        if ruc is None:
+            return
+        estado, datos = asegurar_proveedor(nombre.strip(), ruc.strip())
+        if estado in ("sin-datos", "sin-conexion", "error"):
+            return messagebox.showerror(
+                "Proveedor", "No se pudo crear el proveedor (%s)." % estado, parent=parent)
+        try:
+            cache_sistema.invalidar()
+            vals = [str(x) for x in (self.combo_proveedor.cget("values") or [])]
+            nom = datos.get("nombre") or nombre.strip()
+            if nom not in vals:
+                self.combo_proveedor.configure(values=[nom] + vals)
+            self.combo_proveedor.set(nom)
+            if datos.get("ruc"):
+                self.ent_desc.delete(0, tk.END)
+                self.ent_desc.insert(0, datos["ruc"])
+            self.al_seleccionar_proveedor()
+        except Exception:
+            pass
+        messagebox.showinfo(
+            "Proveedor", "Proveedor %s registrado." % (datos.get("nombre") or nombre.strip()),
+            parent=parent)
+
     def cargar_proveedores_bd(self, forzar=False):
         """Carga el combo de proveedores (caché salvo `forzar=True`)."""
         provs = None if forzar else cache_sistema.obtener("lista_proveedores_combobox")
@@ -8691,6 +8917,27 @@ class FacturasRecibidasTab:
         
         ruc_val = self.ent_desc.get().strip()
         desc = self.ent_concepto.get().strip() or "Registro Manual"
+        # 🏢 Alta automática del proveedor ANTES de validar montos/fechas:
+        #    así se registra aunque falte completar otro dato de la factura.
+        if prov and ruc_val:
+            try:
+                _estado_prov, _datos_prov = asegurar_proveedor(prov, ruc_val)
+                if _estado_prov in ("creado", "creado_sin_sunat"):
+                    try:
+                        cache_sistema.invalidar()
+                        _vals = [str(x) for x in (self.combo_proveedor.cget("values") or [])]
+                        if prov not in _vals:
+                            self.combo_proveedor.configure(values=[prov] + _vals)
+                        self.combo_proveedor.set(prov)
+                        self.al_seleccionar_proveedor()
+                    except Exception:
+                        pass
+                    messagebox.showinfo(
+                        "Proveedor agregado",
+                        "El proveedor %s no estaba registrado y se agregó a Proveedores." % prov,
+                        parent=ventana_para_mensaje(self.main_root))
+            except Exception as _e_prov:
+                print("Aviso - alta automática de proveedor:", _e_prov)
         
         evento = self.combo_evento.get()
         categoria = self.combo_categoria.get().strip() or "GENERAL / NO ASIGNADO"
@@ -8729,6 +8976,20 @@ class FacturasRecibidasTab:
                 "Revise el importe antes de registrar: una factura sin monto no aparece "
                 "en Cuentas por Pagar y no se puede cancelar.")
         if not prov or not ruc_val: return messagebox.showwarning("Atención", "Llene los campos obligatorios.")
+        # 🏢 Si el proveedor no está registrado, se agrega automáticamente a Proveedores
+        try:
+            _estado_prov, _datos_prov = asegurar_proveedor(prov, ruc_val)
+            if _estado_prov in ("creado", "creado_sin_sunat"):
+                try:
+                    cache_sistema.invalidar()
+                except Exception:
+                    pass
+                messagebox.showinfo(
+                    "Proveedor agregado",
+                    "El proveedor %s no estaba registrado y se agregó a Proveedores." % prov,
+                    parent=ventana_para_mensaje(self.main_root))
+        except Exception as _e_prov:
+            print("Aviso - alta automática de proveedor:", _e_prov)
         # 🧾 Si el proveedor tiene notas de crédito disponibles, avisar antes de
         # guardar la factura y ofrecer aplicarlas.
         if not self._notas_credito_aplicadas:
@@ -12162,6 +12423,7 @@ class CuentasPorPagarTab:
                 except Exception:
                     pass
                 avisos.append("N° de operación: " + str(numero))
+            monto = _monto_pago_coherente(monto, total_pendiente)
             if monto and float(monto) > 0:
                 try:
                     ent_monto.delete(0, tk.END)
@@ -13071,9 +13333,11 @@ class CuentasPorPagarTab:
                                      "texto=%d car." % len(str(datos.get("texto") or "")))
             avisos = []
             if datos["monto"]:
+                _monto_datos = _monto_pago_coherente(
+                    desformatear_numero(datos["monto"]), pendiente_total)
                 ent_monto.delete(0, tk.END)
-                ent_monto.insert(0, formatear_numero_entrada(desformatear_numero(datos["monto"])))
-                avisos.append("monto " + formatear_moneda(float(datos["monto"])))
+                ent_monto.insert(0, formatear_numero_entrada(_monto_datos))
+                avisos.append("monto " + formatear_moneda(_monto_datos))
             if datos["fecha"]:
                 ent_fecha.delete(0, tk.END)
                 ent_fecha.insert(0, datos["fecha"])
