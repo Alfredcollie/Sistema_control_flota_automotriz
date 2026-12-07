@@ -823,7 +823,7 @@ def cargar_configuracion_general():
     config = {
         "ruta_drive": "",
         "rclone_remote": "gdrive:",
-        "rclone_ruta_nube": "BlackCube",
+        "rclone_ruta_nube": "BLACK RIDERS - SISTEMA",
         "impresora": "",
         "simbolo_moneda": "S/.",
         "formato_numero": "1,000.00",
@@ -918,7 +918,7 @@ def ejecutar_sincronizacion_silenciosa():
     config = cargar_configuracion_general()
     local = os.path.expanduser(normalizar_ruta_local(config.get("ruta_drive", "")))
     remote = config.get("rclone_remote", "gdrive:").strip()
-    nube = config.get("rclone_ruta_nube", "BlackCube").strip()
+    nube = config.get("rclone_ruta_nube", "BLACK RIDERS - SISTEMA").strip()
 
     if not local or not remote or not nube or not os.path.exists(local):
         return
@@ -2034,6 +2034,11 @@ class ControlGeneralEventos:
         cache_sistema.iniciar_ciclo()
         
         self.root.after(5000, self.ciclo_sincronizacion_nube)
+        # 🔄 El dashboard se actualiza solo cada 10 minutos (si no hay módulos
+        #    ni diálogos modales abiertos).
+        if not getattr(self, "_timer_dashboard_iniciado", False):
+            self._timer_dashboard_iniciado = True
+            self.root.after(600000, self._auto_refrescar_dashboard)
         self.root.lift()
         self.root.focus_force()
         
@@ -2970,6 +2975,8 @@ class ControlGeneralEventos:
             self._clave_activa = None
         self._actualizar_bienvenida()
         self._refrescar_barra_tareas()
+        # 🔄 Al cerrar el último módulo, el dashboard se reconstruye con datos frescos
+        self._programar_refresco_dashboard()
 
     def cerrar_todas_las_ventanas(self):
         for clave in list(getattr(self, "ventanas_modulos", {}).keys()):
@@ -3069,6 +3076,67 @@ class ControlGeneralEventos:
         except Exception:
             pass
 
+    def _pedir_refresco_dashboard(self):
+        """Pide reconstruir el dashboard fuera del clic del botón (evita destruirlo en su callback)."""
+        try:
+            self.root.after(50, self.refrescar_dashboard)
+        except Exception:
+            self.refrescar_dashboard()
+
+    def refrescar_dashboard(self):
+        """Vuelve a leer la base y reconstruye el panel de notificaciones y alertas."""
+        posicion_y = None
+        try:
+            posicion_y = self.frame_bienvenida._parent_canvas.yview()[0]
+        except Exception:
+            posicion_y = None
+        try:
+            self.mostrar_pantalla_bienvenida()
+            if posicion_y is not None:
+                try:
+                    self.frame_bienvenida._parent_canvas.yview_moveto(posicion_y)
+                except Exception:
+                    pass
+        except Exception as e:
+            print("Aviso - refrescar dashboard:", e)
+
+    def _auto_refrescar_dashboard(self):
+        """Cada 10 minutos reconstruye el dashboard si no hay módulos ni diálogos abiertos."""
+        try:
+            if not getattr(self, "ventanas_modulos", {}):
+                try:
+                    hay_modal = self.root.grab_current() is not None
+                except Exception:
+                    hay_modal = False
+                if not hay_modal:
+                    self.refrescar_dashboard()
+        except Exception as e:
+            print("Aviso - auto-refresco del dashboard:", e)
+        finally:
+            try:
+                self.root.after(600000, self._auto_refrescar_dashboard)
+            except Exception:
+                pass
+
+    def _programar_refresco_dashboard(self):
+        """Refresca una sola vez el dashboard cuando ya no queda ningún módulo abierto."""
+        if getattr(self, "_refresco_dashboard_pendiente", False):
+            return
+        self._refresco_dashboard_pendiente = True
+
+        def _hacer():
+            self._refresco_dashboard_pendiente = False
+            try:
+                if not getattr(self, "ventanas_modulos", {}):
+                    self.refrescar_dashboard()
+            except Exception as e:
+                print("Aviso - refresco automático del dashboard:", e)
+
+        try:
+            self.root.after(250, _hacer)
+        except Exception:
+            _hacer()
+
     def _al_redimensionar_escritorio(self, evento=None):
         """Ya no se usa: los módulos son ventanas reales (las maneja Windows)."""
         return None
@@ -3148,6 +3216,12 @@ class ControlGeneralEventos:
         f_header.pack(fill="x", pady=(0, 20))
         ctk.CTkLabel(f_header, text=f"👋 Hola, {self.usuario_activo.upper()}", font=("Arial", 24, "bold"), text_color="#1f538d").pack(side="left")
         ctk.CTkLabel(f_header, text=f"{datetime.now().strftime('%d/%m/%Y')}", font=("Arial", 16, "bold"), text_color="gray").pack(side="right")
+        ctk.CTkLabel(f_header, text=f"🕒 {datetime.now().strftime('%H:%M')}",
+                     font=("Arial", 10, "bold"), text_color="gray").pack(side="right", padx=(0, 8))
+        ctk.CTkButton(f_header, text="🔄 Actualizar", width=120, height=28,
+                      font=("Arial", 11, "bold"), fg_color="#1f538d",
+                      hover_color="#163b65",
+                      command=self._pedir_refresco_dashboard).pack(side="right", padx=(0, 10))
         
         ctk.CTkLabel(f_dashboard, text="🔔 PANEL DE NOTIFICACIONES Y ALERTAS", font=("Arial", 14, "bold"), text_color="#d35400").pack(anchor="w", pady=(0, 10))
         
@@ -4651,9 +4725,9 @@ class ControlGeneralEventos:
         ent_rclone_remote.insert(0, config_actual.get("rclone_remote", "gdrive:"))
 
         ctk.CTkLabel(f_rclone_2, text="Carpeta Nube:", font=("Arial", 11, "bold"), width=90, anchor="w").pack(side="left")
-        ent_rclone_nube = ctk.CTkEntry(f_rclone_2, placeholder_text="Ej: FlotaCube")
+        ent_rclone_nube = ctk.CTkEntry(f_rclone_2, placeholder_text="Ej: BLACK RIDERS - SISTEMA")
         ent_rclone_nube.pack(side="left", fill="x", expand=True, padx=(0, 5))
-        ent_rclone_nube.insert(0, config_actual.get("rclone_ruta_nube", "FlotaCube"))
+        ent_rclone_nube.insert(0, config_actual.get("rclone_ruta_nube", "BLACK RIDERS - SISTEMA"))
 
         # Registro en Supabase (first-write-wins) de la sincronización en la nube.
         rclone_reg = cargar_rclone_sync() or {}
@@ -4791,7 +4865,7 @@ class ControlGeneralEventos:
                 return
                 
             if not local:
-                default_local = os.path.join(os.path.expanduser("~"), "BlackCube_Archivos")
+                default_local = os.path.join(os.path.expanduser("~"), "BlackRiders_Archivos")
                 ent_drive.delete(0, tk.END)
                 ent_drive.insert(0, default_local)
                 local = default_local

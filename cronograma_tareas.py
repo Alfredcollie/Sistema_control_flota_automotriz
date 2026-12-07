@@ -1507,7 +1507,11 @@ class CronogramaApp:
             try:
                 c2 = conn2.cursor()
                 if tipo == "Cambio de Aceite":
-                    c2.execute("UPDATE flota_vehiculos SET km_ultimo_aceite = %s, fecha_ultimo_aceite = %s WHERE placa = %s", (km_val, fecha, placa))
+                    # Se actualizan las DOS fechas que usan el Cronograma y el
+                    # dashboard (fecha_ultimo_aceite y fec_aceite), no solo una.
+                    c2.execute("UPDATE flota_vehiculos SET km_ultimo_aceite = %s, "
+                               "fecha_ultimo_aceite = %s, fec_aceite = %s WHERE placa = %s",
+                               (km_val, fecha, fecha, placa))
                 elif tipo == "Cambio de Correa":
                     limite_str = ent_limite_correa.get().strip()
                     if not limite_str:

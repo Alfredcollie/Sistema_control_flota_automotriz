@@ -3488,25 +3488,53 @@ def _nombre_tercero_valido(nombre):
     return t
 
 
-def _marcar_pagado_por_tercero(ventana, proveedor, beneficiario, var_tercero=None,
-                               ent_tercero=None, activar=None, ordenante=None):
-    """Si el nombre del comprobante no es el de la factura, marca «Pagada por un tercero».
+def _empresa_configurada():
+    """Razón social de la empresa registrada en Configuración General."""
+    try:
+        cfg = cargar_configuracion_regional()
+        for clave in ("razon_social_empresa", "nombre_empresa", "empresa"):
+            valor = " ".join(str(cfg.get(clave) or "").split()).strip()
+            if valor:
+                return valor
+    except Exception:
+        pass
+    return ""
 
-    Usa el nombre que aparece en el voucher (beneficiario; si no, ordenante) y
-    avisa para que el usuario confirme o desmarque la casilla.
+
+def _marcar_pagado_por_tercero(ventana, proveedor, beneficiario, var_tercero=None,
+                               ent_tercero=None, activar=None, ordenante=None,
+                               titular=None, empresa=None):
+    """Marca «Pagada por un tercero» solo si corresponde.
+
+    Regla principal: si el TITULAR del comprobante es la propia empresa
+    configurada en Configuración General, NO es un pago de tercero. Si el
+    titular es otra persona/empresa, el tercero es ese titular. Si no hay
+    titular, se usa el beneficiario/ordenante que no coincida con la factura.
     """
     try:
         prov = " ".join(str(proveedor or "").split()).strip()
         if not prov:
             return False
+        empresa = " ".join(str(empresa if empresa is not None
+                                else _empresa_configurada()).split()).strip()
+        tit = _nombre_tercero_valido(titular)
+        # 🏢 El titular es la propia empresa: es un pago propio, no de tercero.
+        if tit and empresa and _nombres_parecidos(empresa, tit):
+            return False
         elegido = ""
-        origen = "beneficiario"
-        for etiqueta, nombre in (("beneficiario", beneficiario), ("ordenante", ordenante)):
-            nombre = _nombre_tercero_valido(nombre)
-            if nombre and not _nombres_parecidos(prov, nombre):
-                elegido = nombre
-                origen = etiqueta
-                break
+        origen = ""
+        # 👤 Titular distinto de la empresa: el tercero es el titular.
+        if tit and empresa:
+            elegido = tit
+            origen = "titular"
+        # Si no hay titular, se mantiene la lógica anterior.
+        if not elegido:
+            for etiqueta, nombre in (("beneficiario", beneficiario), ("ordenante", ordenante)):
+                nombre = _nombre_tercero_valido(nombre)
+                if nombre and not _nombres_parecidos(prov, nombre):
+                    elegido = nombre
+                    origen = etiqueta
+                    break
         if not elegido:
             return False
         if var_tercero is not None:
@@ -3527,8 +3555,12 @@ def _marcar_pagado_por_tercero(ventana, proveedor, beneficiario, var_tercero=Non
             except Exception:
                 pass
         try:
-            intro = ("El comprobante fue pagado por:"
-                     if origen == "ordenante" else "El comprobante es a nombre de:")
+            if origen == "titular":
+                intro = "El comprobante tiene como titular a:"
+            elif origen == "ordenante":
+                intro = "El comprobante fue pagado por:"
+            else:
+                intro = "El comprobante es a nombre de:"
             messagebox.showwarning(
                 "Pago de un tercero",
                 "%s\n%s\n\n"
@@ -4988,6 +5020,10 @@ def abrir_reset_mantenimientos_vehiculo(parent, placa, usuario_activo="", al_ter
             for col, meses in f["item"]["campos"]:
                 valor = sumar_meses_a_fecha(fecha, meses)
                 partes.append(f"{ETIQUETAS_MANT.get(col, col)}: {valor or 'fecha inválida'}")
+            if f["item"].get("km") and f["ent_km"] is not None:
+                km_txt = f["ent_km"].get().strip()
+                partes.append(f"{ETIQUETAS_MANT.get(f['item']['km'][0], 'Km')}: "
+                              f"{km_txt or 'sin km'}")
             f["lbl"].configure(text="Se guardará → " + " · ".join(partes))
 
     def texto_actual(item):
@@ -5033,13 +5069,28 @@ def abrir_reset_mantenimientos_vehiculo(parent, placa, usuario_activo="", al_ter
             ent_km = ctk.CTkEntry(fr, width=95)
             ent_km.pack(side="left")
             km_previo = vehiculo.get(col_km)
-            if km_previo not in (None, "") and str(km_previo).strip() not in ("", "0", "0.0"):
+            km_actual_veh = vehiculo.get("kilometraje")
+            # 🛢️ Para los kilometrajes de SERVICIO (aceite, general, gas, neumáticos)
+            #    se propone el kilometraje ACTUAL del vehículo, no el anterior:
+            #    si se deja el valor viejo, el dashboard sigue marcando el
+            #    mantenimiento como vencido por kilometraje.
+            if col_km in ("km_ultimo_aceite", "km_ultimo_general", "km_mant_gas", "neu_km"):
+                if km_actual_veh not in (None, "") and str(km_actual_veh).strip() not in ("", "0", "0.0"):
+                    try:
+                        ent_km.insert(0, f"{float(str(km_actual_veh).replace(',', '')):,.0f}")
+                    except Exception:
+                        ent_km.insert(0, str(km_actual_veh))
+                elif km_previo not in (None, "") and str(km_previo).strip() not in ("", "0", "0.0"):
+                    try:
+                        ent_km.insert(0, f"{float(km_previo):,.0f}")
+                    except Exception:
+                        ent_km.insert(0, str(km_previo))
+            elif km_previo not in (None, "") and str(km_previo).strip() not in ("", "0", "0.0"):
+                # Cadena/correa: es el PRÓXIMO límite, se conserva el anterior.
                 try:
                     ent_km.insert(0, f"{float(km_previo):,.0f}")
                 except Exception:
                     ent_km.insert(0, str(km_previo))
-            elif col_km == "km_ultimo_aceite" and vehiculo.get("kilometraje"):
-                ent_km.insert(0, str(vehiculo.get("kilometraje")))
 
         lbl_prox = ctk.CTkLabel(card, text="", font=("Arial", 10, "bold"), text_color="#27ae60",
                                 wraplength=560, justify="left")
@@ -5054,6 +5105,8 @@ def abrir_reset_mantenimientos_vehiculo(parent, placa, usuario_activo="", al_ter
 
     for f in filas:
         f["ent_f"].bind("<KeyRelease>", actualizar_vista)
+        if f["ent_km"] is not None:
+            f["ent_km"].bind("<KeyRelease>", actualizar_vista)
 
     f_pie = ctk.CTkFrame(v, fg_color="transparent")
     f_pie.pack(fill="x", padx=10, pady=(0, 10))
@@ -5073,6 +5126,9 @@ def abrir_reset_mantenimientos_vehiculo(parent, placa, usuario_activo="", al_ter
                 params.append(sumar_meses_a_fecha(fecha, meses))
             if f["item"].get("km") and f["ent_km"] is not None:
                 km_txt = f["ent_km"].get().strip()
+                if (not km_txt and f["item"]["km"][0] in
+                        ("km_ultimo_aceite", "km_ultimo_general", "km_mant_gas", "neu_km")):
+                    km_txt = str(vehiculo.get("kilometraje") or "").strip()
                 if km_txt:
                     try:
                         km_val = float(km_txt.replace(",", "").replace(" ", ""))
@@ -13949,7 +14005,8 @@ class CuentasPorPagarTab:
                 _marcar_pagado_por_tercero(
                     v_pago, proveedor, datos_ia.get("beneficiario"),
                     var_tercero, ent_tercero, _toggle_tercero,
-                    ordenante=datos_ia.get("ordenante"))
+                    ordenante=datos_ia.get("ordenante"),
+                    titular=datos_ia.get("titular"))
             except Exception:
                 pass
             parte_facturas = ""
@@ -14082,10 +14139,11 @@ class CuentasPorPagarTab:
                     return messagebox.showwarning("Escáner", "El escáner no devolvió páginas.",
                                                   parent=v_pago)
                 try:
-                    # El escaneo es un archivo temporal: al guardar el pago se
-                    # copia a la estructura (Compras/<Mes>/<RUC>/Comprobantes de pago).
-                    import tempfile
-                    carpeta_comp = os.path.join(tempfile.gettempdir(), "ControlFlota_escaneos")
+                    # 📁 El escaneo se guarda en la MISMA carpeta de escaneos del
+                    # sistema (ruta_drive/Compras/_Escaneos), que Rclone sincroniza
+                    # con BLACK RIDERS - SISTEMA. Al guardar el pago se copia a la
+                    # estructura Compras/<Mes>/<RUC>/Comprobantes de pago.
+                    carpeta_comp = carpeta
                     os.makedirs(carpeta_comp, exist_ok=True)
                     destino = os.path.join(carpeta_comp,
                                            "Escaneo_Pago_%s.pdf" % datetime.now().strftime("%Y%m%d_%H%M%S"))

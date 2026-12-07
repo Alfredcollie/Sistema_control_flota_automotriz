@@ -437,6 +437,7 @@ PROMPT = (
     '- "recargo_consumo": importe del recargo al consumo si está impreso, si no 0.\n'
     '- "retencion": importe de la retención (recibo por honorarios), si no 0.\n'
     '- "retencion_porcentaje": 8 si el recibo por honorarios indica retención del 8%, si no 0.\n'
+    '- "neto_recibido": importe del "Total Neto Recibido" en un recibo por honorarios, si no 0.\n'
     '- "moneda": "PEN" o "USD".\n'
     '- "confianza": número de 0 a 1 con tu seguridad en la lectura.\n'
     "Reglas obligatorias:\n"
@@ -449,6 +450,14 @@ PROMPT = (
     "cobrado. Si es recibo por honorarios, el total es el importe por honorarios ANTES de la "
     "retención (el que figura como \"Total por honorarios\" o \"Importe total\"), y la retención "
     "va aparte en \"retencion\".\n"
+    "- Si el N° de documento empieza con 'E' o el documento dice «RECIBO POR HONORARIOS», "
+    "el tipo es \"recibo_honorarios\", aunque tenga una tabla que parezca factura. En un "
+    "recibo por honorarios el IGV es 0.\n"
+    "- En un recibo por honorarios, el rótulo impreso «Retención (8%) I.R.» NO significa que "
+    "se haya retenido. Usa el importe de esa línea: si dice S/ 0.00 (o «(0.00)»), la retención "
+    "es 0 y el tipo es «Recibo por Honorarios (Sin Retención)»; si el importe es mayor a 0, "
+    "la retención es 8%. También puedes comparar el «Total Neto Recibido» con el «Total por "
+    "honorarios».\n"
     "- No confundas el número de resolución de autorización, el código de barras ni el N° de orden "
     "con el N° del comprobante."
 )
@@ -470,6 +479,8 @@ PROMPT_PAGO = (
     "(«Enviado a», «Beneficiario», «Destinatario»). Si no se ve, \"\".\n"
     '- "ordenante": nombre de quien ENVÍA/PAGA («Desde», «Ordenante», «Remitente», '
     "«Pagador»). Si no se ve, \"\". No pongas números de cuenta ni el banco.\n"
+    '- "titular": nombre del TITULAR de la cuenta o del comprobante («Titular», '
+    "«Titular de la cuenta»). NO lo confundas con «Pagado a»/«Beneficiario». Si no se ve, \"\".\n"
     '- "banco": banco o entidad (ej. "BCP", "BBVA", "INTERBANK"). Si no se ve, "".\n'
     '- "cuenta_origen": cuenta de origen si se ve. Si no, "".\n'
     '- "cuenta_destino": cuenta de destino si se ve. Si no, "".\n'
@@ -665,20 +676,35 @@ def _tipo_programa(crudo, numero, texto_ocr=""):
     if not es_restaurante and base > 0 and igv > 0 and abs(igv / base - 0.105) <= 0.012:
         es_restaurante = True
 
-    if "factura" in tipo:
-        if es_restaurante:
-            return "Factura (10.5% IGV) Restaurantes"
-        return "Factura (18% IGV)"
-    if "boleta" in tipo or numero.upper().startswith("B"):
-        return "Boleta (Sin IGV)"
-    if "honorario" in tipo or numero.upper().startswith("E"):
+    numero_txt = str(numero or "").upper().strip()
+    # 🧾 El recibo por honorarios manda por el N° (serie E) o por el título.
+    #    La IA a veces lo confunde con factura porque trae una tabla parecida;
+    #    el prefijo E y el texto «RECIBO POR HONORARIOS» son señales fuertes.
+    es_recibo_honorarios = (
+        numero_txt.startswith("E")
+        or "honorario" in tipo
+        or "recibo por honorarios" in texto
+        or "recibo de honorarios" in texto
+    )
+    if es_recibo_honorarios:
         retencion = _monto(crudo.get("retencion"))
-        if retencion > 0 or "8" in str(crudo.get("retencion_porcentaje") or ""):
+        neto = _monto(crudo.get("neto_recibido"))
+        total_rh = _monto(crudo.get("total"))
+        # 🧾 El formato del RH trae impreso «Retención (8%) I.R.» aunque el
+        #    importe sea 0.00. La retención real se reconoce por el importe
+        #    retenido o por la diferencia entre el total y el neto recibido.
+        if retencion <= 0 and neto > 0 and total_rh > 0:
+            diferencia = round(total_rh - neto, 2)
+            if diferencia > 0.01:
+                retencion = diferencia
+        if retencion > 0:
             return "Recibo por Honorarios (8% Retención)"
         return "Recibo por Honorarios (Sin Retención)"
-    if "recibo" in tipo:
-        return "Recibo por Honorarios (Sin Retención)"
-    if numero.upper().startswith("F"):
+    if "boleta" in tipo or numero_txt.startswith("B"):
+        return "Boleta (Sin IGV)"
+    if "factura" in tipo or numero_txt.startswith("F"):
+        if es_restaurante:
+            return "Factura (10.5% IGV) Restaurantes"
         return "Factura (18% IGV)"
     return "Factura (18% IGV)"
 
@@ -772,6 +798,7 @@ def normalizar_pago(crudo, texto_ocr=""):
         "operacion": _numero_operacion(crudo.get("operacion")),
         "beneficiario": " ".join(str(crudo.get("beneficiario") or "").split()).strip(),
         "ordenante": " ".join(str(crudo.get("ordenante") or "").split()).strip(),
+        "titular": " ".join(str(crudo.get("titular") or "").split()).strip(),
         "banco": str(crudo.get("banco") or "").strip(),
         "cuenta_origen": str(crudo.get("cuenta_origen") or "").strip(),
         "cuenta_destino": str(crudo.get("cuenta_destino") or "").strip(),

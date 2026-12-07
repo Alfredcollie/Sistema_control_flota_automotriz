@@ -128,7 +128,7 @@ def carpeta_escaneos(config=None):
             from app_paths import DATA_DIR
             base = str(DATA_DIR)
         except Exception:
-            base = os.path.join(os.path.expanduser("~"), "BlackCube_Seguro")
+            base = os.path.join(os.path.expanduser("~"), "BlackRiders_Seguro")
     # 📁 Los escaneos son archivos de trabajo: van dentro de Compras/_Escaneos
     #    (al registrar la factura se copian a Compras/<Mes>/<RUC>/Facturas/).
     destino = os.path.join(base, "Compras", "_Escaneos")

@@ -129,7 +129,7 @@ def cargar_rclone_sync():
     o None si todavía ningún equipo lo registró.
 
     Estructura esperada:
-        {"rclone_remote": "gdrive:", "rclone_ruta_nube": "BlackCube",
+        {"rclone_remote": "gdrive:", "rclone_ruta_nube": "BLACK RIDERS - SISTEMA",
          "linked_by_device": "<uuid>", "linked_at": "..."}
     """
     raw = _cargar_clave(CLAVE_RCLONE, "")
