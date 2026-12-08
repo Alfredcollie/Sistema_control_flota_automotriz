@@ -84,14 +84,44 @@ def _osascript(cmd):
     return (True, "")               # El usuario canceló (-128)
 
 
-def seleccionar_archivo_dialogo(titulo="Seleccionar Documento", tipos=None):
-    """Pide elegir un archivo EXISTENTE. Devuelve la ruta, o "" si el usuario canceló."""
+def seleccionar_archivo_dialogo(titulo="Seleccionar Documento", tipos=None, parent=None):
+    """Pide elegir un archivo EXISTENTE. Devuelve la ruta, o "" si el usuario canceló.
+
+    'parent' es la ventana que debe quedar detrás del diálogo. Si esa ventana
+    está marcada como -topmost, se libera mientras el diálogo está abierto para
+    que el selector no aparezca detrás (Windows).
+    """
     tipos = tipos or [("Todos los archivos", "*.*")]
-    if sys.platform == "darwin":
-        disponible, ruta = _osascript(_applescript_elegir_archivo(titulo, _extensiones_de(tipos)))
-        if disponible:
-            return ruta
-    return filedialog.askopenfilename(title=titulo, filetypes=tipos)
+    era_topmost = False
+    try:
+        if parent is not None:
+            parent._dialogo_archivo_abierto = True
+            if hasattr(parent, "attributes"):
+                era_topmost = bool(parent.attributes("-topmost"))
+                if era_topmost:
+                    parent.attributes("-topmost", False)
+            parent.update_idletasks()
+            parent.update()
+    except Exception:
+        pass
+    try:
+        if sys.platform == "darwin":
+            disponible, ruta = _osascript(_applescript_elegir_archivo(titulo, _extensiones_de(tipos)))
+            if disponible:
+                return ruta
+        return filedialog.askopenfilename(title=titulo, filetypes=tipos, parent=parent)
+    finally:
+        if parent is not None:
+            try:
+                parent._dialogo_archivo_abierto = False
+            except Exception:
+                pass
+        if era_topmost:
+            try:
+                parent.attributes("-topmost", True)
+                parent.lift()
+            except Exception:
+                pass
 
 
 def seleccionar_archivos_dialogo(titulo="Seleccionar Documentos", tipos=None):

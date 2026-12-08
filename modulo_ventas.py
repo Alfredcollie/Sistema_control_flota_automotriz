@@ -1768,6 +1768,7 @@ class FacturasEmitidasTab:
         self.id_cobranza_seleccionada = None   # id de cobranza_quincenas vinculada a la factura en curso
         self.total_cobranza_seleccionada = 0.0  # total de esa cobranza (YA INCLUYE IGV) que debe totalizar la factura
         self.cobranzas_pendientes = {}          # etiqueta -> datos de la cobranza pendiente de facturar
+        self._etiqueta_cobranza_actual = ""     # última cobranza válida seleccionada
         
         # 🚀 VARIABLES DE PAGINACIÓN
         self.pagina_actual = 1
@@ -2543,7 +2544,11 @@ class FacturasEmitidasTab:
         self.f_form = ctk.CTkScrollableFrame(frame_split, corner_radius=10, width=330, fg_color="#f8f9fa", border_width=1, border_color="#e0e0e0")
         self.f_form.pack(side="left", fill="y", padx=(0, 15))
 
-
+        # ✅ Aviso de registrado (letras verdes arriba, 1.5 s)
+        self.lbl_registrado_ventas = ctk.CTkLabel(
+            self.f_form, text="", font=("Arial", 14, "bold"),
+            text_color="#16a34a", height=26, anchor="center")
+        self.lbl_registrado_ventas.pack(fill="x", padx=10, pady=(4, 0))
 
         btn_auto = ctk.CTkButton(self.f_form, text="📄 Cargar PDF y Autocompletar (OCR)", fg_color="#1f538d", hover_color="#163b65", command=self.autocompletar_desde_pdf)
         btn_auto.pack(fill="x", padx=10, pady=(10, 5))
@@ -2988,6 +2993,22 @@ class FacturasEmitidasTab:
                         conn.commit()
                     except Exception:
                         conn.rollback()
+                    # ♻️ Si la factura asociada ya no existe, la cobranza debe
+                    #    volver a quedar disponible para facturar.
+                    try:
+                        cursor.execute("""
+                            UPDATE cobranza_quincenas c
+                               SET facturado = FALSE, factura_referencia = ''
+                             WHERE COALESCE(c.facturado, FALSE) = TRUE
+                               AND COALESCE(TRIM(c.factura_referencia), '') <> ''
+                               AND NOT EXISTS (
+                                   SELECT 1 FROM facturas_emitidas f
+                                   WHERE UPPER(TRIM(COALESCE(f.numero_documento, ''))) =
+                                         UPPER(TRIM(c.factura_referencia)))
+                        """)
+                        conn.commit()
+                    except Exception:
+                        conn.rollback()
                     cursor.execute("""
                         SELECT id, cliente_nombre, cliente_ruc, anio, mes, quincena, plan_cobro, total
                         FROM cobranza_quincenas
@@ -3037,14 +3058,92 @@ class FacturasEmitidasTab:
         actual = self.combo_cobranza.get()
         if actual not in valores:
             self.combo_cobranza.set(valores[0])
+            self.id_cobranza_seleccionada = None
+            self._etiqueta_cobranza_actual = ""
+
+    def _norm_nombre_cobranza(self, texto):
+        """Nombre de cliente comparable: sin tildes, mayúsculas ni signos."""
+        t = str(texto or "").strip()
+        try:
+            import unicodedata
+            t = "".join(c for c in unicodedata.normalize("NFD", t)
+                        if unicodedata.category(c) != "Mn")
+        except Exception:
+            pass
+        t = re.sub(r"[^A-Za-z0-9]+", " ", t.upper())
+        return " ".join(t.split())
+
+    def _total_documento_form(self):
+        """Total actual de la factura/boleta en el formulario (0 si está vacío)."""
+        try:
+            total = self._total_factura_form()
+            if total > 0:
+                return total
+            sub = _texto_a_numero(self.ent_subtotal.get())
+            tipo = self.combo_tipo.get() if hasattr(self, "combo_tipo") else ""
+            return redondear_centavos(sub * 1.18 if "Factura" in tipo else sub)
+        except Exception:
+            return 0.0
 
     def al_seleccionar_cobranza(self, choice=None):
-        """Al elegir una cobranza pendiente, autocompleta cliente, RUC, descripción y monto base."""
-        self.id_cobranza_seleccionada = None
+        """Selecciona una cobranza solo si coincide con el cliente y monto de la factura."""
+        prev_label = getattr(self, "_etiqueta_cobranza_actual", "")
+        prev_id = self.id_cobranza_seleccionada
         data = self.cobranzas_pendientes.get(choice)
         if not data:
+            self.id_cobranza_seleccionada = None
+            self.total_cobranza_seleccionada = 0.0
+            self._etiqueta_cobranza_actual = ""
             return
+
+        # ── Validar contra los datos que ya tiene la factura en el formulario ──
+        nombre_form = (self.combo_cliente.get() or "").strip()
+        if (not nombre_form or nombre_form.startswith("---")
+                or nombre_form.lower().startswith("cargando")):
+            nombre_form = ""
+        ruc_form = re.sub(r"\D", "", self.ent_ruc.get() or "")
+        total_form = self._total_documento_form()
+        problemas = []
+
+        if nombre_form and data.get("cliente_nombre"):
+            if (self._norm_nombre_cobranza(nombre_form)
+                    != self._norm_nombre_cobranza(data["cliente_nombre"])):
+                problemas.append(("cliente", nombre_form, data["cliente_nombre"]))
+        if ruc_form and data.get("cliente_ruc"):
+            ruc_cob = re.sub(r"\D", "", str(data.get("cliente_ruc") or ""))
+            if ruc_cob and ruc_form != ruc_cob:
+                problemas.append(("RUC", ruc_form, ruc_cob))
+        total_cob = float(data.get("total") or 0)
+        if total_form > 0 and abs(total_form - total_cob) > 0.05:
+            problemas.append(("monto", total_form, total_cob))
+
+        if problemas:
+            lineas = []
+            for campo, actual, cob in problemas:
+                if campo == "monto":
+                    lineas.append(f"• Monto factura: {formatear_moneda(actual)} — Cobranza: {formatear_moneda(cob)}")
+                elif campo == "RUC":
+                    lineas.append(f"• RUC factura: {actual} — Cobranza: {cob}")
+                else:
+                    lineas.append(f"• Cliente factura: {actual} — Cobranza: {cob}")
+            messagebox.showwarning(
+                "Cobranza no coincide con la factura",
+                "La cobranza seleccionada no coincide con los datos de la factura:\n\n"
+                + "\n".join(lineas)
+                + "\n\nNo se seleccionó la cobranza. Corrija el cliente/monto o elija otra cobranza.",
+                parent=self.main_root,
+            )
+            try:
+                self.combo_cobranza.set(prev_label or "--- Seleccione Cobranza ---")
+            except Exception:
+                pass
+            self.id_cobranza_seleccionada = prev_id
+            self._etiqueta_cobranza_actual = prev_label
+            return
+
+        # ── Coincide: se aplica la cobranza ──
         self.id_cobranza_seleccionada = data["id"]
+        self._etiqueta_cobranza_actual = choice or ""
 
         # Cliente + RUC (evita que el autocompletado asíncrono pise el RUC)
         self.bloquear_autocompletado_ruc = True
@@ -3068,7 +3167,7 @@ class FacturasEmitidasTab:
         # 💡 El TOTAL de la cobranza YA INCLUYE IGV: es el importe que paga el cliente
         # (menos la detracción). Por eso NO se carga tal cual en "Monto Base": se
         # desagrega el IGV para que Base + IGV = total de la cobranza.
-        self.total_cobranza_seleccionada = float(data["total"] or 0)
+        self.total_cobranza_seleccionada = total_cob
         self.aplicar_monto_cobranza()
         self.actualizar_totales()
 
@@ -3411,10 +3510,15 @@ class FacturasEmitidasTab:
 
             cache_sistema.invalidar()
             registrar_auditoria(self.app_padre.usuario_activo, "Facturas Emitidas", f"Registró factura {nro_doc} del cliente '{cliente}'")
-            messagebox.showinfo("Éxito", "Documento emitido registrado correctamente.")
-            # 💰 Pregunta si ya fue pagada (después de cerrar el aviso de éxito)
-            # 💰 ¿Ya fue pagada? (método de ESTA clase, sin depender de otra pestaña)
-            self._ofrecer_cobro(id_factura_nueva, nro_doc)
+            self._mostrar_registrado()
+            # 💰 La pregunta de cobro se abre cuando termina el letrero (1.5 s)
+            try:
+                self.main_root.after(
+                    1600,
+                    lambda: self._ofrecer_cobro(id_factura_nueva, nro_doc),
+                )
+            except Exception:
+                self._ofrecer_cobro(id_factura_nueva, nro_doc)
             
             self.ent_desc.delete(0, tk.END)
             self.ent_subtotal.delete(0, tk.END)
@@ -3431,6 +3535,7 @@ class FacturasEmitidasTab:
                 pass
             self.id_cobranza_seleccionada = None
             self.total_cobranza_seleccionada = 0.0
+            self._etiqueta_cobranza_actual = ""
             if hasattr(self, "lbl_cobranza_info"):
                 self.lbl_cobranza_info.configure(text="")
             self.combo_cobranza.set("--- Seleccione Cobranza ---")
@@ -3446,6 +3551,70 @@ class FacturasEmitidasTab:
         finally: liberar_conexion(conn)
 
     # 🚀 FIX: CARGA LAZY LOADING + CACHÉ
+    def _aviso_exito_temporal(self, mensaje, titulo="Éxito", ms=1500):
+        """Letrero de éxito que se cierra solo; no bloquea ni pide Enter."""
+        try:
+            padre = getattr(self, "main_root", None)
+            v = tk.Toplevel(padre) if padre is not None else tk.Toplevel()
+            v.title(titulo)
+            v.resizable(False, False)
+            try:
+                if padre is not None:
+                    v.transient(padre)
+                v.attributes("-topmost", True)
+            except Exception:
+                pass
+            ancho, alto = 430, 120
+            try:
+                x = padre.winfo_rootx() + max(0, (padre.winfo_width() - ancho) // 2)
+                y = padre.winfo_rooty() + max(0, (padre.winfo_height() - alto) // 2)
+            except Exception:
+                x, y = 260, 220
+            v.geometry("%dx%d+%d+%d" % (ancho, alto, x, y))
+            marco = tk.Frame(v, bg="white", highlightbackground="#b8c7d9", highlightthickness=1)
+            marco.pack(fill="both", expand=True)
+            tk.Label(marco, text="ℹ️", font=("Arial", 21, "bold"),
+                     fg="#1f538d", bg="white").pack(pady=(12, 0))
+            tk.Label(marco, text=mensaje, font=("Arial", 11), bg="white",
+                     fg="#2c3e50", wraplength=390, justify="center").pack(padx=14, pady=(2, 10))
+            v.after(int(ms), v.destroy)
+            try:
+                v.lift()
+            except Exception:
+                pass
+            return v
+        except Exception as e:
+            print("Aviso - letrero temporal:", e)
+            return None
+
+    def _mostrar_registrado(self):
+        """Muestra REGISTRADO en verde arriba por 1.5 s y lo oculta."""
+        try:
+            lbl = getattr(self, "lbl_registrado_ventas", None)
+            if lbl is None:
+                return
+            job = getattr(self, "_job_registrado", None)
+            if job:
+                try:
+                    self.main_root.after_cancel(job)
+                except Exception:
+                    pass
+            try:
+                self.f_form._parent_canvas.yview_moveto(0.0)
+            except Exception:
+                pass
+            lbl.configure(text="REGISTRADO", text_color="#16a34a")
+            self._job_registrado = self.main_root.after(1500, self._ocultar_registrado)
+        except Exception as e:
+            print("Aviso - registrado:", e)
+
+    def _ocultar_registrado(self):
+        try:
+            self.lbl_registrado_ventas.configure(text="")
+        except Exception:
+            pass
+        self._job_registrado = None
+
     def _ofrecer_cobro(self, id_factura=0, nro_doc=""):
         """Pregunta si la factura ya fue pagada y abre el cobro en la pestaña de Cobros."""
         try:
@@ -3822,6 +3991,158 @@ class FacturasEmitidasTab:
             print("Aviso - visor de la OC:", e)
             return abrir_documento(ruta_oc)
 
+    def _cobranza_de_factura(self, id_fact):
+        """Devuelve el cálculo de cobranza vinculado a una factura, o None."""
+        conn = conectar_db(silencioso=True)
+        if not conn:
+            return None
+        try:
+            with conn.cursor() as c:
+                c.execute("SELECT numero_documento FROM facturas_emitidas WHERE id = %s", (id_fact,))
+                fila = c.fetchone()
+                nro_doc = str(fila[0] or "").strip() if fila else ""
+                if not nro_doc:
+                    return None
+                c.execute("""
+                    SELECT id, cliente_nombre, anio, mes, quincena, total,
+                           COALESCE(facturado, FALSE), COALESCE(factura_referencia, ''),
+                           COALESCE(pdf_ruta, '')
+                      FROM cobranza_quincenas
+                     WHERE UPPER(TRIM(COALESCE(factura_referencia, ''))) = UPPER(TRIM(%s))
+                     ORDER BY id DESC LIMIT 1
+                """, (nro_doc,))
+                r = c.fetchone()
+                if not r:
+                    return None
+                try:
+                    mes = int(r[3])
+                except Exception:
+                    mes = 0
+                try:
+                    q = int(r[4])
+                except Exception:
+                    q = 0
+                mes_nombre = (NOMBRES_MESES[mes - 1] if 1 <= mes <= 12 else "Mes %s" % mes)
+                q_txt = ("1ª Quincena (1-15)" if q == 1 else
+                         "2ª Quincena (16-fin)" if q == 2 else "Quincena %s" % q)
+                return {
+                    "id": r[0], "cliente_nombre": r[1] or "",
+                    "anio": r[2], "mes": mes, "quincena": q,
+                    "mes_nombre": mes_nombre, "quincena_txt": q_txt,
+                    "total": float(r[5] or 0), "facturado": bool(r[6]),
+                    "factura_referencia": str(r[7] or ""),
+                    "pdf_ruta": str(r[8] or ""),
+                    "numero_factura": nro_doc,
+                }
+        except Exception as e:
+            print("Aviso - cobranza de la factura:", e)
+            return None
+        finally:
+            liberar_conexion(conn)
+
+    def _generar_pdf_cobranza(self, id_cob):
+        """Genera el PDF del cálculo usando una instancia oculta de Cobranza."""
+        ventana = None
+        try:
+            import calculo_cobranza
+            padre = getattr(self, "main_root", None)
+            ventana = ctk.CTkToplevel(padre) if padre is not None else ctk.CTkToplevel()
+            ventana.withdraw()
+            cuerpo = ctk.CTkFrame(ventana)
+            cuerpo.pack(fill="both", expand=True)
+            app = calculo_cobranza.CalculoCobranzaApp(cuerpo)
+            app.usuario_activo = getattr(getattr(self, "app_padre", None), "usuario_activo", "Desconocido")
+            ruta = app._generar_pdf_desde_registro(int(id_cob))
+            return str(ruta or "")
+        except Exception as e:
+            print("Aviso - generar PDF de cobranza:", e)
+            return ""
+        finally:
+            try:
+                if ventana is not None:
+                    ventana.destroy()
+            except Exception:
+                pass
+
+    def _abrir_pdf_cobranza(self, cob):
+        """Abre directamente el PDF del cálculo de cobranza; si falta, lo genera."""
+        try:
+            ruta = str((cob or {}).get("pdf_ruta") or "").strip()
+            id_cob = int(cob.get("id"))
+            ruta_real = resolver_ruta_archivo(ruta) if ruta else ""
+            # 🆔 Los PDF antiguos no llevaban el ID en el nombre y podían
+            #    compartirse entre dos cálculos del mismo cliente/periodo.
+            #    Si es antiguo (o no existe), se regenera con nombre único.
+            marca_id = "_ID%d" % id_cob
+            es_antiguo = bool(ruta) and marca_id not in os.path.basename(ruta)
+            if not ruta_real or not os.path.exists(ruta_real) or es_antiguo:
+                ruta_real = self._generar_pdf_cobranza(id_cob)
+            if ruta_real and not os.path.exists(ruta_real):
+                ruta_real = resolver_ruta_archivo(ruta_real) or ruta_real
+            if ruta_real and os.path.exists(ruta_real):
+                abrir_documento(ruta_real, "Cálculo de Cobranza")
+                return
+            messagebox.showwarning(
+                "Cálculo de Cobranza",
+                "El cálculo no tiene un PDF disponible y no se pudo generar.\n"
+                "Abra «Cálculo de Cobranza» y use «Ver PDF».",
+                parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+        except Exception as e:
+            messagebox.showerror(
+                "Cálculo de Cobranza",
+                "No se pudo abrir el PDF del cálculo:\n\n%s" % e,
+                parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+
+    def _abrir_cobranza_asociada(self, id_cob):
+        """Abre Cálculo de Cobranza y carga el cálculo asociado a la factura."""
+        try:
+            padre = getattr(self, "app_padre", None)
+            # ⚠️ app_padre es el módulo Ventas, no la ventana principal; el
+            #    método para abrir Cálculo de Cobranza está en la instancia
+            #    principal (control_general.INSTANCIA_ACTIVA).
+            control = None
+            try:
+                import control_general
+                control = getattr(control_general, "INSTANCIA_ACTIVA", None)
+            except Exception as e_imp:
+                print("Aviso - instancia principal para Cobranza:", e_imp)
+            if control is None and padre is not None and hasattr(padre, "abrir_modulo_cobranza"):
+                control = padre
+            if control is None:
+                messagebox.showwarning(
+                    "Cálculo de Cobranza",
+                    "No se pudo encontrar la ventana principal para abrir "
+                    "Cálculo de Cobranza.",
+                    parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+                return
+            try:
+                control.abrir_modulo_cobranza()
+            except Exception as e_abrir:
+                print("Aviso - abrir módulo Cobranza:", e_abrir)
+            info = (getattr(control, "ventanas_modulos", {}) or {}).get("cobranza") or {}
+            app = info.get("app")
+            if app is None:
+                messagebox.showwarning(
+                    "Cálculo de Cobranza",
+                    "No se pudo abrir el módulo de Cálculo de Cobranza.\n"
+                    "Verifique que tenga permiso para ese módulo.",
+                    parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+                return
+            if hasattr(app, "cargar_registro"):
+                app.cargar_registro(int(id_cob))
+            try:
+                control.traer_al_frente_ventana_modulo("cobranza")
+            except Exception:
+                try:
+                    info.get("ventana").lift()
+                except Exception:
+                    pass
+        except Exception as e:
+            messagebox.showerror(
+                "Cálculo de Cobranza",
+                "No se pudo abrir el cálculo de cobranza:\n\n%s" % e,
+                parent=ventana_para_mensaje(getattr(self, "main_root", None)))
+
     def _menu_contextual_factura(self, event):
         """Botón derecho: editar registro / ver factura / ver comprobante (y cobros)."""
         tabla = event.widget
@@ -3865,6 +4186,24 @@ class FacturasEmitidasTab:
             menu.add_command(label="✏️ Editar cobro", command=self.abrir_ventana_edicion)
         else:
             menu.add_command(label="✏️ Editar registro", command=self.abrir_ventana_edicion)
+        # 💰 Cálculo de cobranza vinculado a esta factura (pestañas 1 y 2)
+        cobranza_fact = None
+        try:
+            cobranza_fact = self._cobranza_de_factura(id_fact)
+        except Exception as e_cob:
+            print("Aviso - cobranza asociada para el menú:", e_cob)
+        if cobranza_fact:
+            periodo = "%s %s %s" % (cobranza_fact["quincena_txt"],
+                                    cobranza_fact["mes_nombre"],
+                                    cobranza_fact["anio"])
+            etiqueta_cob = "📄 Ver PDF del cálculo de cobranza (%s — %s)" % (
+                periodo, formatear_moneda(cobranza_fact["total"]))
+            menu.add_command(
+                label=etiqueta_cob,
+                command=lambda c=dict(cobranza_fact): self._abrir_pdf_cobranza(c))
+        else:
+            menu.add_command(label="📄 Ver PDF del cálculo de cobranza  —  no asignada",
+                             state="disabled")
         menu.add_separator()
         # 📄 Documentos de la factura (inactivos cuando no existen)
         if ruta_factura:
@@ -4588,9 +4927,10 @@ class FacturasEmitidasTab:
                 try:
                     conn = conectar_db()
                     cursor = conn.cursor()
-                    cursor.execute("SELECT archivo_ruta FROM facturas_emitidas WHERE id = %s", (id_doc,))
+                    cursor.execute("SELECT archivo_ruta, numero_documento FROM facturas_emitidas WHERE id = %s", (id_doc,))
                     row = cursor.fetchone()
-                    ruta_archivo = row[0]
+                    ruta_archivo = row[0] if row else None
+                    nro_doc_eliminado = str(row[1] or "").strip() if row else ""
                     eliminar_archivo(ruta_archivo)   # resuelve rutas de otros equipos/SO
 
                     # 🗑️ Se borran también los cobros de esta factura (y sus comprobantes físicos)
@@ -4603,16 +4943,28 @@ class FacturasEmitidasTab:
                     cobros_borrados = max(cursor.rowcount, 0)
 
                     cursor.execute("DELETE FROM facturas_emitidas WHERE id = %s", (id_doc,))
+                    # ♻️ Liberar la cobranza asociada para que pueda volver a facturarse.
+                    liberadas = 0
+                    if nro_doc_eliminado:
+                        cursor.execute("""
+                            UPDATE cobranza_quincenas
+                               SET facturado = FALSE, factura_referencia = ''
+                             WHERE UPPER(TRIM(COALESCE(factura_referencia, ''))) =
+                                   UPPER(TRIM(%s))
+                        """, (nro_doc_eliminado,))
+                        liberadas = max(cursor.rowcount, 0)
                     conn.commit()
                     liberar_conexion(conn)
                     
                     cache_sistema.invalidar()
                     registrar_auditoria(self.app_padre.usuario_activo, "Facturas Emitidas",
                                         f"Eliminó completamente la factura ID {id_doc} "
-                                        f"({cobros_borrados} cobro(s) asociado(s))")
+                                        f"({cobros_borrados} cobro(s) asociado(s), "
+                                        f"{liberadas} cobranza(s) liberada(s))")
                     messagebox.showinfo("Éxito", "Registro eliminado.", parent=v_edit)
                     v_edit.destroy()
                     self.cargar_datos_tabla(reset_pagina=True)
+                    self.cargar_cobranzas_pendientes()
                     if hasattr(self.app_padre, 'app_cobros'): self.app_padre.app_cobros.cargar_datos_cobrar()
                 except Exception as e: messagebox.showerror("Error", str(e), parent=v_edit)
 
@@ -4681,6 +5033,10 @@ class CuentasPorCobrarTab:
     _primera_ruta_venta = FacturasEmitidasTab._primera_ruta_venta
     _abrir_comprobantes_venta = FacturasEmitidasTab._abrir_comprobantes_venta
     _menu_contextual_factura = FacturasEmitidasTab._menu_contextual_factura
+    _cobranza_de_factura = FacturasEmitidasTab._cobranza_de_factura
+    _abrir_pdf_cobranza = FacturasEmitidasTab._abrir_pdf_cobranza
+    _generar_pdf_cobranza = FacturasEmitidasTab._generar_pdf_cobranza
+    _abrir_cobranza_asociada = FacturasEmitidasTab._abrir_cobranza_asociada
 
     # =========================================================
     # 🔃 ORDENAR LA TABLA POR CUALQUIER COLUMNA (clic en el título)

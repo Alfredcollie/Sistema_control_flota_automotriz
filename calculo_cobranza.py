@@ -3474,13 +3474,15 @@ class CalculoCobranzaApp:
             return
         # Si el PDF del mismo periodo ya está abierto en el visor (bloqueado),
         # se guarda una copia nueva con marca de tiempo para poder abrirla.
+        # 🆔 El nombre incluye el ID del cálculo: dos quincenas del mismo
+        #    cliente/periodo (o un recálculo) NO deben sobrescribirse entre sí.
         nombre_base = os.path.join(
             carpeta_pdf,
-            f"Cobranza_{ruc_cli}_{anio:04d}-{mes:02d}_Q{quincena}.pdf")
+            f"Cobranza_{ruc_cli}_{anio:04d}-{mes:02d}_Q{quincena}_ID{id_cob}.pdf")
         if _archivo_bloqueado(nombre_base):
             nombre_archivo = os.path.join(
                 carpeta_pdf,
-                f"Cobranza_{ruc_cli}_{anio:04d}-{mes:02d}_Q{quincena}_{datetime.now().strftime('%H%M%S')}.pdf")
+                f"Cobranza_{ruc_cli}_{anio:04d}-{mes:02d}_Q{quincena}_ID{id_cob}_{datetime.now().strftime('%H%M%S')}.pdf")
             copia_generada = True
         else:
             nombre_archivo = nombre_base
@@ -5949,11 +5951,18 @@ class VentanaRegistrosCobranza(ctk.CTkToplevel):
                                 font=(familia_fuente, 11, "bold"), fg_color="#7f8c8d",
                                 hover_color="#606b6b", command=self.cargar_registros)
         btn_ref.pack(side="right")
+        # 🔎 Filtro: todas / facturadas / por facturar
+        self.filtro_facturado = ctk.CTkSegmentedButton(
+            f_top, values=["Todas", "Facturadas", "Por facturar"],
+            font=(familia_fuente, 10, "bold"),
+            command=lambda _v: self.cargar_registros())
+        self.filtro_facturado.set("Todas")
+        self.filtro_facturado.pack(side="right", padx=(0, 10))
 
         f_tbl = ctk.CTkFrame(self, corner_radius=10)
         f_tbl.pack(fill="both", expand=True, padx=15, pady=5)
 
-        columnas = ("id", "cliente", "ruc", "periodo", "quincena", "plan", "total", "registro")
+        columnas = ("id", "cliente", "ruc", "periodo", "quincena", "plan", "total", "estado", "registro")
         style = ttk.Style()
         if sys.platform == "darwin":
             style.theme_use("clam")
@@ -5974,15 +5983,19 @@ class VentanaRegistrosCobranza(ctk.CTkToplevel):
         self.tabla.heading("quincena", text="Quincena", anchor="center")
         self.tabla.heading("plan", text="Plan", anchor="center")
         self.tabla.heading("total", text="Total", anchor="center")
+        self.tabla.heading("estado", text="Estado", anchor="center")
         self.tabla.heading("registro", text="Registrado", anchor="center")
         self.tabla.column("id", width=45, anchor="center")
-        self.tabla.column("cliente", width=240, anchor="w")
-        self.tabla.column("ruc", width=110, anchor="center")
-        self.tabla.column("periodo", width=110, anchor="center")
-        self.tabla.column("quincena", width=90, anchor="center")
-        self.tabla.column("plan", width=110, anchor="center")
-        self.tabla.column("total", width=110, anchor="center")
-        self.tabla.column("registro", width=140, anchor="center")
+        self.tabla.column("cliente", width=200, anchor="w")
+        self.tabla.column("ruc", width=105, anchor="center")
+        self.tabla.column("periodo", width=105, anchor="center")
+        self.tabla.column("quincena", width=85, anchor="center")
+        self.tabla.column("plan", width=105, anchor="center")
+        self.tabla.column("total", width=100, anchor="center")
+        self.tabla.column("estado", width=100, anchor="center")
+        self.tabla.column("registro", width=130, anchor="center")
+        self.tabla.tag_configure("facturada", background="#d4f4dd", foreground="#14532d")
+        self.tabla.tag_configure("por_facturar", background="#fde2e2", foreground="#7f1d1d")
         self.tabla.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=10)
         scr = ttk.Scrollbar(f_tbl, orient="vertical", command=self.tabla.yview)
         self.tabla.configure(yscrollcommand=scr.set)
@@ -5995,6 +6008,16 @@ class VentanaRegistrosCobranza(ctk.CTkToplevel):
         self._tip_item = None
         self.tabla.bind("<Motion>", self._mostrar_tip_fechas)
         self.tabla.bind("<Leave>", lambda _e: self._ocultar_tip_fechas())
+
+        # 🎨 Leyenda de colores
+        f_leyenda = ctk.CTkFrame(self, fg_color="transparent")
+        f_leyenda.pack(fill="x", padx=15, pady=(0, 2))
+        ctk.CTkLabel(f_leyenda, text="🟩 Verdes: ya facturadas",
+                     font=(familia_fuente, 10, "bold"),
+                     text_color="#14532d").pack(side="left")
+        ctk.CTkLabel(f_leyenda, text="      🟥 Rojas: por facturar",
+                     font=(familia_fuente, 10, "bold"),
+                     text_color="#7f1d1d").pack(side="left")
 
         # 📤 Enviar el cálculo al cliente por correo o WhatsApp
         f_envio = ctk.CTkFrame(self, corner_radius=8, fg_color="#eef4f8")
@@ -6038,23 +6061,35 @@ class VentanaRegistrosCobranza(ctk.CTkToplevel):
             return
         try:
             cursor = conn.cursor()
+            filtro = getattr(self, "filtro_facturado", None)
+            filtro = filtro.get() if filtro is not None else "Todas"
+            condicion = ""
+            if filtro == "Facturadas":
+                condicion = " WHERE COALESCE(cc.facturado, FALSE) = TRUE"
+            elif filtro == "Por facturar":
+                condicion = " WHERE COALESCE(cc.facturado, FALSE) = FALSE"
             cursor.execute('''
                 SELECT cc.id, cc.cliente_nombre, cc.cliente_ruc, cc.anio, cc.mes, cc.quincena,
-                       cc.plan_cobro, cc.total, cc.fecha_registro, cc.pdf_ruta
-                FROM cobranza_quincenas cc ORDER BY cc.id DESC
-            ''')
+                       cc.plan_cobro, cc.total, cc.fecha_registro,
+                       COALESCE(cc.facturado, FALSE)
+                FROM cobranza_quincenas cc
+            ''' + condicion + " ORDER BY cc.id DESC")
             for r in cursor.fetchall():
-                (id_rec, nom, ruc, anio, mes, quincena, plan, total, fecha_reg, pdf) = r
+                (id_rec, nom, ruc, anio, mes, quincena, plan, total,
+                 fecha_reg, facturado) = r
                 periodo = f"{NOMBRES_MESES[mes-1]} {anio}" if mes else ""
                 # 🛣️ En el plan Por Punto o Viaje se cobra por MES: la quincena va en blanco
                 if str(plan).strip() == "Por Punto o Viaje":
                     q_txt = ""
                 else:
                     q_txt = "1ª (1-15)" if quincena == 1 else "2ª (16-fin)"
+                es_facturada = bool(facturado)
+                estado = "Facturada" if es_facturada else "Por facturar"
+                tag = "facturada" if es_facturada else "por_facturar"
                 self.tabla.insert("", tk.END, values=(
                     id_rec, nom, ruc, periodo, q_txt, plan, formatear_moneda(total),
-                    fecha_reg or "", "✔ PDF" if pdf else "—"
-                ))
+                    estado, fecha_reg or ""
+                ), tags=(tag,))
         except Exception as e:
             messagebox.showerror("Error", f"No se pudieron cargar los registros:\n{e}", parent=self)
         finally:

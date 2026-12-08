@@ -1655,6 +1655,8 @@ def tasa_igv_de_montos(base, igv):
     if base <= 0 or igv <= 0:
         return 0.0
     tasa = igv / base
+    if abs(tasa - 0.10) < 0.003:
+        return 10.0
     if abs(tasa - 0.105) < 0.02:
         return 10.5
     if abs(tasa - 0.18) < 0.025:
@@ -2616,7 +2618,7 @@ def deducir_montos_por_suma(texto, tipo=""):
 
     if len(valores) < 3:
         return 0.0, 0.0, 0.0
-    tasas = [0.105] if "10.5" in str(tipo) else [0.18]
+    tasas = [_tasa_igv_tipo(tipo)]
     mejor = None
     for base in valores:
         for igv in valores:
@@ -2862,8 +2864,12 @@ def extraer_datos_de_texto(texto):
 
     # --- Tipo de documento ---
     if "FACTURA" in plano:
-        datos["tipo_documento"] = "Factura (10.5% IGV) Restaurantes" if "10.5" in plano or "10,5" in plano \
-            else "Factura (18% IGV)"
+        if "10.5" in plano or "10,5" in plano:
+            datos["tipo_documento"] = "Factura (10.5% IGV) Restaurantes"
+        elif re.search(r"(?<![\d.,])10\s*%", plano) or "IGV 10" in plano:
+            datos["tipo_documento"] = "Factura (10% IGV)"
+        else:
+            datos["tipo_documento"] = "Factura (18% IGV)"
     elif "BOLETA" in plano:
         datos["tipo_documento"] = "Boleta (Sin IGV)"
     elif "HONORARIOS" in plano:
@@ -2886,6 +2892,19 @@ def extraer_datos_de_texto(texto):
         datos["numero"] = numero_comprobante_desde_texto(original)
     except Exception:
         datos["numero"] = ""
+
+    # --- Si el título no se reconoció, deducir el tipo por la serie ---
+    if not datos.get("tipo_documento"):
+        _num_tipo = str(datos.get("numero") or "").upper()
+        if not _num_tipo:
+            _m_serie = re.search(r"\b([FBE])\s*\d{2,3}\s*[- ]\s*\d+", plano)
+            _num_tipo = (_m_serie.group(1) if _m_serie else "")
+        if _num_tipo.startswith("F"):
+            datos["tipo_documento"] = "Factura (18% IGV)"
+        elif _num_tipo.startswith("B"):
+            datos["tipo_documento"] = "Boleta (Sin IGV)"
+        elif _num_tipo.startswith("E"):
+            datos["tipo_documento"] = "Recibo por Honorarios (Sin Retención)"
 
     # --- RUC del EMISOR (proveedor) ---
     #     👉 En una factura hay DOS RUC: el del que emite (arriba, en el membrete)
@@ -2977,12 +2996,12 @@ def extraer_datos_de_texto(texto):
         total = monto_con(r"(?<!SUB\s)(?<!SUB)TOTAL")
     if not subtotal and total:
         if datos["tipo_documento"].startswith("Factura"):
-            divisor = 1.105 if "10.5" in datos["tipo_documento"] else 1.18
+            divisor = _factor_igv_tipo(datos["tipo_documento"])
             subtotal = round(total / divisor, 2)
         else:
             subtotal = total
     if not igv and subtotal and datos["tipo_documento"].startswith("Factura"):
-        divisor = 1.105 if "10.5" in datos["tipo_documento"] else 1.18
+        divisor = _factor_igv_tipo(datos["tipo_documento"])
         igv = round(subtotal * (divisor - 1), 2)
     # 🔎 Si los montos no cuadran (base + IGV = total) o falta alguno, se deducen
     #    buscando esa relación entre TODOS los importes del documento (OCR despistado).
@@ -3529,7 +3548,10 @@ def _marcar_pagado_por_tercero(ventana, proveedor, beneficiario, var_tercero=Non
             origen = "titular"
         # Si no hay titular, se mantiene la lógica anterior.
         if not elegido:
-            for etiqueta, nombre in (("beneficiario", beneficiario), ("ordenante", ordenante)):
+            # El «beneficiario» es a quien se le PAGA (el proveedor), no quien
+            # paga; no sirve para marcar «pagada por un tercero». Solo el
+            # ordenante (quien envía) o el titular de la cuenta.
+            for etiqueta, nombre in (("ordenante", ordenante),):
                 nombre = _nombre_tercero_valido(nombre)
                 if nombre and not _nombres_parecidos(prov, nombre):
                     elegido = nombre
@@ -3943,6 +3965,109 @@ def _documento_con_igv(tipo):
     if "Boleta" in texto and "Sin" not in texto and "IGV" in texto:
         return True
     return False
+
+
+def _tasa_igv_tipo(tipo):
+    """Tasa de IGV según el tipo de comprobante: 10.5%, 10% o 18%."""
+    texto = str(tipo or "")
+    if "10.5%" in texto:
+        return 0.105
+    if "10%" in texto:
+        return 0.10
+    return 0.18
+
+
+def _factor_igv_tipo(tipo):
+    """Factor para pasar de base a total (1.105, 1.10 o 1.18)."""
+    return 1.0 + _tasa_igv_tipo(tipo)
+
+
+def _etiqueta_igv_tipo(tipo):
+    """Texto de la tasa para las etiquetas: '10.5%', '10%' o '18%'."""
+    tasa = _tasa_igv_tipo(tipo)
+    if abs(tasa - 0.105) < 1e-9:
+        return "10.5%"
+    if abs(tasa - 0.10) < 1e-9:
+        return "10%"
+    return "18%"
+
+
+def _clave_categoria(texto):
+    """Clave para ordenar/buscar categorías sin importar mayúsculas ni tildes."""
+    t = str(texto or "").strip().lower()
+    for a, b in (("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u"), ("ü", "u")):
+        t = t.replace(a, b)
+    return t
+
+
+def _tipo_documento_ui(datos):
+    """Normaliza el tipo leído por la IA/OCR a un valor válido de Compras."""
+    datos = datos or {}
+    tipo = str(datos.get("tipo_documento") or "").strip()
+    low = tipo.lower()
+    for a, b in (("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u")):
+        low = low.replace(a, b)
+    base = _a_numero(datos.get("subtotal"))
+    igv = _a_numero(datos.get("igv"))
+    numero = str(datos.get("numero") or "").upper().strip()
+    titulo = str(datos.get("titulo") or "").lower()
+    for a, b in (("á", "a"), ("é", "e"), ("í", "i"), ("ó", "o"), ("ú", "u")):
+        titulo = titulo.replace(a, b)
+    detraccion = _a_numero(datos.get("detraccion"))
+
+    # ✅ Si la IA ya devolvió un tipo exacto, se respeta. No reclasificar por
+    #    la serie E: hay facturas E (con detracción) y RH E.
+    exactos = (
+        "Factura (18% IGV)",
+        "Factura (10.5% IGV) Restaurantes",
+        "Factura (10% IGV)",
+        "Boleta (Sin IGV)",
+        "Boleta (18% IGV)",
+        "Recibo por Honorarios (8% Retención)",
+        "Recibo por Honorarios (Sin Retención)",
+        "Nota de Crédito",
+    )
+    if tipo in exactos:
+        return tipo
+
+    # El título/detracción manda sobre la serie E: hay facturas E (con 10% o
+    # 12% de detracción) y también recibos por honorarios E.
+    if "recibo" in titulo and "honorario" in titulo:
+        retencion = _a_numero(datos.get("retencion"))
+        return ("Recibo por Honorarios (8% Retención)" if retencion > 0
+                else "Recibo por Honorarios (Sin Retención)")
+    if "boleta" in titulo:
+        return "Boleta (18% IGV)" if igv > 0.01 else "Boleta (Sin IGV)"
+    if "factura" in titulo or detraccion > 0:
+        tasa = (igv / base * 100.0) if base > 0 and igv > 0 else 0.0
+        if abs(tasa - 10.0) <= 0.25:
+            return "Factura (10% IGV)"
+        if abs(tasa - 10.5) <= 0.6:
+            return "Factura (10.5% IGV) Restaurantes"
+        return "Factura (18% IGV)"
+
+    if "nota" in low or "credito" in low:
+        return "Nota de Crédito"
+    if "honorario" in low or low.startswith("recibo") or numero.startswith("E"):
+        retencion = _a_numero(datos.get("retencion"))
+        return ("Recibo por Honorarios (8% Retención)" if retencion > 0
+                else "Recibo por Honorarios (Sin Retención)")
+    if "boleta" in low or numero.startswith("B"):
+        return "Boleta (18% IGV)" if igv > 0.01 else "Boleta (Sin IGV)"
+    if "factura" in low or numero.startswith("F") or not low:
+        tasa = (igv / base * 100.0) if base > 0 and igv > 0 else 0.0
+        if abs(tasa - 10.0) <= 0.25:
+            return "Factura (10% IGV)"
+        if abs(tasa - 10.5) <= 0.6:
+            return "Factura (10.5% IGV) Restaurantes"
+        return "Factura (18% IGV)"
+    for valor in ("Factura (18% IGV)", "Factura (10.5% IGV) Restaurantes",
+                  "Factura (10% IGV)", "Boleta (Sin IGV)", "Boleta (18% IGV)",
+                  "Recibo por Honorarios (8% Retención)",
+                  "Recibo por Honorarios (Sin Retención)", "Nota de Crédito"):
+        if tipo == valor:
+            return valor
+    return "Factura (18% IGV)"
 
 
 def _redondear_detraccion(monto):
@@ -5252,11 +5377,37 @@ def _escanear_con_progreso(parent, etiqueta, mod_escaner, *args, **kwargs):
 
 def _pick_comprobante(parent):
     """Elige un archivo PDF/imagen para el comprobante."""
+    era_topmost = False
     try:
         from tkinter import filedialog
-        return filedialog.askopenfilename(
-            parent=parent, title="Seleccionar el comprobante de pago",
-            filetypes=[("PDF o imagen", "*.pdf *.jpg *.jpeg *.png"), ("Todos los archivos", "*.*")])
+        try:
+            if parent is not None:
+                parent._dialogo_archivo_abierto = True
+                if hasattr(parent, "attributes"):
+                    era_topmost = bool(parent.attributes("-topmost"))
+                    if era_topmost:
+                        parent.attributes("-topmost", False)
+                parent.update_idletasks()
+                parent.update()
+        except Exception:
+            pass
+        try:
+            return filedialog.askopenfilename(
+                parent=parent, title="Seleccionar el comprobante de pago",
+                filetypes=[("PDF o imagen", "*.pdf *.jpg *.jpeg *.png"),
+                           ("Todos los archivos", "*.*")])
+        finally:
+            if parent is not None:
+                try:
+                    parent._dialogo_archivo_abierto = False
+                except Exception:
+                    pass
+            if era_topmost:
+                try:
+                    parent.attributes("-topmost", True)
+                    parent.lift()
+                except Exception:
+                    pass
     except Exception:
         return ""
 
@@ -6356,6 +6507,10 @@ class FacturasRecibidasTab:
         config = cargar_configuracion_regional()
         es_ia = bool(resultado.get("datos_ia"))
         datos = resultado.get("datos_ia") or extraer_datos_de_texto(resultado.get("texto", ""))
+        try:
+            datos["tipo_documento"] = _tipo_documento_ui(datos)
+        except Exception:
+            pass
         estado_destino, mensaje_destino = validar_destinatario(datos, config, resultado.get("texto", ""))
 
         ventana = reutilizar
@@ -6740,8 +6895,9 @@ class FacturasRecibidasTab:
         try:
             self.bloquear_autocompletado_ruc = True
             self._limpiar_montos_carga()
-            if datos.get("tipo_documento"):
-                self.combo_tipo.set(datos["tipo_documento"])
+            if datos.get("tipo_documento") or datos.get("numero"):
+                tipo_ui = _tipo_documento_ui(datos)
+                self.combo_tipo.set(tipo_ui)
                 self.on_tipo_change(self.combo_tipo.get())
             if datos.get("numero"):
                 self.ent_nro_doc.delete(0, tk.END)
@@ -6777,7 +6933,7 @@ class FacturasRecibidasTab:
                 if datos.get("subtotal"):
                     base_leida = float(datos["subtotal"])
                 if monto_total <= 0 and base_leida > 0:
-                    monto_total = (base_leida * (1.105 if "10.5%" in self.combo_tipo.get() else 1.18)
+                    monto_total = (base_leida * (_factor_igv_tipo(self.combo_tipo.get()))
                                    if _documento_con_igv(self.combo_tipo.get()) else base_leida)
             except Exception as e_monto:
                 print("Aviso - monto del comprobante:", e_monto)
@@ -6830,6 +6986,22 @@ class FacturasRecibidasTab:
                 self.al_seleccionar_proveedor()
             except Exception:
                 pass
+            # 🏦 Detracción leída del documento (manda sobre la del proveedor).
+            try:
+                tipo_actual = self.combo_tipo.get()
+                if "Recibo" not in tipo_actual and _documento_con_igv(tipo_actual):
+                    det_pct = _a_numero(datos.get("detraccion_porcentaje"))
+                    det_monto = _a_numero(datos.get("detraccion"))
+                    total_doc = _a_numero(datos.get("total"))
+                    if det_pct <= 0 and det_monto > 0 and total_doc > 0:
+                        det_pct = round(det_monto / total_doc * 100.0, 2)
+                    if det_pct > 0:
+                        self.ent_detraccion.delete(0, tk.END)
+                        self.ent_detraccion.insert(0, formatear_numero_entrada(det_pct))
+                        self.actualizar_totales()
+            except Exception as e_det:
+                print("Aviso - detracción del comprobante:", e_det)
+
             # 🏢 El proveedor ya quedó registrado al escanear (con los datos de SUNAT).
             # Solo si el escaneo es anterior a esta mejora se crea aquí.
             estado_prov = (getattr(self, "_escaneo_actual", {}) or {}).get("proveedor", {}).get("estado", "")
@@ -6975,11 +7147,14 @@ class FacturasRecibidasTab:
             montos = extraer_montos_comprobante(texto)
             _datos_ocr = extraer_datos_de_texto(texto)
             tasa_leida = tasa_igv_de_montos(montos["base"], montos["igv"])
+            # 🍽️ Un restaurante con IGV 10% no es el régimen 10.5%: no se le
+            #    agrega el recargo al consumo del 8% automáticamente.
             es_restaurante = (montos["recargo"] > 0
                               or abs(tasa_leida - 10.5) < 0.01
-                              or bool(re.search(r"RESTAURANT|RECARGO\s+AL\s+CONSUMO|"
-                                                r"SERVICIO\s+AL\s+CONSUMO",
-                                                texto, re.IGNORECASE)))
+                              or (abs(tasa_leida - 10.0) >= 0.01
+                                  and bool(re.search(r"RESTAURANT|RECARGO\s+AL\s+CONSUMO|"
+                                                     r"SERVICIO\s+AL\s+CONSUMO",
+                                                     texto, re.IGNORECASE))))
 
             # 🍽️ Si el comprobante no trae el recargo impreso, se calcula el 8%
             #    del valor de venta (subtotal sin IGV), redondeado a 2 decimales.
@@ -7001,9 +7176,13 @@ class FacturasRecibidasTab:
                                   if re.search(r"RETENCI", texto_mayus)
                                   else "Recibo por Honorarios (Sin Retención)")
             elif "FACTURA" in texto_mayus:
-                # Las facturas de restaurante llevan 10.5% de IGV y recargo al consumo
-                tipo_detectado = ("Factura (10.5% IGV) Restaurantes" if es_restaurante
-                                  else "Factura (18% IGV)")
+                # La tasa impresa manda: puede ser 10%, 10.5% (restaurante) o 18%.
+                if abs(tasa_leida - 10.0) < 0.01:
+                    tipo_detectado = "Factura (10% IGV)"
+                elif es_restaurante:
+                    tipo_detectado = "Factura (10.5% IGV) Restaurantes"
+                else:
+                    tipo_detectado = "Factura (18% IGV)"
             if tipo_detectado:
                 self.combo_tipo.set(tipo_detectado)
             self.on_tipo_change(self.combo_tipo.get())
@@ -7444,6 +7623,7 @@ class FacturasRecibidasTab:
         tipos_doc = [
             "Factura (18% IGV)", 
             "Factura (10.5% IGV) Restaurantes", 
+            "Factura (10% IGV)",
             "Boleta (Sin IGV)",
         "Boleta (18% IGV)", 
             "Recibo por Honorarios (8% Retención)", 
@@ -7496,6 +7676,13 @@ class FacturasRecibidasTab:
         self.ent_concepto.pack(fill="x", padx=10, pady=(0, 8))
 
         ctk.CTkLabel(self.f_form, text="Categoría de Gasto:", font=("Arial", 11, "bold")).pack(anchor="w", padx=10)
+        self.ent_busc_cat = ctk.CTkEntry(
+            self.f_form,
+            placeholder_text="🔍 Buscar categoría...",
+            font=("Arial", 11),
+        )
+        self.ent_busc_cat.pack(fill="x", padx=10, pady=(0, 4))
+        self.ent_busc_cat.bind("<KeyRelease>", self._filtrar_categorias)
         f_cat = ctk.CTkFrame(self.f_form, fg_color="transparent")
         f_cat.pack(fill="x", padx=10, pady=(0, 8))
         self.combo_categoria = ctk.CTkComboBox(f_cat, state="readonly", command=self.on_cambiar_categoria)
@@ -8086,9 +8273,26 @@ class FacturasRecibidasTab:
         if not base_cats:
             base_cats = ["Gastos Fijos - Alquiler"]
 
+        base_cats = sorted(dict.fromkeys(base_cats), key=_clave_categoria)
+        self._categorias_todas = base_cats
         self.combo_categoria.configure(values=base_cats)
+        self._filtrar_categorias()
         if not self.combo_categoria.get() or self.combo_categoria.get() not in base_cats:
             self.combo_categoria.set(base_cats[0])
+
+    def _filtrar_categorias(self, event=None):
+        """Filtra el desplegable según el texto del buscador de categorías."""
+        try:
+            todas = getattr(self, "_categorias_todas", None)
+            if todas is None:
+                return
+            buscador = getattr(self, "ent_busc_cat", None)
+            texto = _clave_categoria(buscador.get()) if buscador is not None else ""
+            filtradas = ([c for c in todas if texto in _clave_categoria(c)]
+                         if texto else list(todas))
+            self.combo_categoria.configure(values=filtradas)
+        except Exception:
+            pass
         # El bloque del carné de sanidad aparece solo con esa categoría
         self._actualizar_bloque_carnet()
 
@@ -9034,7 +9238,7 @@ class FacturasRecibidasTab:
 
     def _tasa_igv(self):
         """Tasa de IGV según el tipo de documento elegido."""
-        return 0.105 if "10.5%" in self.combo_tipo.get() else 0.18
+        return _tasa_igv_tipo(self.combo_tipo.get())
 
     def _monto_tecleado(self):
         """Número escrito en la casilla del monto (0.0 si está vacía)."""
@@ -9175,7 +9379,7 @@ class FacturasRecibidasTab:
             pass
 
         if _documento_con_igv(tipo):
-            txt_igv = "10.5%" if "10.5%" in tipo else "18%"
+            txt_igv = _etiqueta_igv_tipo(tipo)
             det = total * (ui_pct / 100.0)
             neto = total - det
             if aplicar_redondeo:
@@ -10509,7 +10713,7 @@ class FacturasRecibidasTab:
             tipo = str(c_tipo.get() or "")
             if not _documento_con_igv(tipo):
                 return 0.0
-            return 0.105 if "10.5" in tipo else 0.18
+            return _tasa_igv_tipo(tipo)
 
         def _detraccion_de(total):
             try:
@@ -10687,7 +10891,7 @@ class FacturasRecibidasTab:
                 recargo_leido = 0.0
             if total <= 0 and subtotal_leido > 0:
                 if _documento_con_igv(tipo_doc):
-                    tasa = 0.105 if "10.5%" in tipo_doc else 0.18
+                    tasa = _tasa_igv_tipo(tipo_doc)
                     total = subtotal_leido * (1.0 + tasa) + recargo_leido
                 else:
                     total = subtotal_leido
@@ -10696,7 +10900,7 @@ class FacturasRecibidasTab:
                         and abs(subtotal_leido + igv_leido + recargo_leido - total) <= 0.10):
                     base, igv = subtotal_leido, igv_leido
                 elif _documento_con_igv(tipo_doc):
-                    tasa = 0.105 if "10.5%" in tipo_doc else 0.18
+                    tasa = _tasa_igv_tipo(tipo_doc)
                     base = (total - recargo_leido) / (1.0 + tasa)
                     igv = total - base - recargo_leido
                 else:
@@ -11920,7 +12124,7 @@ COALESCE((SELECT SUM(p.monto_pagado) FROM pagos_comprobantes p WHERE p.id_factur
 
         def _tasa_edit():
             texto = str(ent_tipo.get() or "")
-            return 0.105 if "10.5%" in texto else 0.18
+            return _tasa_igv_tipo(texto)
 
         def _num_edit(entrada):
             try:
@@ -13731,6 +13935,9 @@ class CuentasPorPagarTab:
             try:
                 if not v_pago.winfo_exists():
                     return
+                # No reactivar -topmost mientras el selector de archivos está abierto.
+                if getattr(v_pago, "_dialogo_archivo_abierto", False):
+                    return
                 v_pago.deiconify()
                 v_pago.lift()
                 v_pago.attributes("-topmost", True)
@@ -13998,6 +14205,17 @@ class CuentasPorPagarTab:
                     var_comision.set(True)
                     ent_comision.delete(0, "end")
                     ent_comision.insert(0, formatear_numero_entrada(_com_ia))
+                    # 🏦 Igual que al marcar el check: si el pago era por el
+                    #    total pendiente, el monto debe incluir la comisión.
+                    _monto_actual = (_a_numero(ent_monto.get())
+                                     if ent_monto.get().strip() else 0.0)
+                    if (not comision_factura
+                            and (not ent_monto.get().strip()
+                                 or abs(_monto_actual - pendiente_total) < 0.01
+                                 or abs(_monto_actual - (pendiente_total + _com_ia)) < 0.01)):
+                        ent_monto.delete(0, "end")
+                        ent_monto.insert(0, formatear_numero_entrada(
+                            pendiente_total + _com_ia))
                     avisos.append("comisión " + formatear_moneda(_com_ia))
                 except Exception:
                     pass
@@ -14103,7 +14321,8 @@ class CuentasPorPagarTab:
 
         def cargar_pdf_soporte():
             ruta = seleccionar_archivo_dialogo("Seleccionar comprobante de pago",
-                                              [("PDF o imagen", "*.pdf;*.png;*.jpg;*.jpeg")])
+                                              [("PDF o imagen", "*.pdf;*.png;*.jpg;*.jpeg")],
+                                              parent=v_pago)
             if not ruta:
                 return
             self._soporte_pago = ruta
@@ -15197,7 +15416,7 @@ class NotasCreditoTab:
     def _tasa(self):
         if "sin IGV" in self.combo_tipo.get():
             return 0.0
-        return 0.105 if "10.5" in self.combo_tipo.get() else 0.18
+        return _tasa_igv_tipo(self.combo_tipo.get())
 
     def _recalcular(self, origen="base"):
         if self._recargando:
