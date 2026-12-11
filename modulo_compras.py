@@ -432,6 +432,16 @@ def monto_del_comprobante(texto):
     """
     import re as _re
     try:
+        # 🎯 El monto está etiquetado «Monto»; el OCR a veces lee «S/» como «SI».
+        #    Se busca esa etiqueta y el primer importe cercano para no confundir
+        #    la cuenta de destino (193-7218112-0-21) con el monto (112.00).
+        _monto_etiquetado = _re.search(
+            r"\bMONTO\b[\s\S]{0,400}?(?:S[I1/.]|S/\.?|SI)\s*([0-9][0-9.,]*)",
+            str(texto or ""), _re.IGNORECASE)
+        if _monto_etiquetado:
+            _v = _numero_peru(_monto_etiquetado.group(1))
+            if _v > 0:
+                return float(_v)
         lineas = [l.strip() for l in str(texto or "").splitlines() if l.strip()]
         for l in lineas:
             bajo = l.lower()
@@ -2226,6 +2236,19 @@ def extraer_numero_operacion(texto):
     """
     if not str(texto or "").strip():
         return ""
+    # 🎯 BCP/constancias: «Código de solicitud» es el N° de operación. El OCR
+    #    separa la etiqueta del número, así que se busca en los 350 caracteres
+    #    siguientes y se prefiere un número de 8 a 12 dígitos (no la fecha ni
+    #    los grupos de la cuenta).
+    for _etiqueta in (
+            r"C[OÓ]DIGO\s+DE\s+SOLICITUD",
+            r"N[UÚ]MERO\s+DE\s+OPERACI[OÓ]N",
+            r"N[°º]\s*DE\s*OPERACI[OÓ]N"):
+        _m_op = re.search(_etiqueta + r"([\s\S]{0,350})",
+                          str(texto), re.IGNORECASE)
+        if _m_op:
+            for _n in re.findall(r"\d{8,12}", _m_op.group(1)):
+                return _n
     plano = " ".join(str(texto).upper().split())
     patrones = (
         r"(?:N(?:RO|R|\u00ba|\u00b0|O)?\.?\s*[\u00ba\u00b0]?\s*:?\s*(?:DE\s+|DEL\s+)?)?"
@@ -3436,7 +3459,7 @@ def _leer_pago_con_ia(ruta):
     if ia_gemini is None:
         return None
     try:
-        resultado = ia_gemini.leer_comprobante_pago(ruta)
+        resultado = ia_gemini.leer_comprobante_pago(ruta, timeout_ms=15000)
     except Exception as e:
         print("Aviso - comprobante de pago IA:", e)
         return None
@@ -3548,10 +3571,11 @@ def _marcar_pagado_por_tercero(ventana, proveedor, beneficiario, var_tercero=Non
             origen = "titular"
         # Si no hay titular, se mantiene la lógica anterior.
         if not elegido:
-            # El «beneficiario» es a quien se le PAGA (el proveedor), no quien
-            # paga; no sirve para marcar «pagada por un tercero». Solo el
-            # ordenante (quien envía) o el titular de la cuenta.
-            for etiqueta, nombre in (("ordenante", ordenante),):
+            # Si el comprobante fue enviado/pagado a un nombre distinto del
+            # proveedor, se marca como pago de un tercero y se registra ese
+            # nombre (ej. transferencia a Fabiola Carolina Collie P. para una
+            # factura de REAL BRANDS S.A.C.).
+            for etiqueta, nombre in (("beneficiario", beneficiario), ("ordenante", ordenante)):
                 nombre = _nombre_tercero_valido(nombre)
                 if nombre and not _nombres_parecidos(prov, nombre):
                     elegido = nombre
@@ -5978,6 +6002,8 @@ class FacturasRecibidasTab:
                 except: conn.rollback()
                 try: cursor.execute("ALTER TABLE facturas_recibidas ADD COLUMN IF NOT EXISTS delivery NUMERIC DEFAULT 0;"); conn.commit()
                 except: conn.rollback()
+                try: cursor.execute("ALTER TABLE facturas_recibidas ADD COLUMN IF NOT EXISTS op_exonerada NUMERIC DEFAULT 0;"); conn.commit()
+                except: conn.rollback()
                 try: cursor.execute("ALTER TABLE pagos_comprobantes ADD COLUMN IF NOT EXISTS comision NUMERIC DEFAULT 0;"); conn.commit()
                 except: conn.rollback()
                 _SCHEMA_COMPRAS_OK = True
@@ -6927,6 +6953,13 @@ class FacturasRecibidasTab:
             #    igual que en el Programa de Flota: la base y el IGV se calculan solos.
             monto_total = 0.0
             base_leida = 0.0
+            exonerada_leida = _a_numero(datos.get("op_exonerada"))
+            try:
+                if hasattr(self, "ent_exonerada"):
+                    self.ent_exonerada.delete(0, tk.END)
+                    self.ent_exonerada.insert(0, formatear_numero_entrada(exonerada_leida))
+            except Exception:
+                pass
             try:
                 if datos.get("total"):
                     monto_total = float(datos["total"])
@@ -7866,6 +7899,19 @@ class FacturasRecibidasTab:
         self.ent_subtotal.pack(fill="x", padx=10, pady=(0, 4))
         self.ent_subtotal.bind("<KeyRelease>", self.actualizar_totales)
 
+        # 🧾 Operación exonerada: no lleva IGV. El IGV se calcula solo sobre
+        #    la base gravada (el monto base de arriba).
+        ctk.CTkLabel(self.f_form, text="Op. Exonerada (S/., sin IGV):",
+                     font=("Arial", 11, "bold")).pack(anchor="w", padx=10)
+        self.ent_exonerada = ctk.CTkEntry(self.f_form, placeholder_text="0.00")
+        self.ent_exonerada.pack(fill="x", padx=10, pady=(0, 2))
+        self.ent_exonerada.insert(0, "0")
+        self.ent_exonerada.bind("<KeyRelease>", self.actualizar_totales)
+        ctk.CTkLabel(self.f_form,
+                     text="Si la factura tiene Op. Exonerada, en el monto base escriba solo la parte gravada.",
+                     font=("Arial", 9, "italic"), text_color="#555555",
+                     wraplength=300, justify="left").pack(anchor="w", padx=10, pady=(0, 8))
+
         self.lbl_nota_modo = ctk.CTkLabel(self.f_form, text="", font=("Arial", 10, "italic"), text_color="#555555", wraplength=300, justify="left")
         self.lbl_nota_modo.pack(anchor="w", padx=10, pady=(0, 8))
         self._refrescar_etiqueta_modo()
@@ -7911,6 +7957,8 @@ class FacturasRecibidasTab:
         f_tot.pack(fill="x", padx=10, pady=(5, 10))
         self.lbl_base = ctk.CTkLabel(f_tot, text=f"Monto Base (Subtotal): {formatear_moneda(0)}", font=("Arial", 11), text_color="#555")
         self.lbl_base.pack(anchor="w", padx=10, pady=(5, 0))
+        self.lbl_exonerada = ctk.CTkLabel(f_tot, text=f"Op. Exonerada: {formatear_moneda(0)}", font=("Arial", 11), text_color="#555")
+        self.lbl_exonerada.pack(anchor="w", padx=10, pady=(0, 0))
         self.lbl_impuesto = ctk.CTkLabel(f_tot, text=f"IGV (18%): {formatear_moneda(0)}", font=("Arial", 11), text_color="#555")
         self.lbl_impuesto.pack(anchor="w", padx=10, pady=(0, 0))
         self.lbl_recargo = ctk.CTkLabel(f_tot, text=f"Recargo al consumo: {formatear_moneda(0)}", font=("Arial", 11), text_color="#555")
@@ -9250,6 +9298,12 @@ class FacturasRecibidasTab:
             return 0.0
         return parsear_monto_texto(self.ent_recargo.get())
 
+    def _exonerada_tecleada(self):
+        """Op. Exonerada digitada: parte del total que no lleva IGV."""
+        if not hasattr(self, "ent_exonerada"):
+            return 0.0
+        return max(0.0, parsear_monto_texto(self.ent_exonerada.get()))
+
     def _ajuste_tecleado(self):
         """Ajuste en soles (puede ser negativo) para igualar el total impreso."""
         if not hasattr(self, "ent_ajuste"):
@@ -9273,8 +9327,9 @@ class FacturasRecibidasTab:
             self.ent_subtotal.delete(0, tk.END)
         except Exception:
             pass
-        for atributo, valor in (("ent_recargo", "0"), ("ent_ajuste", "0"),
-                                ("ent_detraccion", "0"), ("ent_delivery", "0")):
+        for atributo, valor in (("ent_recargo", "0"), ("ent_exonerada", "0"),
+                                ("ent_ajuste", "0"), ("ent_detraccion", "0"),
+                                ("ent_delivery", "0")):
             try:
                 entrada = getattr(self, atributo, None)
                 if entrada is not None:
@@ -9296,13 +9351,14 @@ class FacturasRecibidasTab:
         """
         valor = self._monto_tecleado()
         recargo = self._recargo_tecleado()
+        exonerada = self._exonerada_tecleada()
         ajuste = self._ajuste_tecleado()
         if self._es_factura():
             tasa = self._tasa_igv()
             if self.modo_monto == "CON_IGV":
-                # Lo digitado es el total del documento: se descuentan el
-                # recargo al consumo (no gravado) y el ajuste por redondeo.
-                gravado = max(valor - recargo - ajuste, 0.0)
+                # Lo digitado es el total del documento: se descuentan la
+                # operación exonerada, el recargo y el ajuste por redondeo.
+                gravado = max(valor - exonerada - recargo - ajuste, 0.0)
                 subtotal = gravado / (1.0 + tasa)
                 igv = gravado - subtotal
             else:
@@ -9312,7 +9368,7 @@ class FacturasRecibidasTab:
             # Boletas, recibos por honorarios y otros: no llevan IGV en el monto.
             subtotal = valor
             igv = 0.0
-        total = subtotal + igv + recargo + ajuste
+        total = subtotal + igv + exonerada + recargo + ajuste
         return round(subtotal, 2), round(igv, 2), round(total, 2)
 
     def _refrescar_etiqueta_modo(self):
@@ -9363,6 +9419,7 @@ class FacturasRecibidasTab:
         try:
             subtotal, igv, total = self._montos_ingresados()
             recargo = self._recargo_tecleado()
+            exonerada = self._exonerada_tecleada()
             ajuste = self._ajuste_tecleado()
             ui_pct = _a_numero_estricto(self.ent_detraccion.get())
         except ValueError:
@@ -9375,6 +9432,11 @@ class FacturasRecibidasTab:
         try:
             self.chk_redondeo_det.configure(
                 state="normal" if "Recibo" not in tipo else "disabled")
+        except Exception:
+            pass
+        try:
+            self.lbl_exonerada.configure(
+                text=f"Op. Exonerada: {formatear_moneda(exonerada)}")
         except Exception:
             pass
 
@@ -9704,6 +9766,7 @@ class FacturasRecibidasTab:
             subtotal, imp_calculado, total_calculado = self._montos_ingresados()
         except ValueError:
             return messagebox.showerror("Error", "El monto ingresado no es válido.")
+        exonerada = self._exonerada_tecleada()
 
         # 🚫 Una factura sin monto quedaría como "ya cancelada" y no se podría pagar
         if not total_calculado or total_calculado <= 0:
@@ -9951,12 +10014,12 @@ class FacturasRecibidasTab:
                     return
             cursor.execute("""
                 INSERT INTO facturas_recibidas (tipo_documento, numero_documento, fecha, proveedor, descripcion, evento_asociado, subtotal, impuesto, total, archivo_ruta, dias_credito, det_porcentaje, det_monto, categoria, ruc, id_orden_servicio, orden_servicio,
-                                                pagado_por_tercero, soporte_pago_tercero, es_compra_cruzada, comision_interbancaria, es_interbancario)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                                pagado_por_tercero, soporte_pago_tercero, es_compra_cruzada, comision_interbancaria, es_interbancario, op_exonerada)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id
             """, (tipo, nro_doc, fecha, prov, desc, evento, subtotal, imp, tot_bruto, ruta_para_guardar(ruta_final), dias, det_pct, det_monto, categoria, ruc_val, orden_id, orden_txt,
                   cruzada["tercero"] if cruzada["activa"] else "", ruta_soporte_tercero,
-                  bool(cruzada["activa"]), cruzada["comision"], bool(cruzada["interbancario"])))
+                  bool(cruzada["activa"]), cruzada["comision"], bool(cruzada["interbancario"]), exonerada))
             try:
                 id_factura_nueva = int(cursor.fetchone()[0])
             except Exception:
@@ -13173,7 +13236,7 @@ class CuentasPorPagarTab:
 
         ctk.CTkLabel(f, text="📎 Comprobante de pago (se asignará a todas):",
                      font=("Arial", 11, "bold")).pack(anchor="w", pady=(10, 0))
-        estado_comp = {"ruta": ""}
+        estado_comp = {"ruta": "", "datos": {}}
         lbl_comp = ctk.CTkLabel(f, text="Sin comprobante cargado", font=("Arial", 10),
                                 text_color="#999999", anchor="w")
 
@@ -13184,8 +13247,100 @@ class CuentasPorPagarTab:
             else:
                 lbl_comp.configure(text="Sin comprobante cargado", text_color="#999999")
 
+        def _marcar_tercero_detectado(nombre):
+            """Marca «Pagada por un tercero» si el comprobante lo pagó otra persona/empresa."""
+            try:
+                _tercero = _nombre_tercero_valido(nombre)
+                _empresa = _empresa_configurada()
+                _provs = [str(p.get("prov") or "").strip()
+                          for p in pendientes if str(p.get("prov") or "").strip()]
+                if (_tercero and _empresa
+                        and not _nombres_parecidos(_empresa, _tercero)
+                        and all(not _nombres_parecidos(p, _tercero) for p in _provs)):
+                    var_cruzada.set(True)
+                    _mostrar_cruzada()
+                    ent_tercero.delete(0, tk.END)
+                    ent_tercero.insert(0, _tercero)
+                    try:
+                        estado_comp["datos"] = {
+                            "tercero": _tercero,
+                            "operacion": ent_oper.get().strip(),
+                            "fecha": ent_fecha.get().strip(),
+                        }
+                    except Exception:
+                        estado_comp["datos"] = {"tercero": _tercero}
+                    try:
+                        if not ent_oper_dev.get().strip() and ent_oper.get().strip():
+                            ent_oper_dev.insert(0, ent_oper.get().strip())
+                    except Exception:
+                        pass
+                    try:
+                        if ent_fecha.get().strip():
+                            _f_cruz = (_fecha_dd_mm_aaaa(ent_fecha.get().strip())
+                                       or ent_fecha.get().strip())
+                            ent_fec_dev.delete(0, tk.END)
+                            ent_fec_dev.insert(0, _f_cruz)
+                    except Exception:
+                        pass
+                    messagebox.showwarning(
+                        "Pago de un tercero",
+                        "El comprobante fue pagado por:\n%s\n\n"
+                        "Se marcó «Pagada por un tercero»." % _tercero,
+                        parent=v)
+            except Exception as e_tercero:
+                print("Aviso - tercero del comprobante:", e_tercero)
+
         def aplicar_ocr(ruta):
             """🔎 Lee el comprobante con IA y rellena el monto y el N° de operación."""
+            # ⚡ OCR rápido primero: si ya trae operación, fecha y monto,
+            #    no hacemos esperar a la IA.
+            _texto_ocr_previo = ""
+            try:
+                _texto_ocr_previo = leer_ocr_windows(ruta) or ""
+            except Exception as e_ocr_fast:
+                print("[OCR comprobante] OCR rápido:", e_ocr_fast)
+            if _texto_ocr_previo.strip():
+                try:
+                    _num_ocr = extraer_numero_operacion(_texto_ocr_previo) or ""
+                    _fecha_ocr = extraer_fecha_comprobante(_texto_ocr_previo) or ""
+                    _monto_ocr = float(monto_del_comprobante(_texto_ocr_previo) or 0)
+                    _com_ocr = float(comision_del_comprobante(_texto_ocr_previo) or 0)
+                except Exception:
+                    _num_ocr, _fecha_ocr, _monto_ocr, _com_ocr = "", "", 0.0, 0.0
+                if _num_ocr and _fecha_ocr and _monto_ocr > 0:
+                    _monto_ocr = _monto_pago_coherente(_monto_ocr, total_pendiente)
+                    _avisos_ocr = []
+                    try:
+                        ent_oper.delete(0, tk.END)
+                        ent_oper.insert(0, str(_num_ocr))
+                        _avisos_ocr.append("N° operación: " + str(_num_ocr))
+                    except Exception:
+                        pass
+                    try:
+                        _f_ocr = _fecha_dd_mm_aaaa(_fecha_ocr) or _fecha_ocr
+                        ent_fecha.delete(0, tk.END)
+                        ent_fecha.insert(0, _f_ocr)
+                        _avisos_ocr.append("Fecha: " + _f_ocr)
+                    except Exception:
+                        pass
+                    if _monto_ocr > 0:
+                        try:
+                            ent_monto.delete(0, tk.END)
+                            ent_monto.insert(0, formatear_numero_entrada(_monto_ocr))
+                            actualizar_calc()
+                            _avisos_ocr.append("Monto: %.2f" % _monto_ocr)
+                        except Exception:
+                            pass
+                    try:
+                        lbl_comp.configure(
+                            text="📎 " + os.path.basename(ruta)
+                                 + "   ·   " + " · ".join(_avisos_ocr),
+                            text_color="#1e8449")
+                    except Exception:
+                        pass
+                    _marcar_tercero_detectado(
+                        nombre_tercero_desde_texto(_texto_ocr_previo))
+                    return _avisos_ocr
             # 🤖 1) Lectura con IA (Gemini).
             _datos_ia = _leer_pago_con_ia(ruta)
             if _datos_ia:
@@ -13223,6 +13378,9 @@ class CuentasPorPagarTab:
                         text_color="#1e8449")
                 except Exception:
                     pass
+                _marcar_tercero_detectado(
+                    _datos_ia.get("titular") or _datos_ia.get("beneficiario")
+                    or _datos_ia.get("ordenante"))
                 return _avisos_ia
             try:
                 lbl_comp.configure(text="⏳ Analizando OCR del comprobante... espere",
@@ -13231,7 +13389,8 @@ class CuentasPorPagarTab:
             except Exception:
                 pass
             try:
-                texto = _ocr_comprobante_con_reintentos([ruta]) or ""
+                texto = _texto_ocr_previo if _texto_ocr_previo.strip() else (
+                    _ocr_comprobante_con_reintentos([ruta]) or "")
                 if not texto.strip():
                     texto = leer_ocr_windows(ruta) or ""
                 if not texto.strip():
@@ -13301,6 +13460,10 @@ class CuentasPorPagarTab:
                                        text_color="#1e8449")
                 except Exception:
                     pass
+            try:
+                _marcar_tercero_detectado(nombre_tercero_desde_texto(texto))
+            except Exception:
+                pass
             return avisos
 
         f_comp = ctk.CTkFrame(f, fg_color="transparent")
@@ -13316,6 +13479,54 @@ class CuentasPorPagarTab:
         ctk.CTkButton(f_comp, text="📎 Cargar archivo", height=30, font=("Arial", 11, "bold"),
                       fg_color="#16a085", hover_color="#11806a",
                       command=cargar_comp).pack(side="left", fill="x", expand=True)
+
+        def _recibir_escaneo_pago(ruta, operacion="", fecha="", monto=0.0, comision=0.0):
+            """Mismo resultado que el escaneo de UNA factura."""
+            if not ruta:
+                return
+            estado_comp["ruta"] = ruta
+            actualizar_lbl_comp()
+            _avisos = []
+            try:
+                if operacion:
+                    ent_oper.delete(0, tk.END)
+                    ent_oper.insert(0, str(operacion))
+                    _avisos.append("N° operación: " + str(operacion))
+            except Exception:
+                pass
+            try:
+                if fecha:
+                    _f = _fecha_dd_mm_aaaa(str(fecha)) or str(fecha)
+                    ent_fecha.delete(0, tk.END)
+                    ent_fecha.insert(0, _f)
+                    _avisos.append("Fecha: " + _f)
+            except Exception:
+                pass
+            try:
+                _total_scan = float(monto or 0) + float(comision or 0)
+                if _total_scan > 0:
+                    ent_monto.delete(0, tk.END)
+                    ent_monto.insert(0, formatear_numero_entrada(_total_scan))
+                    actualizar_calc()
+                    _avisos.append("Monto: %.2f" % _total_scan)
+            except Exception:
+                pass
+            try:
+                lbl_comp.configure(
+                    text="📎 " + os.path.basename(ruta)
+                         + ("   ·   " + " · ".join(_avisos) if _avisos else ""),
+                    text_color="#1e8449")
+            except Exception:
+                pass
+
+        def escanear_comprobante_varias():
+            # 🖨️ Mismo escáner, IA y OCR que el comprobante de pago.
+            escanear_comp()
+
+        ctk.CTkButton(f_comp, text="🖨️ Escanear", width=110, height=30,
+                      font=("Arial", 11, "bold"), fg_color="#8e44ad",
+                      hover_color="#71368a", command=escanear_comprobante_varias).pack(
+            side="left", padx=(6, 0))
 
         def escanear_comp():
             try:
@@ -13479,6 +13690,45 @@ class CuentasPorPagarTab:
                 lbl_sop_tercero.configure(text="Sin soporte del pago al tercero",
                                           text_color="#999999")
 
+        def _usar_datos_del_comprobante_principal():
+            """Si el soporte está en blanco, usa nombre/operación/fecha del comprobante principal."""
+            try:
+                _datos = estado_comp.get("datos") or {}
+                _nombre = str(_datos.get("tercero") or ent_tercero.get() or "").strip()
+                _oper = str(_datos.get("operacion") or ent_oper.get() or "").strip()
+                _fecha = str(_datos.get("fecha") or ent_fecha.get() or "").strip()
+                if _nombre:
+                    ent_tercero.delete(0, tk.END)
+                    ent_tercero.insert(0, _nombre)
+                if _oper and not ent_oper_dev.get().strip():
+                    ent_oper_dev.insert(0, _oper)
+                if _fecha:
+                    _f = _fecha_dd_mm_aaaa(_fecha) or _fecha
+                    ent_fec_dev.delete(0, tk.END)
+                    ent_fec_dev.insert(0, _f)
+                if _nombre or _oper or _fecha:
+                    lbl_sop_tercero.configure(
+                        text=("⚠️ Soporte en blanco/no legible. Se usaron los datos del "
+                              "comprobante principal: %s · %s · %s"
+                              % (_nombre or "-", _oper or "-", _fecha or "-")),
+                        text_color="#b9770e")
+                    messagebox.showwarning(
+                        "Soporte del tercero",
+                        "El archivo del soporte está en blanco o no se pudo leer.\n\n"
+                        "Se completaron el tercero, N° de operación y fecha con los datos del "
+                        "comprobante principal. Si el soporte es otro documento, vuelva a "
+                        "escanearlo/cargarlo.",
+                        parent=v)
+                else:
+                    _pintar_sop_tercero()
+                    messagebox.showwarning(
+                        "Soporte del tercero",
+                        "El soporte está en blanco o no se pudo leer. Complete los datos a mano "
+                        "o vuelva a escanearlo.",
+                        parent=v)
+            except Exception as e_sop:
+                print("Aviso - soporte del tercero:", e_sop)
+
         def _aplicar_ocr_soporte(ruta_sop):
             """🔎 Lee el soporte del pago al tercero y completa el N° de operación."""
             try:
@@ -13494,8 +13744,9 @@ class CuentasPorPagarTab:
                 texto = ""
             if not texto.strip():
                 _pintar_sop_tercero()
+                _usar_datos_del_comprobante_principal()
                 return
-            numero, monto = "", 0.0
+            numero, monto, nombre, fecha = "", 0.0, "", ""
             try:
                 numero = extraer_numero_operacion(texto) or ""
             except Exception:
@@ -13504,7 +13755,22 @@ class CuentasPorPagarTab:
                 monto = monto_del_comprobante(texto) or 0.0
             except Exception:
                 monto = 0.0
+            try:
+                nombre = nombre_tercero_desde_texto(texto) or ""
+            except Exception:
+                nombre = ""
+            try:
+                fecha = extraer_fecha_comprobante(texto) or ""
+            except Exception:
+                fecha = ""
             avisos = []
+            if nombre:
+                try:
+                    ent_tercero.delete(0, tk.END)
+                    ent_tercero.insert(0, nombre)
+                except Exception:
+                    pass
+                avisos.append("Tercero: " + nombre)
             if numero:
                 try:
                     ent_oper_dev.delete(0, tk.END)
@@ -13512,8 +13778,19 @@ class CuentasPorPagarTab:
                 except Exception:
                     pass
                 avisos.append("N° operación: " + str(numero))
+            if fecha:
+                try:
+                    _f_sop = _fecha_dd_mm_aaaa(str(fecha)) or str(fecha)
+                    ent_fec_dev.delete(0, tk.END)
+                    ent_fec_dev.insert(0, _f_sop)
+                except Exception:
+                    pass
+                avisos.append("Fecha: " + str(fecha))
             if monto and float(monto) > 0:
                 avisos.append("Monto: %.2f" % float(monto))
+            if not (nombre or numero or fecha):
+                _usar_datos_del_comprobante_principal()
+                return
             try:
                 if avisos:
                     lbl_sop_tercero.configure(
@@ -14243,6 +14520,30 @@ class CuentasPorPagarTab:
                 pass
 
         def _aplicar_datos_comprobante(ruta_archivo):
+            # ⚡ OCR rápido primero: evita esperar 20-30 s a la IA si ya leyó todo.
+            _texto_ocr_previo = ""
+            try:
+                _texto_ocr_previo = leer_ocr_windows(ruta_archivo) or ""
+            except Exception as e_ocr_fast:
+                print("[OCR comprobante] OCR rápido:", e_ocr_fast)
+            if _texto_ocr_previo.strip():
+                try:
+                    _num_ocr = extraer_numero_operacion(_texto_ocr_previo) or ""
+                    _fecha_ocr = extraer_fecha_comprobante(_texto_ocr_previo) or ""
+                    _monto_ocr = float(monto_del_comprobante(_texto_ocr_previo) or 0)
+                    _com_ocr = float(comision_del_comprobante(_texto_ocr_previo) or 0)
+                except Exception:
+                    _num_ocr, _fecha_ocr, _monto_ocr, _com_ocr = "", "", 0.0, 0.0
+                if _num_ocr and _fecha_ocr and _monto_ocr > 0:
+                    _datos_ocr = {
+                        "fecha": _fecha_ocr,
+                        "operacion": _num_ocr,
+                        "monto": _monto_ocr,
+                        "comision": _com_ocr,
+                        "beneficiario": nombre_tercero_desde_texto(_texto_ocr_previo),
+                    }
+                    _aplicar_datos_pago_ia(_datos_ocr, ruta_archivo)
+                    return
             # 🤖 1) Lectura con IA (Gemini): fecha, monto, operación y comisión.
             try:
                 lbl_soporte.configure(text="🤖 Leyendo el comprobante con IA...",

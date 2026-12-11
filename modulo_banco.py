@@ -30,6 +30,12 @@ import subprocess
 import tempfile
 import threading
 import transferencias_soporte as tx_soporte
+
+try:
+    import ia_gemini
+except Exception as _error_ia_gemini:  # pragma: no cover
+    ia_gemini = None
+    print("Aviso - IA Gemini no disponible en Banco:", _error_ia_gemini)
 from datetime import datetime
 
 from colores_montos import preparar as preparar_colores_montos, filtrar_todas as filtrar_montos_negativos
@@ -347,21 +353,87 @@ def ordenar_categorias_principales(principales):
     return sorted([str(p) for p in (principales or []) if str(p).strip()], key=clave)
 
 
-def cargar_categorias_gastos():
+CATEGORIAS_GASTOS_FILE = os.path.join(str(DATA_DIR), "categorias_gastos.json")
+
+
+def _categorias_gastos_locales():
+    """Categorías del archivo local o de la configuración (respaldo sin conexión)."""
+    try:
+        if os.path.exists(CATEGORIAS_GASTOS_FILE):
+            with open(CATEGORIAS_GASTOS_FILE, "r", encoding="utf-8") as f:
+                cats = json.load(f)
+            if isinstance(cats, dict):
+                return {k: (v if isinstance(v, list) else []) for k, v in cats.items()}
+    except Exception as e:
+        print(f"[Categorías de gastos] No se pudo leer el respaldo local: {e}")
     cfg = leer_config_disco()
     if "categorias_gastos" in cfg and isinstance(cfg["categorias_gastos"], dict):
-        cats = cfg["categorias_gastos"]
-        return {k: (v if isinstance(v, list) else []) for k, v in cats.items()}
+        return {k: (v if isinstance(v, list) else [])
+                for k, v in cfg["categorias_gastos"].items()}
     return dict(CATEGORIAS_GASTOS_DEFAULT)
 
 
-def guardar_categorias_gastos(cats):
-    """Guarda las categorías principales y sus subcategorías en la configuración.
+def _asegurar_tabla_categorias_gastos(cursor):
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS categorias_gastos (
+            id SERIAL PRIMARY KEY,
+            principal VARCHAR(200) NOT NULL,
+            categoria VARCHAR(200) NOT NULL,
+            actualizado TIMESTAMP DEFAULT NOW(),
+            UNIQUE (principal, categoria)
+        )
+    """)
 
-    Es la MISMA lista que comparten Banco, Compras y las estadísticas financieras,
-    por eso se guarda en config_local.json igual que el resto de parámetros.
-    Devuelve True si se pudo escribir en el disco.
+
+def _guardar_categorias_en_bd(cursor, limpias):
+    cursor.execute("DELETE FROM categorias_gastos")
+    for principal, subs in limpias.items():
+        for categoria in subs:
+            cursor.execute(
+                "INSERT INTO categorias_gastos (principal, categoria, actualizado) "
+                "VALUES (%s, %s, NOW())",
+                (principal, categoria))
+
+
+def cargar_categorias_gastos():
+    """Categorías desde Supabase (cada programa tiene su base).
+
+    Si la nube no está disponible, usa el respaldo local. Si la tabla está
+    vacía, la siembra con las categorías locales/antiguas una sola vez.
     """
+    conn = conectar_db(silencioso=True)
+    if conn:
+        try:
+            cursor = conn.cursor()
+            _asegurar_tabla_categorias_gastos(cursor)
+            conn.commit()
+            cursor.execute(
+                "SELECT principal, categoria FROM categorias_gastos "
+                "ORDER BY principal ASC, categoria ASC")
+            filas = cursor.fetchall()
+            if filas:
+                cats = {}
+                for principal, categoria in filas:
+                    cats.setdefault(str(principal), []).append(str(categoria))
+                return cats
+            # Primera vez en la nube: subir las categorías que ya existían.
+            locales = _categorias_gastos_locales()
+            _guardar_categorias_en_bd(cursor, locales)
+            conn.commit()
+            return locales
+        except Exception as e:
+            print(f"[Categorías de gastos] No se pudo leer de Supabase: {e}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        finally:
+            liberar_conexion(conn)
+    return _categorias_gastos_locales()
+
+
+def guardar_categorias_gastos(cats):
+    """Guarda las categorías en Supabase; deja copia local como respaldo."""
     try:
         limpias = {}
         for principal, subs in (cats or {}).items():
@@ -374,9 +446,39 @@ def guardar_categorias_gastos(cats):
         for principal in list(limpias):
             if not limpias[principal]:
                 limpias[principal] = ["Varios"]
-        cfg = leer_config_disco()
-        cfg["categorias_gastos"] = limpias
-        return bool(guardar_config_disco(cfg))
+        # Copia local (respaldo y para poder leer sin conexión).
+        try:
+            os.makedirs(os.path.dirname(CATEGORIAS_GASTOS_FILE), exist_ok=True)
+            with open(CATEGORIAS_GASTOS_FILE, "w", encoding="utf-8") as f:
+                json.dump(limpias, f, ensure_ascii=False, indent=4)
+        except Exception as e_local:
+            print(f"[Categorías de gastos] No se pudo guardar el respaldo local: {e_local}")
+        conn = conectar_db(silencioso=True)
+        if not conn:
+            print("[Categorías de gastos] Sin conexión: se guardó solo el respaldo local.")
+            return False
+        try:
+            cursor = conn.cursor()
+            _asegurar_tabla_categorias_gastos(cursor)
+            _guardar_categorias_en_bd(cursor, limpias)
+            conn.commit()
+            # Compatibilidad con módulos que todavía lean configuracion.json.
+            try:
+                cfg = leer_config_disco()
+                cfg["categorias_gastos"] = limpias
+                guardar_config_disco(cfg)
+            except Exception:
+                pass
+            return True
+        except Exception as e:
+            print(f"[Categorías de gastos] No se pudo guardar en Supabase: {e}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            return False
+        finally:
+            liberar_conexion(conn)
     except Exception as e:
         print(f"[Categorías de gastos] No se pudieron guardar: {e}")
         return False
@@ -3658,9 +3760,37 @@ class ModuloBancoApp:
             aviso = "No se pudo armar el PDF (" + str(exc) + "); se adjunta la imagen."
         return paginas, pdf, aviso
 
-    def _escanear_transferencia_ocr(self, config, motor):
+    def _leer_pago_ia(self, ruta):
+        """Lee un comprobante de transferencia con Gemini (fecha, monto, N°)."""
+        if ia_gemini is None:
+            return None
+        try:
+            resultado = ia_gemini.leer_comprobante_pago(ruta)
+        except Exception as e:
+            print("[Banco] IA comprobante de pago:", e)
+            return None
+        if resultado.get("ok") and resultado.get("datos"):
+            return resultado["datos"]
+        print("[Banco] IA comprobante de pago:", resultado.get("error"))
+        return None
+
+    def _datos_pago_tx(self, datos_ia):
+        """Adapta lo leído por la IA al formato del comprobante de transferencia."""
+        datos_ia = datos_ia or {}
+        return {
+            "fecha": datos_ia.get("fecha") or "",
+            "monto": datos_ia.get("monto") or 0.0,
+            "referencia": (datos_ia.get("operacion") or datos_ia.get("referencia")
+                           or datos_ia.get("numero_comprobante")
+                           or datos_ia.get("comprobante") or ""),
+            "comision": datos_ia.get("comision") or 0.0,
+        }
+
+    def _escanear_transferencia_ocr(self, config, motor, con_ocr=True):
         """Escanea a 300 ppp; si el OCR no lee bien, repite el escaneo a 600 ppp."""
         paginas, pdf, aviso = self._escanear_paginas(config, motor, 300)
+        if not con_ocr:
+            return paginas, pdf, "", aviso
         texto = self._lista_para_ocr(motor, paginas)
         if not self._ocr_suficiente(texto):
             try:
@@ -3820,19 +3950,42 @@ class ModuloBancoApp:
             except Exception:
                 progreso = None
 
+        def _combinar(ia, ocr):
+            """La IA manda; el OCR completa la referencia o el dato que falte."""
+            salida = dict(ocr or {})
+            for clave in ("fecha", "monto", "referencia", "comision"):
+                if (ia or {}).get(clave):
+                    salida[clave] = ia[clave]
+            return salida
+
         def trabajo():
             import escaner as motor
+            datos_ia_tx = {}
             if escanear:
+                paginas, archivo, texto, aviso = self._escanear_transferencia_ocr(
+                    config, motor, con_ocr=False)
+                datos_ia = self._leer_pago_ia(archivo or (paginas[0] if paginas else ""))
+                datos_ia_tx = self._datos_pago_tx(datos_ia) if datos_ia else {}
+                if datos_ia_tx.get("monto") and datos_ia_tx.get("referencia"):
+                    return {"archivo": archivo, "paginas": paginas,
+                            "datos": datos_ia_tx, "aviso": "", "texto": "", "ia": True}
                 paginas, archivo, texto, aviso = self._escanear_transferencia_ocr(config, motor)
             else:
                 paginas, archivo, texto, aviso = [], ruta, "", ""
+                datos_ia = self._leer_pago_ia(archivo)
+                datos_ia_tx = self._datos_pago_tx(datos_ia) if datos_ia else {}
+                if datos_ia_tx.get("monto") and datos_ia_tx.get("referencia"):
+                    return {"archivo": archivo, "paginas": [],
+                            "datos": datos_ia_tx, "aviso": "", "texto": "", "ia": True}
                 try:
                     texto, aviso = tx_soporte.leer_comprobante(archivo, extraer_texto_pdf, motor, fitz)
                 except Exception:
                     aviso = "No se pudo leer OCR; complete los datos manualmente."
+            datos_ocr = tx_soporte.datos_comprobante(texto, monto_del_comprobante)
             return {"archivo": archivo, "paginas": paginas,
-                    "datos": tx_soporte.datos_comprobante(texto, monto_del_comprobante),
-                    "aviso": aviso, "texto": texto}
+                    "datos": _combinar(datos_ia_tx, datos_ocr),
+                    "aviso": aviso, "texto": texto,
+                    "ia": bool(datos_ia_tx)}
 
         def aplicar(resultado):
             self.tx_archivo_ruta = resultado["archivo"]
@@ -3848,6 +4001,14 @@ class ModuloBancoApp:
                     entrada.insert(0, formatear_numero_entrada("%.2f" % float(valor)))
                 else:
                     entrada.insert(0, str(valor))
+            try:
+                _comision_leida = float(datos.get("comision") or 0)
+                if _comision_leida > 0:
+                    self.ent_tx_comision.delete(0, tk.END)
+                    self.ent_tx_comision.insert(
+                        0, formatear_numero_entrada("%.2f" % _comision_leida))
+            except Exception:
+                pass
 
         def terminado(resultado, error):
             try:
