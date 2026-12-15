@@ -115,7 +115,14 @@ CATEGORIAS_GASTOS_DEFAULT = {
 }
 
 def cargar_categorias_banco():
-    """Categorías de gasto configuradas en el módulo de Banco (config local)."""
+    """Categorías del gestor del Banco (Supabase del programa, con respaldo local)."""
+    try:
+        from modulo_banco import cargar_categorias_gastos
+        cats = cargar_categorias_gastos()
+        if isinstance(cats, dict):
+            return {k: (v if isinstance(v, list) else []) for k, v in cats.items()}
+    except Exception:
+        pass
     try:
         if os.path.exists(str(CONFIG_FILE)):
             with open(str(CONFIG_FILE), "r", encoding="utf-8") as f:
@@ -662,6 +669,14 @@ class EstadisticasFinancieraApp:
                             cats.add(c)
                 except Exception:
                     conn.rollback()
+                try:
+                    from modulo_banco import (cargar_categorias_eliminadas,
+                                              categoria_gasto_eliminada)
+                    _eliminadas_cat = cargar_categorias_eliminadas()
+                    cats = {c for c in cats
+                            if not categoria_gasto_eliminada(c, _eliminadas_cat)}
+                except Exception:
+                    pass
                 categorias = sorted(cats, key=lambda s: norm_txt(s))
 
                 # --- Catálogo de PLACAS (flota + compras + órdenes + unidades) ---
