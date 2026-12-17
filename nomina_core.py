@@ -221,6 +221,16 @@ def normalizar_texto(valor):
     return re.sub(r"\s+", " ", texto).strip().upper()
 
 
+def empleado_activo(registro):
+    """Activo real: ni el maestro de choferes ni la ficha de nomina lo dan de baja."""
+    if not registro:
+        return False
+    estado_chofer = normalizar_texto(registro.get("estado_chofer"))
+    estado_nomina = normalizar_texto(registro.get("estado"))
+    return (estado_chofer not in ("INACTIVO", "CESADO", "BAJA")
+            and estado_nomina not in ("CESADO", "INACTIVO"))
+
+
 def solo_digitos(valor):
     return re.sub(r"\D", "", str(valor or ""))
 
@@ -1167,6 +1177,39 @@ def listar_asignaciones(dni=None):
     return [dict(zip(columnas, fila)) for fila in (_consultar(sql, params) or [])]
 
 
+def empleado_tiene_asignacion(registro, desde=None, hasta=None):
+    """True si tiene horario/turno base o una asignación por rango vigente.
+
+    La asignación por rango (Nomina -> Personal -> Asignaciones) tiene prioridad
+    sobre los campos base del empleado; por eso el asistente debe contarla.
+    """
+    if not registro:
+        return False
+    if registro.get("horario_id") or registro.get("turno_id"):
+        return True
+    def _iso(valor):
+        if valor is None:
+            return None
+        if hasattr(valor, "strftime"):
+            return valor.strftime("%Y-%m-%d")
+        texto = str(valor).strip()[:10]
+        return texto or None
+    inicio = _iso(desde) or date.today().strftime("%Y-%m-%d")
+    fin = _iso(hasta) or date.today().strftime("%Y-%m-%d")
+    for asignacion in listar_asignaciones(registro.get("dni")):
+        if asignacion.get("activo") is False:
+            continue
+        if not (asignacion.get("horario_id") or asignacion.get("turno_id")):
+            continue
+        a_ini = _iso(asignacion.get("fecha_desde"))
+        a_fin = _iso(asignacion.get("fecha_hasta"))
+        if not a_ini:
+            continue
+        if a_ini <= fin and (not a_fin or a_fin >= inicio):
+            return True
+    return False
+
+
 def guardar_asignacion(datos, usuario="sistema"):
     dni = str(datos.get("dni") or "").strip()
     desde = fecha_iso(datos.get("fecha_desde"))
@@ -1306,12 +1349,7 @@ def listar_empleados(solo_activos=False, incluir_sin_chofer=True):
             })
         empleados.sort(key=lambda e: normalizar_texto(e["nombre"]))
     if solo_activos:
-        def _activo(registro):
-            estado_chofer = normalizar_texto(registro.get("estado_chofer"))
-            estado_nomina = normalizar_texto(registro.get("estado"))
-            return (estado_chofer not in ("INACTIVO", "CESADO", "BAJA")
-                    and estado_nomina not in ("CESADO", "INACTIVO"))
-        empleados = [e for e in empleados if _activo(e)]
+        empleados = [e for e in empleados if empleado_activo(e)]
     return empleados
 
 
@@ -1642,15 +1680,36 @@ def sugerir_dni(codigo_reloj, nombre_reloj, empleados=None, mapeos=None):
     return None, "SIN COINCIDENCIA", 0.0
 
 
-def personas_del_reloj():
-    """Personas detectadas en las marcaciones importadas, con su estado de mapeo."""
+def personas_del_reloj(solo_activos=True):
+    """Personas detectadas en las marcaciones importadas.
+
+    Por defecto solo devuelve códigos asociados a choferes activos: no muestra
+    exempleados inactivos ni códigos antiguos que no corresponden a un chofer
+    activo.
+    """
     filas = _consultar(
         "SELECT codigo_reloj, MAX(nombre_reloj), COUNT(*), MIN(fecha), MAX(fecha), "
         "       MAX(dni) FROM nom_marcaciones GROUP BY codigo_reloj ORDER BY MAX(nombre_reloj)") or []
+    activos = (listar_empleados(solo_activos=True, incluir_sin_chofer=False)
+               if solo_activos else [])
+    dnis_activos = {str(e.get("dni") or "").strip() for e in activos}
+    mapeos = listar_mapeos() if solo_activos else {}
     resultado = []
     for codigo, nombre, marcas, fmin, fmax, dni in filas:
+        dni = str(dni or "").strip()
+        if solo_activos:
+            sugerido = dni
+            if not sugerido and codigo in mapeos:
+                sugerido = str(mapeos[codigo].get("dni") or "").strip()
+            if not sugerido:
+                sugerido, _metodo, _conf = sugerir_dni(
+                    codigo, nombre or "", activos, mapeos)
+                sugerido = str(sugerido or "").strip()
+            if sugerido not in dnis_activos:
+                continue
+            dni = sugerido
         resultado.append({"codigo_reloj": codigo, "nombre_reloj": nombre or "", "marcas": marcas,
-                          "fecha_min": fmin, "fecha_max": fmax, "dni": dni or ""})
+                          "fecha_min": fmin, "fecha_max": fmax, "dni": dni})
     return resultado
 
 
@@ -1956,6 +2015,86 @@ def importar_marcaciones(ruta, mapeo=None, fila_encabezado=None, usuario="sistem
     registrar_auditoria(usuario, "Nomina",
                         "Importo marcaciones de %s (%d nuevas, %d duplicadas)" % (archivo, nuevas, duplicadas))
     return resultado, lectura
+
+
+def resumen_marcaciones(desde, hasta, dnis=None):
+    """Control rápido de marcas por chofer para el rango indicado.
+
+    - Total Horas: suma de (última - primera marca) de los días con dos o más
+      marcas distintas.
+    - Días Válidos: días con dos o más marcas y hora distinta.
+    - Promedio Diario: Total Horas / Días Válidos.
+    - 0.00 h: días con una sola marca o marcas repetidas a la misma hora.
+    - Sin marca: días del rango sin ninguna marca (incluye descansos/domingos).
+    """
+    inicio = parse_fecha(desde)
+    fin = parse_fecha(hasta)
+    if not inicio or not fin or inicio > fin:
+        return []
+    dias_rango = rango_fechas(inicio, fin)
+    activos = listar_empleados(solo_activos=True, incluir_sin_chofer=False)
+    if dnis:
+        filtro = {str(d).strip() for d in dnis}
+        activos = [e for e in activos if str(e.get("dni") or "").strip() in filtro]
+    marcas = _consultar(
+        "SELECT dni, fecha, hora FROM nom_marcaciones "
+        "WHERE fecha BETWEEN %s AND %s ORDER BY dni, fecha, hora",
+        (inicio.strftime("%Y-%m-%d"), fin.strftime("%Y-%m-%d"))) or []
+    por_dni = {}
+    for dni, fecha, hora in marcas:
+        por_dni.setdefault(str(dni or "").strip(), {}).setdefault(
+            str(fecha or "")[:10], []).append(str(hora or ""))
+
+    def _minutos(hora):
+        try:
+            partes = str(hora or "").replace(".", ":").split(":")
+            return int(partes[0]) * 60 + int(partes[1])
+        except Exception:
+            return None
+
+    resultado = []
+    for empleado in sorted(activos, key=lambda e: normalizar_texto(e.get("nombre"))):
+        dni = str(empleado.get("dni") or "").strip()
+        por_fecha = por_dni.get(dni, {})
+        total_min = 0
+        validos = 0
+        ceros = []
+        sin_marca = []
+        total_marcas = 0
+        for fecha in dias_rango:
+            clave = fecha.strftime("%Y-%m-%d")
+            horas = por_fecha.get(clave) or []
+            total_marcas += len(horas)
+            valores = [v for v in (_minutos(h) for h in horas) if v is not None]
+            if len(valores) >= 2:
+                minimo, maximo = min(valores), max(valores)
+                if maximo < minimo:
+                    maximo += 24 * 60
+                lapso = maximo - minimo
+                if lapso > 0:
+                    total_min += lapso
+                    validos += 1
+                else:
+                    ceros.append(fecha_para_mostrar(fecha))
+            elif valores:
+                ceros.append(fecha_para_mostrar(fecha))
+            else:
+                if fecha <= date.today():
+                    sin_marca.append(fecha_para_mostrar(fecha))
+        total_horas = round(total_min / 60.0, 2)
+        resultado.append({
+            "dni": dni,
+            "empleado": empleado.get("nombre") or "",
+            "marcas": total_marcas,
+            "total_horas": total_horas,
+            "dias_validos": validos,
+            "promedio": round(total_horas / validos, 2) if validos else 0.0,
+            "cero_horas": len(ceros),
+            "fechas_cero": ceros,
+            "sin_marca": len(sin_marca),
+            "fechas_sin_marca": sin_marca,
+        })
+    return resultado
 
 
 def listar_importaciones(limite=50):
@@ -2353,7 +2492,7 @@ def recalcular_asistencia(desde, hasta, dnis=None, usuario="sistema", progreso=N
     universo = set(str(d) for d in (dnis or []))
     if not universo:
         universo = {str(e["dni"]) for e in contexto["empleados"].values()
-                    if normalizar_texto(e.get("estado")) not in ("CESADO", "INACTIVO")}
+                    if empleado_activo(e)}
         universo |= set(contexto["marcaciones"].keys())
     universo = {d for d in universo if not d.startswith("REL:")}
     manuales = set()
@@ -2564,19 +2703,24 @@ def resumen_asistencia(desde, hasta, dnis=None):
     return resultado
 
 
-def matriz_asistencia(periodo, dnis=None):
-    """Devuelve las filas de la grilla mensual de asistencia.
+def matriz_asistencia(periodo, dnis=None, dias=None, solo_activos=True, solo_vinculados=True):
+    """Devuelve las filas de la grilla de asistencia (activos y vinculados al reloj).
 
     Estructura: {'dias': [date, ...], 'filas': [{'empleado':..., 'dni':..., 'celdas': {fecha: registro}}]}
     """
-    dias = dias_del_periodo(periodo)
+    dias = list(dias) if dias else dias_del_periodo(periodo)
     if not dias:
         return {"dias": [], "filas": []}
     registros = listar_asistencia(dias[0], dias[-1], dnis=dnis)
     por_dni = {}
     for registro in registros:
         por_dni.setdefault(str(registro["dni"]), {})[registro["fecha"]] = registro
-    empleados = listar_empleados()
+    empleados = listar_empleados(solo_activos=solo_activos,
+                                 incluir_sin_chofer=not solo_vinculados)
+    if solo_vinculados:
+        mapeados = {str(m.get("dni") or "").strip()
+                    for m in (listar_mapeos() or {}).values()}
+        empleados = [e for e in empleados if str(e.get("dni") or "").strip() in mapeados]
     if dnis:
         empleados = [e for e in empleados if str(e["dni"]) in set(str(d) for d in dnis)]
     filas = []
@@ -2666,14 +2810,15 @@ def kpis_dashboard(periodo=None):
         empleados = listar_empleados()
         indicadores["empleados"] = len(empleados)
         indicadores["empleados_activos"] = len([e for e in empleados
-                                                if normalizar_texto(e.get("estado")) not in ("CESADO", "INACTIVO")])
+                                                if empleado_activo(e)])
         indicadores["turnos"] = len(_consultar("SELECT id FROM nom_turnos WHERE activo = TRUE") or [])
         indicadores["horarios"] = len(_consultar("SELECT id FROM nom_horarios WHERE activo = TRUE") or [])
         indicadores["marcaciones"] = int((_consultar("SELECT COUNT(*) FROM nom_marcaciones",
                                                      uno=True) or [0])[0] or 0)
         indicadores["sin_mapeo"] = len([p for p in personas_del_reloj() if not p["dni"]])
         if dias:
-            resumen = resumen_asistencia(dias[0], dias[-1])
+            dnis_asist = [f["dni"] for f in matriz_asistencia(periodo)["filas"]]
+            resumen = resumen_asistencia(dias[0], dias[-1], dnis=dnis_asist)
             for datos in resumen.values():
                 indicadores["dias_calculados"] += datos["dias"]
                 indicadores["puntuales"] += datos["puntuales"]
@@ -2744,21 +2889,22 @@ def formatear_soles(valor):
     return "S/ %s" % format(a_float(valor), ",.2f")
 
 
-def estado_configuracion(periodo=None):
+def estado_configuracion(periodo=None, dias=None):
     """Revisa el estado real del modulo para el asistente paso a paso.
 
     Devuelve la lista de pasos (cada uno con su estado, el detalle de lo que falta, una
     explicacion y el lugar de la interfaz donde se resuelve), mas un resumen con el avance
-    y el primer paso pendiente.
+    y el primer paso pendiente. Si recibe 'dias', evalúa solo ese tramo (quincena,
+    días transcurridos, etc.).
     """
     periodo = periodo or date.today().strftime("%Y-%m")
-    dias = dias_del_periodo(periodo)
+    dias = list(dias) if dias is not None else dias_del_periodo(periodo)
     anio = int(str(periodo).split("-")[0])
     pasos = []
 
     # ---------------------------------------------------------------- padron
     empleados = listar_empleados()
-    activos = [e for e in empleados if normalizar_texto(e.get("estado")) not in ("CESADO", "INACTIVO")]
+    activos = [e for e in empleados if empleado_activo(e)]
     sin_ficha = [e for e in empleados if not e.get("en_nomina")]
     if not empleados:
         pasos.append(_crear_paso(
@@ -2816,7 +2962,10 @@ def estado_configuracion(periodo=None):
             ("Personal", "Horarios"), True))
 
     # ----------------------------------------------------- asignar el horario
-    sin_horario = [e for e in activos if not e.get("horario_id") and not e.get("turno_id")]
+    sin_horario = [e for e in activos
+                   if not e.get("horario_id") and not e.get("turno_id")
+                   and not empleado_tiene_asignacion(e, dias[0] if dias else None,
+                                                     dias[-1] if dias else None)]
     if not activos:
         pasos.append(_crear_paso(
             "asignacion", FASES_ASISTENTE[0], "Asignar horario a cada empleado", "PENDIENTE",
@@ -2977,9 +3126,14 @@ def estado_configuracion(periodo=None):
 
     # --------------------------------------------- cierre del mes: asistencia
     dias_calculados = 0
-    if dias:
-        fila = _consultar("SELECT COUNT(*) FROM nom_asistencia WHERE fecha BETWEEN %s AND %s",
-                          (dias[0].strftime("%Y-%m-%d"), dias[-1].strftime("%Y-%m-%d")), uno=True)
+    matriz_asist = matriz_asistencia(periodo, dias=dias) if dias else {"filas": []}
+    dnis_asist = [f["dni"] for f in (matriz_asist.get("filas") or [])]
+    if dias and dnis_asist:
+        fila = _consultar(
+            "SELECT COUNT(*) FROM nom_asistencia WHERE fecha BETWEEN %s AND %s "
+            "AND dni = ANY(%s)",
+            (dias[0].strftime("%Y-%m-%d"), dias[-1].strftime("%Y-%m-%d"), dnis_asist),
+            uno=True)
         dias_calculados = a_int(fila[0]) if fila else 0
     if not dias_calculados:
         pasos.append(_crear_paso(
@@ -2989,7 +3143,7 @@ def estado_configuracion(periodo=None):
             "y calcula tardanzas, faltas y horas extra. Pulse Ejecutar para hacerlo ahora.",
             ("Asistencia", "Matriz mensual"), True, "recalcular"))
     else:
-        resumen = resumen_asistencia(dias[0], dias[-1]) if dias else {}
+        resumen = resumen_asistencia(dias[0], dias[-1], dnis=dnis_asist) if dias else {}
         totales = {"puntuales": 0, "tardanzas": 0, "faltas": 0, "incompletos": 0}
         for datos in resumen.values():
             for clave in totales:
@@ -3108,9 +3262,9 @@ def exportar_excel(ruta, hojas):
         return False, str(e)
 
 
-def exportar_asistencia_excel(ruta, periodo):
-    """Genera el reporte de asistencia mensual en Excel."""
-    matriz = matriz_asistencia(periodo)
+def exportar_asistencia_excel(ruta, periodo, dias=None):
+    """Genera el reporte de asistencia del tramo seleccionado en Excel."""
+    matriz = matriz_asistencia(periodo, dias=dias)
     if not matriz["dias"]:
         return False, "Periodo invalido"
     encabezados = ["DNI", "Empleado"] + [d.strftime("%d") for d in matriz["dias"]] + \

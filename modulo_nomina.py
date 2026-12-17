@@ -872,8 +872,41 @@ class AsistenteNomina(ctk.CTkToplevel):
                                     "la planilla del mes, en el orden correcto.",
                      font=("Arial", 11), text_color="#d6e6f5").pack(anchor="w", padx=18, pady=(0, 10))
 
+        # 📅 El asistente debe preguntar primero QUÉ período y QUÉ quincena se va a calcular.
+        f_periodo = ctk.CTkFrame(self, fg_color="#f8fafc", corner_radius=0)
+        f_periodo.pack(fill="x", padx=18, pady=(8, 2))
+        ctk.CTkLabel(f_periodo, text="Período a calcular:",
+                     font=("Arial", 11, "bold")).pack(side="left")
+        self.ent_periodo_asistente = ctk.CTkEntry(f_periodo, width=90, justify="center")
+        try:
+            self.ent_periodo_asistente.insert(
+                0, periodo_para_entry(self.app.periodo_actual))
+        except Exception:
+            pass
+        self.ent_periodo_asistente.pack(side="left", padx=(6, 12))
+        self.ent_periodo_asistente.bind("<Return>",
+                                        lambda _e: self._aplicar_filtro_asistente())
+        ctk.CTkLabel(f_periodo, text="Quincena / tramo:",
+                     font=("Arial", 11, "bold")).pack(side="left")
+        self.cmb_tramo_asistente = ctk.CTkComboBox(
+            f_periodo, width=215, state="readonly",
+            values=["Días transcurridos", "1.ª quincena (1-15)",
+                    "2.ª quincena (16-fin)", "Mes completo"],
+            command=lambda _v=None: self._aplicar_filtro_asistente())
+        self.cmb_tramo_asistente.pack(side="left", padx=(6, 8))
+        try:
+            self.cmb_tramo_asistente.set(
+                self.app.cmb_tramo_asistencia.get()
+                if hasattr(self.app, "cmb_tramo_asistencia")
+                else "Días transcurridos")
+        except Exception:
+            self.cmb_tramo_asistente.set("Días transcurridos")
+        ctk.CTkButton(f_periodo, text="Aplicar período", width=120, height=28,
+                      fg_color=COLOR_PRIMARIO, hover_color=COLOR_HOVER,
+                      command=self._aplicar_filtro_asistente).pack(side="left", padx=4)
+
         progreso = ctk.CTkFrame(self, fg_color="transparent")
-        progreso.pack(fill="x", padx=18, pady=(10, 4))
+        progreso.pack(fill="x", padx=18, pady=(8, 4))
         self.barra = ctk.CTkProgressBar(progreso, height=14, progress_color=COLOR_OK)
         self.barra.pack(fill="x")
         self.barra.set(0)
@@ -909,13 +942,50 @@ class AsistenteNomina(ctk.CTkToplevel):
                       command=self.destroy).pack(side="right")
 
     # ------------------------------------------------------------- estado
+    def _aplicar_filtro_asistente(self):
+        """El período/quincena elegido en el asistente manda en el módulo."""
+        periodo = periodo_desde_entry(self.ent_periodo_asistente.get().strip())
+        if not periodo:
+            return messagebox.showwarning(
+                "Período", "Escriba el período con el formato MM/AAAA.", parent=self)
+        self.app.periodo_actual = periodo
+        try:
+            if hasattr(self.app, "ent_periodo"):
+                self.app.ent_periodo.delete(0, tk.END)
+                self.app.ent_periodo.insert(0, periodo_para_entry(periodo))
+            if hasattr(self.app, "cmb_tramo_asistencia"):
+                self.app.cmb_tramo_asistencia.set(self.cmb_tramo_asistente.get())
+        except Exception:
+            pass
+        try:
+            if hasattr(self.app, "cargar_matriz_asistencia"):
+                self.app.cargar_matriz_asistencia()
+        except Exception:
+            pass
+        self.cargar_estado()
+
     def cargar_estado(self):
         """Lee el estado real del módulo (en segundo plano) y repinta el asistente."""
         self.lbl_progreso.configure(text="⏳ Revisando el estado del módulo...", text_color=COLOR_ALERTA)
+        try:
+            if hasattr(self, "ent_periodo_asistente"):
+                _p = periodo_desde_entry(self.ent_periodo_asistente.get().strip())
+                if _p:
+                    self.app.periodo_actual = _p
+                    if hasattr(self.app, "ent_periodo"):
+                        self.app.ent_periodo.delete(0, tk.END)
+                        self.app.ent_periodo.insert(0, periodo_para_entry(_p))
+            if (hasattr(self, "cmb_tramo_asistente")
+                    and hasattr(self.app, "cmb_tramo_asistencia")):
+                self.app.cmb_tramo_asistencia.set(self.cmb_tramo_asistente.get())
+        except Exception:
+            pass
         periodo = self.app.periodo_actual
+        dias_tramo = (self.app._dias_tramo(periodo)
+                      if hasattr(self.app, "_dias_tramo") else None)
 
         def tarea(estado):
-            estado["datos"] = nc.estado_configuracion(periodo)
+            estado["datos"] = nc.estado_configuracion(periodo, dias=dias_tramo)
 
         def terminar(estado):
             if estado.get("error") or not estado.get("datos"):
@@ -1098,7 +1168,7 @@ class DialogoSueldos(ctk.CTkToplevel):
         self.app = app
         self.usuario = usuario_activo
         self.empleados = [e for e in (empleados or [])
-                          if nc.normalizar_texto(e.get("estado")) != "CESADO"]
+                          if nc.empleado_activo(e)]
         self.variables = {}
         self.title("💵 Sueldos y garantías del personal")
         self.geometry("900x580")
@@ -1583,10 +1653,12 @@ class ModuloNominaApp:
         except Exception as e:
             print("[Nómina] No se pudo cambiar la vista interna:", e)
 
-    def opciones_empleados(self, incluir_todos=False):
+    def opciones_empleados(self, incluir_todos=False, solo_activos=False):
         """Lista 'DNI | NOMBRE' para los combos."""
         opciones = []
         for empleado in self.empleados:
+            if solo_activos and not nc.empleado_activo(empleado):
+                continue
             opciones.append("%s | %s" % (empleado["dni"], empleado["nombre"]))
         if incluir_todos:
             opciones.insert(0, "TODOS | -- Todos los empleados --")
@@ -1779,11 +1851,13 @@ class ModuloNominaApp:
         letrero = LetreroCarga(self.frame_main, "Leyendo la base de datos...",
                                "Indicadores de %s" % nc.nombre_mes(self.periodo_actual))
         periodo = self.periodo_actual
+        dias_tramo = (self._dias_tramo(periodo)
+                      if hasattr(self, "_dias_tramo") else None)
 
         def tarea(estado):
             estado["indicadores"] = nc.kpis_dashboard(periodo)
             try:
-                estado["asistente"] = nc.estado_configuracion(periodo)
+                estado["asistente"] = nc.estado_configuracion(periodo, dias=dias_tramo)
             except Exception as e:
                 print("[Nómina] No se pudo evaluar el asistente:", e)
                 estado["asistente"] = None
@@ -1828,16 +1902,20 @@ class ModuloNominaApp:
         if indicadores.get("sin_mapeo"):
             alertas.append("⚠️ %d persona(s) del reloj sin vincular a un DNI. Revise «Marcaciones → "
                            "Personas del reloj»." % indicadores["sin_mapeo"])
+        _dias_panel = nc.dias_del_periodo(self.periodo_actual) if getattr(self, "periodo_actual", None) else []
+        _desde_panel = _dias_panel[0] if _dias_panel else None
+        _hasta_panel = _dias_panel[-1] if _dias_panel else None
         sin_horario = [e for e in self.empleados
                        if not e.get("horario_id") and not e.get("turno_id")
-                       and nc.normalizar_texto(e.get("estado")) != "CESADO"]
+                       and nc.empleado_activo(e)
+                       and not nc.empleado_tiene_asignacion(e, _desde_panel, _hasta_panel)]
         if sin_horario:
             alertas.append("⚠️ %d empleado(s) sin turno ni horario asignado (se calcularán como "
                            "descanso): %s" % (len(sin_horario),
                                               ", ".join(e["nombre"].split()[0] for e in sin_horario[:6])))
         sin_sueldo = [e for e in self.empleados
                       if nc.a_float(e.get("sueldo_basico")) <= 0
-                      and nc.normalizar_texto(e.get("estado")) != "CESADO"]
+                      and nc.empleado_activo(e)]
         if sin_sueldo:
             alertas.append("💵 %d empleado(s) sin sueldo registrado: la planilla les saldrá en cero. "
                            "Cárguelos de una sola vez en «Personal → Empleados → 💵 Sueldos y "
@@ -1985,6 +2063,9 @@ class ModuloNominaApp:
         ctk.CTkButton(barra, text="🗑️ Eliminar marcaciones de un rango", width=250, height=38,
                       fg_color=COLOR_ERROR, hover_color="#922b21",
                       command=self.eliminar_marcaciones_rango).pack(side="left", padx=8)
+        ctk.CTkButton(barra, text="📊 Control de marcaciones", width=220, height=38,
+                      fg_color="#5d6d7e", hover_color="#4a5967",
+                      command=self.abrir_control_marcaciones).pack(side="left", padx=8)
         self.lbl_progreso = ctk.CTkLabel(barra, text="", font=("Arial", 11), text_color=COLOR_GRIS)
         self.lbl_progreso.pack(side="left", padx=10)
         # La barra se ancla al fondo para que el boton de importar nunca quede fuera de vista
@@ -1996,8 +2077,9 @@ class ModuloNominaApp:
     def _construir_personas_reloj(self, padre):
         ctk.CTkLabel(padre, text="👤 PERSONAS DETECTADAS EN EL RELOJ", font=("Arial", 14, "bold"),
                      text_color=COLOR_PRIMARIO).pack(anchor="w", pady=(10, 2))
-        ctk.CTkLabel(padre, text="Vincule cada código del reloj con el DNI del empleado. Mientras no exista "
-                                "vínculo, sus marcaciones no entran en la asistencia.",
+        ctk.CTkLabel(padre, text="Vincule cada código del reloj con el DNI del empleado. "
+                                "Se muestran solo choferes activos; mientras no exista vínculo, "
+                                "sus marcaciones no entran en la asistencia.",
                      font=("Arial", 11), text_color=COLOR_GRIS).pack(anchor="w", pady=(0, 6))
         self.tabla_personas = crear_tabla(padre, [
             ("codigo", "Código en el reloj", 140, "w"),
@@ -2017,8 +2099,9 @@ class ModuloNominaApp:
         fila = ctk.CTkFrame(contenedor, fg_color="transparent")
         fila.pack(fill="x", padx=15, pady=(0, 12))
         ctk.CTkLabel(fila, text="Empleado (DNI):", font=("Arial", 11, "bold")).pack(side="left")
-        self.cmb_persona_empleado = ctk.CTkComboBox(fila, values=self.opciones_empleados(), width=380,
-                                                    state="readonly")
+        self.cmb_persona_empleado = ctk.CTkComboBox(
+            fila, values=self.opciones_empleados(solo_activos=True), width=380,
+            state="readonly")
         self.cmb_persona_empleado.pack(side="left", padx=8)
         self.registrar_combo_empleado(self.cmb_persona_empleado)
         self.ent_codigo_reloj = ctk.CTkEntry(fila, width=150, placeholder_text="Código del reloj")
@@ -2205,9 +2288,114 @@ class ModuloNominaApp:
             self.cargar_historial_importaciones()
             self.cargar_personas_reloj()
             self.cargar_mapeos()
-            self.cargar_panel()
+            try:
+                self.abrir_control_marcaciones(resultado.get("fecha_min"),
+                                               resultado.get("fecha_max"))
+            except Exception as e_control:
+                print("[Nómina] Control de marcaciones:", e_control)
+            finally:
+                self.cargar_panel()
 
         ejecutar_en_hilo(self.parent_frame, tarea, al_terminar=terminar)
+
+    def abrir_control_marcaciones(self, desde=None, hasta=None):
+        """Muestra el control de horas/marcas por chofer (también tras importar)."""
+        if not desde or not hasta:
+            dias = self._dias_tramo(self.periodo_actual) if hasattr(self, "_dias_tramo") else []
+            if dias:
+                desde, hasta = dias[0], dias[-1]
+            else:
+                importaciones = nc.listar_importaciones(limite=1)
+                if importaciones:
+                    desde = importaciones[0].get("fecha_min")
+                    hasta = importaciones[0].get("fecha_max")
+        if not desde or not hasta:
+            return messagebox.showinfo(
+                "Control de marcaciones",
+                "No hay un rango de marcaciones para revisar.", parent=self.parent_frame)
+        if hasattr(desde, "strftime"):
+            desde_txt = desde.strftime("%Y-%m-%d")
+        else:
+            desde_txt = str(desde)[:10]
+        if hasattr(hasta, "strftime"):
+            hasta_txt = hasta.strftime("%Y-%m-%d")
+        else:
+            hasta_txt = str(hasta)[:10]
+        filas = nc.resumen_marcaciones(desde_txt, hasta_txt)
+        v = ctk.CTkToplevel(self.parent_frame)
+        v.title("Control de marcaciones")
+        v.geometry("1180x600")
+        try:
+            v.transient(self.parent_frame.winfo_toplevel())
+            v.grab_set()
+        except Exception:
+            pass
+        ctk.CTkLabel(v, text="📊 CONTROL DE MARCACIONES",
+                     font=("Arial", 17, "bold"), text_color=COLOR_PRIMARIO).pack(pady=(14, 2))
+        ctk.CTkLabel(
+            v, text="Del %s al %s  ·  Solo choferes activos"
+                 % (nc.fecha_para_mostrar(desde_txt), nc.fecha_para_mostrar(hasta_txt)),
+            font=("Arial", 11, "bold"), text_color=COLOR_GRIS).pack(pady=(0, 6))
+        total_marcas = sum(r["marcas"] for r in filas)
+        total_cero = sum(r["cero_horas"] for r in filas)
+        total_sin = sum(r["sin_marca"] for r in filas)
+        ctk.CTkLabel(
+            v, text="%d choferes  ·  %d marcas  ·  %d registros en 0.00 h  ·  %d días sin marca"
+                 % (len(filas), total_marcas, total_cero, total_sin),
+            font=("Arial", 11), text_color=COLOR_GRIS).pack(pady=(0, 6))
+        cont = ctk.CTkFrame(v, fg_color="transparent")
+        cont.pack(fill="both", expand=True, padx=14, pady=(0, 4))
+        tabla = crear_tabla(cont, [
+            ("empleado", "Chofer", 250, "w"),
+            ("total", "Total Horas", 95, "center"),
+            ("validos", "Días Válidos", 90, "center"),
+            ("promedio", "Promedio Diario", 115, "center"),
+            ("cero", "0.00 h", 65, "center"),
+            ("fechas_cero", "Fechas en 0.00 h", 300, "w"),
+            ("sin_marca", "Días sin marca", 100, "center"),
+        ], alto=16)
+        datos_por_iid = {}
+        for indice, r in enumerate(filas):
+            iid = str(indice)
+            datos_por_iid[iid] = r
+            tabla.insert("", tk.END, iid=iid, values=(
+                r["empleado"], "%.2f h" % r["total_horas"], r["dias_validos"],
+                "%.2f h" % r["promedio"], r["cero_horas"],
+                ", ".join(r["fechas_cero"]) or "—", r["sin_marca"]))
+        ctk.CTkLabel(
+            v, text=("Días válidos: 2 o más marcas con hora distinta.  "
+                     "0.00 h: una sola marca o marcas repetidas.  "
+                     "Sin marca: sin ninguna marcación en el rango (incluye descansos/domingos)."),
+            font=("Arial", 10), text_color=COLOR_GRIS, justify="left",
+            wraplength=1120).pack(anchor="w", padx=14, pady=(2, 6))
+        f_bot = ctk.CTkFrame(v, fg_color="transparent")
+        f_bot.pack(fill="x", padx=14, pady=(0, 12))
+
+        def ver_detalle(_evento=None):
+            sel = tabla.selection()
+            if not sel:
+                return messagebox.showinfo("Detalle", "Seleccione una fila.", parent=v)
+            r = datos_por_iid.get(sel[0])
+            if not r:
+                return
+            detalle = ("Días sin marca (%d):\n%s\n\nDías con 0.00 h (%d):\n%s"
+                       % (r["sin_marca"],
+                          ", ".join(r["fechas_sin_marca"]) or "Ninguno",
+                          r["cero_horas"],
+                          ", ".join(r["fechas_cero"]) or "Ninguno"))
+            messagebox.showinfo("Detalle de %s" % r["empleado"], detalle, parent=v)
+
+        tabla.bind("<Double-1>", ver_detalle)
+        ctk.CTkButton(f_bot, text="🔎 Ver detalle de días sin marca / 0.00 h",
+                      width=330, height=34, fg_color="#7f8c8d", hover_color="#606b6b",
+                      command=ver_detalle).pack(side="left")
+        ctk.CTkButton(f_bot, text="Cerrar", width=120, height=34,
+                      command=v.destroy).pack(side="right")
+        try:
+            v.lift()
+            v.focus_force()
+        except Exception:
+            pass
 
     def eliminar_marcaciones_rango(self):
         from tkinter import simpledialog
@@ -2263,7 +2451,11 @@ class ModuloNominaApp:
 
     def cargar_mapeos(self):
         limpiar_tabla(self.tabla_mapeos)
+        activos = {str(e.get("dni") or "").strip()
+                   for e in self.empleados if nc.empleado_activo(e)}
         for codigo, datos in sorted(nc.listar_mapeos().items()):
+            if str(datos.get("dni") or "").strip() not in activos:
+                continue
             self.tabla_mapeos.insert("", tk.END, values=(
                 codigo, datos["dni"], self.nombre_empleado(datos["dni"]), datos.get("nombre_reloj") or ""))
 
@@ -2361,7 +2553,7 @@ class ModuloNominaApp:
                       command=lambda: self.cambiar_periodo(1)).pack(side="left", padx=4)
         ctk.CTkButton(barra, text="🔄 Ver período", width=130, fg_color="#34495e", hover_color="#2c3e50",
                       command=self.cargar_matriz_asistencia).pack(side="left", padx=8)
-        ctk.CTkButton(barra, text="🧮 RECALCULAR ASISTENCIA DEL MES", width=290, height=32,
+        ctk.CTkButton(barra, text="🧮 RECALCULAR ASISTENCIA", width=250, height=32,
                       font=("Arial", 12, "bold"), fg_color=COLOR_ALERTA, hover_color="#b9640f",
                       command=self.recalcular_periodo_actual).pack(side="left", padx=8)
         ctk.CTkButton(barra, text="📊 Exportar a Excel", width=160, fg_color=COLOR_OK,
@@ -2369,6 +2561,20 @@ class ModuloNominaApp:
         self.lbl_resumen_asistencia = ctk.CTkLabel(barra, text="", font=("Arial", 11),
                                                    text_color=COLOR_GRIS)
         self.lbl_resumen_asistencia.pack(side="left", padx=12)
+
+        f_tramo = ctk.CTkFrame(tab, fg_color="transparent")
+        f_tramo.pack(fill="x", padx=10, pady=(0, 2))
+        ctk.CTkLabel(f_tramo, text="Tramo a mostrar / calcular:",
+                     font=("Arial", 11, "bold")).pack(side="left")
+        self.cmb_tramo_asistencia = ctk.CTkComboBox(
+            f_tramo, width=175, state="readonly",
+            values=["Días transcurridos", "1.ª quincena (1-15)",
+                    "2.ª quincena (16-fin)", "Mes completo"],
+            command=lambda _v=None: self.cargar_matriz_asistencia())
+        self.cmb_tramo_asistencia.pack(side="left", padx=(6, 12))
+        self.cmb_tramo_asistencia.set("Días transcurridos")
+        ctk.CTkLabel(f_tramo, text="Se muestran solo choferes activos y vinculados al reloj.",
+                     font=("Arial", 10), text_color=COLOR_GRIS).pack(side="left", padx=4)
 
         self.sub_asistencia = ctk.CTkSegmentedButton(
             tab, values=["Matriz mensual", "Detalle por día", "Incidencias", "Horas extra"],
@@ -2592,13 +2798,16 @@ class ModuloNominaApp:
         if not periodo:
             return
         self.periodo_actual = periodo
+        dias = self._dias_tramo(periodo)
+        tramo = self.cmb_tramo_asistencia.get() if hasattr(self, "cmb_tramo_asistencia") else ""
         self.aviso("⏳ Cargando asistencia de %s..." % nc.nombre_mes(periodo), COLOR_ALERTA)
         letrero = LetreroCarga(self.frame_main, "Leyendo la base de datos...",
                                "Asistencia de %s" % nc.nombre_mes(periodo))
 
         def tarea(estado):
-            estado["matriz"] = nc.matriz_asistencia(periodo)
-            estado["resumen"] = nc.resumen_asistencia(*self._extremos(periodo))
+            estado["matriz"] = nc.matriz_asistencia(periodo, dias=dias)
+            estado["resumen"] = (nc.resumen_asistencia(*self._extremos(periodo, dias))
+                                 if dias else {})
 
         def terminar(estado):
             letrero.cerrar()
@@ -2612,19 +2821,48 @@ class ModuloNominaApp:
             total_extra = sum(d["minutos_extra"] for d in resumen.values()) / 60.0
             self.lbl_resumen_asistencia.configure(
                 text="%s → tardanzas: %d | faltas: %d | horas extra: %.1f h"
-                     % (nc.nombre_mes(periodo), total_tardanzas, total_faltas, total_extra))
+                     % (nc.nombre_mes(periodo) + (" · " + tramo if tramo else ""),
+                        total_tardanzas, total_faltas, total_extra))
             self.aviso("✅ Asistencia de %s cargada" % nc.nombre_mes(periodo), COLOR_OK)
             self.cargar_panel()
 
         ejecutar_en_hilo(self.parent_frame, tarea, al_terminar=terminar)
 
-    def _aviso_rango_marcaciones(self, periodo):
+    def _dias_tramo(self, periodo):
+        """Devuelve los días visibles/calculables según el tramo elegido."""
+        valor = (self.cmb_tramo_asistencia.get()
+                 if hasattr(self, "cmb_tramo_asistencia") else "Días transcurridos")
+        dias = nc.dias_del_periodo(periodo)
+        if not dias:
+            return []
+        hoy = date.today()
+        futuro = dias[0] > hoy
+        actual = (dias[0].year == hoy.year and dias[0].month == hoy.month)
+        if valor == "Mes completo":
+            return dias
+        if valor == "Días transcurridos":
+            if futuro:
+                return []
+            return [d for d in dias if d <= hoy] if actual else dias
+        if valor.startswith("1"):
+            seleccion = [d for d in dias if d.day <= 15]
+        elif valor.startswith("2"):
+            seleccion = [d for d in dias if d.day >= 16]
+        else:
+            seleccion = dias
+        if futuro:
+            return []
+        if actual:
+            seleccion = [d for d in seleccion if d <= hoy]
+        return seleccion
+
+    def _aviso_rango_marcaciones(self, periodo, dias=None):
         """Avisa si el período que se va a calcular supera la última marcación cargada.
 
         Sin este aviso es fácil recalcular un mes que todavía no se ha exportado del
         reloj y ver el mes entero como faltas.
         """
-        dias = nc.dias_del_periodo(periodo)
+        dias = list(dias) if dias is not None else nc.dias_del_periodo(periodo)
         if not dias:
             return ""
         fila = nc._consultar("SELECT MAX(fecha) FROM nom_marcaciones", uno=True)
@@ -2640,8 +2878,8 @@ class ModuloNominaApp:
         return ""
 
     @staticmethod
-    def _extremos(periodo):
-        dias = nc.dias_del_periodo(periodo)
+    def _extremos(periodo, dias=None):
+        dias = list(dias) if dias is not None else nc.dias_del_periodo(periodo)
         return (dias[0], dias[-1]) if dias else (None, None)
 
     def pintar_matriz(self):
@@ -2715,20 +2953,28 @@ class ModuloNominaApp:
         periodo = self.periodo_seleccionado() if hasattr(self, "ent_periodo") else self.periodo_actual
         if not periodo:
             return
-        aviso_rango = self._aviso_rango_marcaciones(periodo)
+        dias = self._dias_tramo(periodo)
+        if not dias:
+            return messagebox.showinfo(
+                "Tramo sin días",
+                "El tramo seleccionado no tiene días transcurridos para %s." % nc.nombre_mes(periodo))
+        tramo_txt = (self.cmb_tramo_asistencia.get()
+                     if hasattr(self, "cmb_tramo_asistencia") else "")
+        aviso_rango = self._aviso_rango_marcaciones(periodo, dias)
         if not messagebox.askyesno(
                 "Recalcular asistencia",
                 "Se recalculará la asistencia de %s para todos los empleados.\n\n"
+                "Tramo: %s (%s a %s)\n\n"
                 "• Se toman la PRIMERA y la ÚLTIMA marcación de cada día.\n"
                 "• Se cruzan con el turno/horario asignado a cada empleado.\n"
                 "• Las lecturas repetidas del mismo minuto cuentan como una sola.\n"
                 "• Las correcciones manuales NO se sobrescriben.\n%s\n"
-                "¿Continuar?" % (nc.nombre_mes(periodo), aviso_rango)):
+                "¿Continuar?" % (nc.nombre_mes(periodo), tramo_txt, dias[0].strftime("%d/%m/%Y"),
+                                 dias[-1].strftime("%d/%m/%Y"), aviso_rango)):
             return
         self.aviso("⏳ Calculando asistencia de %s..." % nc.nombre_mes(periodo), COLOR_ALERTA)
         letrero = LetreroCarga(self.frame_main, "Calculando la asistencia...",
                                "Cruzando las marcaciones con los turnos de %s" % nc.nombre_mes(periodo))
-        dias = nc.dias_del_periodo(periodo)
 
         def progreso(actual, total):
             try:
@@ -3028,7 +3274,8 @@ class ModuloNominaApp:
                                        [("Archivos Excel", "*.xlsx")])
         if not ruta:
             return
-        ok, error = nc.exportar_asistencia_excel(ruta, periodo)
+        ok, error = nc.exportar_asistencia_excel(
+            ruta, periodo, dias=self._dias_tramo(periodo))
         if not ok:
             return messagebox.showerror("Error", "No se pudo exportar:\n%s" % error)
         registrar_auditoria(self.usuario_activo, "Nómina", "Exportó la asistencia de %s" % periodo)
@@ -3355,7 +3602,7 @@ class ModuloNominaApp:
         if not horario_id and not turno_id:
             return messagebox.showwarning("Atención", "Elija un horario o un turno para asignar.")
         destino = [(horario or "(Ninguno)", turno or "(Descanso)")]
-        activos = [e for e in self.empleados if nc.normalizar_texto(e.get("estado")) != "CESADO"]
+        activos = [e for e in self.empleados if nc.empleado_activo(e)]
         if not messagebox.askyesno(
                 "Asignación masiva",
                 "¿Asignar a los %d empleados activos?\n\nHorario: %s\nTurno: %s\n\n"

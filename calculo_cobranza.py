@@ -885,6 +885,73 @@ def horas_de_asiento(asiento):
         return 0.0
 
 
+def redondear_moneda(valor):
+    """Redondea un importe a 2 decimales (medio hacia arriba).
+
+    Se usa en TODO el cálculo de cobranza para que las líneas del PDF, los
+    totales mostrados en el sistema y los importes guardados en la base sean
+    exactamente los mismos (sin diferencias de céntimos por redondeo).
+    """
+    try:
+        from decimal import Decimal, ROUND_HALF_UP
+        return float(Decimal(str(float(valor or 0))).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP))
+    except Exception:
+        try:
+            return round(float(valor or 0), 2)
+        except Exception:
+            return 0.0
+
+
+def monto_asiento_por_hora(horas, minutos, precio):
+    """(horas + minutos/60) × precio, redondeado a céntimos UNA sola vez.
+
+    El cálculo con Decimal evita que 27 min × S/ 25,50 salga 11,47 en una
+    pantalla y 11,48 en el PDF (mismo importe, mismo redondeo).
+    """
+    try:
+        from decimal import Decimal, ROUND_HALF_UP
+        h = Decimal(str(float(horas or 0))) + Decimal(str(float(minutos or 0))) / Decimal(60)
+        m = h * Decimal(str(float(precio or 0)))
+        return float(m.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    except Exception:
+        return redondear_moneda((float(horas or 0) + float(minutos or 0) / 60.0)
+                                * float(precio or 0))
+
+
+def monto_base_por_hora(cantidad, precio, horas_dia):
+    """Base de una categoría en el plan Por Hora: días × precio × horas/día."""
+    try:
+        from decimal import Decimal, ROUND_HALF_UP
+        v = (Decimal(str(float(cantidad or 0)))
+             * Decimal(str(float(precio or 0)))
+             * Decimal(str(float(horas_dia or 0))))
+        return float(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    except Exception:
+        return redondear_moneda(float(cantidad or 0) * float(precio or 0) * float(horas_dia or 0))
+
+
+def asiento_es_feriado(app, asiento):
+    """True si el asiento es de feriado (su importe ya está dentro de la base).
+
+    Mismo criterio que usa el cálculo: «Tipo de día = Feriado» o una fecha
+    marcada como feriado en la quincena. Esas horas NO se suman como extras.
+    """
+    try:
+        if str((asiento or {}).get("categoria") or "normal") == "feriado":
+            return True
+        fecha = (asiento or {}).get("fecha")
+        if fecha is None or app is None:
+            return False
+        if hasattr(app, "categoria_de_fecha"):
+            return app.categoria_de_fecha(fecha) == "feriado"
+        if hasattr(app, "_categoria_para_fecha"):
+            return app._categoria_para_fecha(fecha) == "feriado"
+    except Exception:
+        return False
+    return False
+
+
 def formato_horas_minutos(horas, etiqueta_cero="0 min"):
     """Horas decimales → texto legible en horas y minutos.
 
@@ -2760,44 +2827,71 @@ class CalculoCobranzaApp:
                 # Registros antiguos: los asientos mixtos viven en ded_asientos
                 extras_del_u = [a for a in (u.get("ded_asientos") or [])
                                 if str(a.get("tipo") or "").upper() in ("EXTRA", "FERIADO")]
-            horas_feriados_u = (self.horas_feriado_de_extras(extras_del_u)
-                                if hasattr(self, "horas_feriado_de_extras") else 0.0)
+
+            # 🎌 Base de feriado = suma de los asientos de feriado, cada uno
+            #    valorizado y redondeado a céntimos (igual que el PDF).
+            feriado_base_u = 0.0
+            for a in extras_del_u:
+                horas_a = horas_de_asiento(a)
+                if horas_a <= 0:
+                    continue
+                if asiento_es_feriado(self, a):
+                    feriado_base_u += monto_asiento_por_hora(
+                        a.get("horas"), a.get("minutos"), precio_cat["feriado"])
+            feriado_base_u = redondear_moneda(feriado_base_u)
 
             for clave, _ in CATEGORIAS:
                 cant = c[clave]
                 precio = precio_cat[clave]
                 if clave == "feriado":
                     # 📅 El feriado aparece en la quincena pero NO se cobra el día:
-                    #    solo suman las horas extras de feriado que se registren.
-                    base_cat = precio * horas_feriados_u if horas_feriados_u else 0.0
+                    #    solo suman las horas de feriado registradas (ya valorizadas).
+                    base_cat = feriado_base_u
                 else:
-                    base_cat = cant * precio * horas_dia  # Por Hora: precio × horas del día
-                monto_cat_u[clave] = base_cat
-                monto_cat_global[clave] += base_cat
-                base_u += base_cat
+                    base_cat = monto_base_por_hora(cant, precio, horas_dia)
+                monto_cat_u[clave] = redondear_moneda(base_cat)
+                monto_cat_global[clave] += monto_cat_u[clave]
+                base_u += monto_cat_u[clave]
 
                 h_ded, m_ded = u["ded"].get(clave, [0.0, 0.0])
                 horas = self._leer_float(h_ded, f"Deducción horas {clave}") + self._leer_float(m_ded, f"Deducción minutos {clave}") / 60.0
                 ded_horas_u[clave] = horas
                 ded_global[clave] += horas
-                monto_ded_cat = horas * precio  # Por Hora: horas ausentes × precio por hora
-                ded_u += monto_ded_cat
 
-            # Asientos de deducción con fecha de esta unidad (detalle para el PDF)
-            for a in (u.get("ded_asientos") or []):
-                horas_a = horas_de_asiento(a)
-                if horas_a <= 0:
-                    continue
-                cat_a = a.get("categoria") if a.get("categoria") in precio_cat else "normal"
-                deducciones_detalle.append({
-                    "tipo": "DEDUCCION",
-                    "plan": "Por Hora", "unidad": u["unidad"],
-                    "fecha": a.get("fecha"), "categoria": cat_a,
-                    "horas": float(a.get("horas") or 0), "minutos": float(a.get("minutos") or 0),
-                    "cantidad": 0.0, "desde": None, "hasta": None,
-                    "precio": precio_cat[cat_a], "motivo": str(a.get("motivo") or ""),
-                    "monto": horas_a * precio_cat[cat_a],
-                })
+            # La base de la unidad es la suma de sus categorías ya redondeadas
+            # (así el cuadro del PDF y el total coinciden exactamente).
+            base_u = redondear_moneda(base_u)
+
+            # Asientos de deducción con fecha de esta unidad (detalle para el PDF).
+            # Cada asiento se redondea a céntimos y la deducción de la unidad es
+            # la suma de esos importes.
+            ded_asientos_u = list(u.get("ded_asientos") or [])
+            ded_u = 0.0
+            if ded_asientos_u:
+                for a in ded_asientos_u:
+                    horas_a = horas_de_asiento(a)
+                    if horas_a <= 0:
+                        continue
+                    cat_a = a.get("categoria") if a.get("categoria") in precio_cat else "normal"
+                    monto_a = monto_asiento_por_hora(
+                        a.get("horas"), a.get("minutos"), precio_cat[cat_a])
+                    ded_u += monto_a
+                    deducciones_detalle.append({
+                        "tipo": "DEDUCCION",
+                        "plan": "Por Hora", "unidad": u["unidad"],
+                        "fecha": a.get("fecha"), "categoria": cat_a,
+                        "horas": float(a.get("horas") or 0), "minutos": float(a.get("minutos") or 0),
+                        "cantidad": 0.0, "desde": None, "hasta": None,
+                        "precio": precio_cat[cat_a], "motivo": str(a.get("motivo") or ""),
+                        "monto": monto_a,
+                    })
+            else:
+                # Registros antiguos sin asientos con fecha: se usa el cuadro de horas.
+                for clave, _ in CATEGORIAS:
+                    horas = ded_horas_u.get(clave, 0.0)
+                    if horas:
+                        ded_u += redondear_moneda(horas * precio_cat[clave])
+            ded_u = redondear_moneda(ded_u)
 
             # Asientos de HORAS EXTRAS con fecha: SUMAN al cobro, valorizadas al
             # precio por hora de la unidad según el tipo de día del asiento.
@@ -2810,13 +2904,9 @@ class CalculoCobranzaApp:
                 cat_a = a.get("categoria") if a.get("categoria") in precio_cat else "normal"
                 # Si la fecha es feriado, esas horas YA se facturan en el cobro del
                 # feriado: no se cuentan otra vez como extra (evita duplicarlas).
-                es_feriado_a = (cat_a == "feriado")
-                if not es_feriado_a:
-                    try:
-                        es_feriado_a = self.categoria_de_fecha(a.get("fecha")) == "feriado"
-                    except Exception:
-                        pass
-                monto_a = horas_a * precio_cat[cat_a]
+                es_feriado_a = asiento_es_feriado(self, a)
+                precio_a = precio_cat["feriado"] if es_feriado_a else precio_cat[cat_a]
+                monto_a = monto_asiento_por_hora(a.get("horas"), a.get("minutos"), precio_a)
                 if not es_feriado_a:
                     horas_extras_u += horas_a
                     extras_u += monto_a
@@ -2826,11 +2916,12 @@ class CalculoCobranzaApp:
                     "fecha": a.get("fecha"), "categoria": cat_a,
                     "horas": float(a.get("horas") or 0), "minutos": float(a.get("minutos") or 0),
                     "cantidad": 0.0, "desde": None, "hasta": None,
-                    "precio": precio_cat[cat_a], "motivo": str(a.get("motivo") or ""),
+                    "precio": precio_a, "motivo": str(a.get("motivo") or ""),
                     "monto": monto_a,
                 })
+            extras_u = redondear_moneda(extras_u)
 
-            subtotal_u = base_u - ded_u + extras_u
+            subtotal_u = redondear_moneda(base_u - ded_u + extras_u)
             if subtotal_u < 0:
                 subtotal_u = 0.0
             monto_ded_total += ded_u
@@ -2861,18 +2952,18 @@ class CalculoCobranzaApp:
         return {
             "conteos": c,
             "unidades": unidades_calc,
-            "monto_base": monto_base_total,
-            "monto_deducciones": monto_ded_total,
+            "monto_base": redondear_moneda(monto_base_total),
+            "monto_deducciones": redondear_moneda(monto_ded_total),
             "horas_extras": horas_extras_total,
-            "monto_extras": monto_extras_total,
-            "monto_normal": monto_cat_global["normal"],
-            "monto_domingo": monto_cat_global["domingo"],
-            "monto_feriado": monto_cat_global["feriado"],
+            "monto_extras": redondear_moneda(monto_extras_total),
+            "monto_normal": redondear_moneda(monto_cat_global["normal"]),
+            "monto_domingo": redondear_moneda(monto_cat_global["domingo"]),
+            "monto_feriado": redondear_moneda(monto_cat_global["feriado"]),
             "ded_normal_h": ded_global["normal"],
             "ded_domingo_h": ded_global["domingo"],
             "ded_feriado_h": ded_global["feriado"],
             "deducciones_detalle": deducciones_detalle,
-            "total": total_general,
+            "total": redondear_moneda(total_general),
         }
 
     def _recopilar_viajes(self, c):
@@ -3906,7 +3997,7 @@ class CalculoCobranzaApp:
             for w in cols_u:
                 xs_u.append(xs_u[-1] + w)
             ancho_tabla = sum(cols_u)
-            cab_u = ["UNIDAD", "HORAS/DÍA", "P. NORMAL", "P. DOMINGO", "P. FERIADO", "SUBTOTAL"]
+            cab_u = ["UNIDAD", "HORAS/DÍA", "P. NORMAL", "P. DOMINGO", "P. FERIADO", "BASE"]
 
             def _cabecera_unidades():
                 nonlocal y
@@ -4054,7 +4145,7 @@ class CalculoCobranzaApp:
                     c.setFont("Helvetica", 8)
                     c.setFillColorRGB(0.4, 0.4, 0.4)
                     c.drawString(42, y - BASE_TXT + 1.0,
-                                 "Además hay deducciones registradas sin asiento detallado: "
+                                 "Diferencia por redondeo (deducción calculada − suma de asientos): "
                                  f"{simbolo} {formatear_numero(diferencia_ded)}")
                     c.setFillColorRGB(0, 0, 0)
                     y -= ALTO_FILA - 3.0
@@ -4884,7 +4975,8 @@ class DialogoUnidad(ctk.CTkToplevel):
                 "⏱️ HORAS EXTRAS DE LA QUINCENA (asientos con fecha)",
                 ("Registre las horas trabajadas de más: fecha, horas/minutos extras y el motivo.\n"
                  "Se valorizan al precio por hora de la unidad según el tipo de día (Normal/Domingo/Feriado)\n"
-                 "y SUMAN al cobro: subtotal = base − deducciones + horas extras."),
+                 "y SUMAN al cobro: subtotal = base − deducciones + horas extras.\n"
+                 "Las horas de tipo Feriado ya se cobran dentro de la base (no se suman aparte)."),
                 "#27ae60", "ext")
 
             # Asientos guardados; si el registro es antiguo (sin detalle) se muestra el resumen.
@@ -5096,21 +5188,39 @@ class DialogoUnidad(ctk.CTkToplevel):
                        "festivo": self._leer_num(self.ent_pf, "Precio Feriado")}
         except Exception:
             return
-        agrupado = ded_agrupada_desde_asientos(asientos)
-        monto = 0.0
+        horas_cat = {clave: 0.0 for clave, _ in CATEGORIAS}
+        monto_cat = {clave: 0.0 for clave, _ in CATEGORIAS}
+        for a in asientos:
+            horas_a = horas_de_asiento(a)
+            if horas_a <= 0:
+                continue
+            cat = a.get("categoria") if a.get("categoria") in precios else "normal"
+            es_fer = asiento_es_feriado(self.app, a)
+            if destino == "ext" and es_fer:
+                cat = "feriado"
+            cat = cat if cat in horas_cat else "normal"
+            precio_a = precios["feriado"] if (destino == "ext" and es_fer) else precios[cat]
+            horas_cat[cat] += horas_a
+            monto_cat[cat] += monto_asiento_por_hora(
+                a.get("horas"), a.get("minutos"), precio_a)
         partes = []
         for clave, _etq in CATEGORIAS:
-            h, m = agrupado[clave]
-            horas_cat = h + m / 60.0
-            subtotal = horas_cat * precios[clave]
-            monto += subtotal
-            partes.append(f"{ETIQUETAS_CORTAS[clave]}: {horas_cat:g} h ({formatear_moneda(subtotal)})")
+            if horas_cat[clave]:
+                partes.append(f"{ETIQUETAS_CORTAS[clave]}: {horas_cat[clave]:g} h "
+                              f"({formatear_moneda(redondear_moneda(monto_cat[clave]))})")
         resumen = f"Asientos: {len(asientos)}  |  " + "  ·  ".join(partes)
         if destino == "ext":
-            texto = resumen + f"\nMONTO A SUMAR (HORAS EXTRAS): {formatear_moneda(monto)}"
+            monto_extras = sum(monto_cat[c] for c, _ in CATEGORIAS if c != "feriado")
+            monto_fer = monto_cat.get("feriado", 0.0)
+            texto = resumen + (f"\nMONTO A SUMAR (HORAS EXTRAS): "
+                               f"{formatear_moneda(redondear_moneda(monto_extras))}")
+            if abs(monto_fer) > 0.005:
+                texto += (f"   |   FERIADO (ya incluido en la base): "
+                          f"{formatear_moneda(redondear_moneda(monto_fer))}")
             etiqueta = self.lbl_total_extras
         else:
-            texto = resumen + f"\nMONTO DEDUCIDO: {formatear_moneda(monto)}"
+            texto = resumen + (f"\nMONTO DEDUCIDO: "
+                               f"{formatear_moneda(redondear_moneda(sum(monto_cat.values())))}")
             etiqueta = self.lbl_total_ded
         try:
             etiqueta.configure(text=texto)
@@ -6501,22 +6611,17 @@ class EnviadorCobranza:
 
     # ---------- WhatsApp ----------
     def enviar_whatsapp(self, id_rec, ruta=""):
-        """Abre WhatsApp con el mensaje listo y el PDF copiado para adjuntar."""
+        """Abre WhatsApp (app o web) para elegir contacto o grupo.
+
+        El mensaje va escrito y el PDF queda copiado al portapapeles para
+        adjuntarlo con Ctrl+V. WhatsApp no permite adjuntar archivos
+        automáticamente desde un enlace.
+        """
         datos = self.datos(id_rec)
         if not datos:
             messagebox.showerror("WhatsApp", "No se pudo leer el registro seleccionado.",
                                  parent=self.parent)
             return
-        telefono = _normalizar_telefono_whatsapp(datos.get("telefono"))
-        if not telefono:
-            numero = simpledialog.askstring(
-                "WhatsApp",
-                "El cliente «%s» no tiene teléfono registrado.\n\n"
-                "Escriba el número (ej.: 987654321):" % datos["nombre"],
-                parent=self.parent)
-            telefono = _normalizar_telefono_whatsapp(numero)
-            if not telefono:
-                return
         ruta = ruta or self.pdf(id_rec)
         if not ruta:
             return
@@ -6536,17 +6641,25 @@ class EnviadorCobranza:
         if copiado:
             messagebox.showinfo(
                 "WhatsApp",
-                "Se abrirá el chat de WhatsApp con el mensaje ya escrito.\n\n"
+                "Se abrirá WhatsApp (la aplicación o la web) para que elijas "
+                "el contacto o el grupo.\n\n"
+                "El mensaje ya quedará escrito.\n"
                 "El PDF se copió al portapapeles: en el chat haz clic en el cuadro de "
-                "mensaje y pégalo con Ctrl+V (Cmd+V en Mac) para adjuntarlo.",
+                "mensaje y pégalo con Ctrl+V (Cmd+V en Mac) para adjuntarlo.\n\n"
+                "Nota: WhatsApp no permite adjuntar archivos automáticamente desde un enlace.",
                 parent=self.parent)
         else:
             messagebox.showinfo(
                 "WhatsApp",
-                "Se abrirá el chat de WhatsApp con el mensaje ya escrito.\n\n"
-                "Adjunta manualmente este archivo:\n%s" % ruta,
+                "Se abrirá WhatsApp (la aplicación o la web) para que elijas "
+                "el contacto o el grupo.\n\n"
+                "El mensaje ya quedará escrito.\n"
+                "Adjunta manualmente este archivo:\n%s\n\n"
+                "Nota: WhatsApp no permite adjuntar archivos automáticamente desde un enlace." % ruta,
                 parent=self.parent)
-        url = "https://wa.me/%s?text=%s" % (telefono, urllib.parse.quote(mensaje))
+        # Sin número de teléfono: WhatsApp abre el selector de chats para
+        # elegir el contacto o el grupo de la lista.
+        url = "https://wa.me/?text=%s" % urllib.parse.quote(mensaje)
         try:
             webbrowser.open(url)
         except Exception as error:
@@ -6555,8 +6668,9 @@ class EnviadorCobranza:
                                  parent=self.parent)
             return
         registrar_auditoria(self.app.usuario_activo, "Cobranza",
-                            "Envió por WhatsApp el cálculo de cobranza N° %s a %s"
-                            % (id_rec, telefono))
+                            "Preparó envío por WhatsApp del cálculo de cobranza N° %s de %s "
+                            "(selector de contacto/grupo)"
+                            % (id_rec, datos.get("nombre") or ""))
 
 
 # =========================================================
@@ -7596,11 +7710,19 @@ class AsistenteCobranza(ctk.CTkToplevel):
                     par = ded.get(k) or [0, 0]
                     total_h += float(par[0] or 0) + float(par[1] or 0) / 60.0
                 ext_h = 0.0
+                fer_h = 0.0
                 for a in (u.get("extras_asientos") or []):
-                    ext_h += horas_de_asiento(a)
-                ctk.CTkLabel(f_res, text=("• " + str(u["unidad"]) + "  —  "
-                                          + f"{float(u['horas_dia'] or 0):g} h/día  —  deducción: "
-                                          + f"{total_h:g} h  |  extras: {ext_h:g} h"),
+                    h_a = horas_de_asiento(a)
+                    if asiento_es_feriado(self.app, a):
+                        fer_h += h_a
+                    else:
+                        ext_h += h_a
+                texto_u = ("• " + str(u["unidad"]) + "  —  "
+                           + f"{float(u['horas_dia'] or 0):g} h/día  —  deducción: "
+                           + f"{total_h:g} h  |  extras: {ext_h:g} h")
+                if fer_h:
+                    texto_u += f"  |  feriado: {fer_h:g} h (ya en la base)"
+                ctk.CTkLabel(f_res, text=texto_u,
                              font=(self.familia, 11), justify="left").pack(anchor="w", padx=15, pady=1)
         ctk.CTkButton(f_res, text="✏️ Editar precios y horas por unidad", width=320, height=34,
                       font=(self.familia, 11, "bold"), fg_color="#34495e", hover_color="#2c3e50",
@@ -7733,6 +7855,38 @@ class AsistenteCobranza(ctk.CTkToplevel):
                                        text_color="#27ae60")
         self.lbl_tot_ex.pack(side="left", padx=15)
 
+        # ---- Tabla: horas de feriado (ya incluidas en la base) ----
+        ctk.CTkLabel(g, text="🎌 HORAS DE FERIADO REGISTRADAS (ya incluidas en la base, NO se suman como extras)",
+                     font=(self.familia, 11, "bold"), text_color="#8e44ad").pack(
+            anchor="w", padx=15, pady=(6, 2))
+        f_tab_fe = ctk.CTkFrame(g, fg_color="transparent")
+        f_tab_fe.pack(fill="x", padx=15, pady=(0, 4))
+        f_tab_fe.columnconfigure(0, weight=1)
+        self.tabla_fe = ttk.Treeview(f_tab_fe, columns=cols, show="headings", height=4, style="Treeview")
+        for col, txt, w, anc in (("unidad", "Unidad", 220, "w"), ("fecha", "Fecha", 90, "center"),
+                                 ("dia", "Día", 85, "center"), ("horas", "Horas", 55, "center"),
+                                 ("min", "Min", 50, "center"), ("motivo", "Motivo", 240, "w"),
+                                 ("monto", "Monto", 100, "center")):
+            self.tabla_fe.heading(col, text=txt, anchor="center")
+            self.tabla_fe.column(col, width=w, anchor=anc)
+        self.tabla_fe.grid(row=0, column=0, sticky="nsew")
+        scr_fe = ttk.Scrollbar(f_tab_fe, orient="vertical", command=self.tabla_fe.yview)
+        self.tabla_fe.configure(yscrollcommand=scr_fe.set)
+        scr_fe.grid(row=0, column=1, sticky="ns")
+        for _ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.tabla_fe.bind(_ev, lambda e, tb=self.tabla_fe: self._rueda_tabla(e, tb))
+        f_fe = ctk.CTkFrame(g, fg_color="transparent")
+        f_fe.pack(fill="x", padx=15, pady=(0, 10))
+        ctk.CTkButton(f_fe, text="➖ Quitar feriado seleccionado", width=250,
+                      font=(self.familia, 11, "bold"), fg_color="#e74c3c", hover_color="#c0392b",
+                      command=self._quitar_feriado_unidad).pack(side="left")
+        ctk.CTkButton(f_fe, text="✏️ Modificar feriado", width=190,
+                      font=(self.familia, 11, "bold"), fg_color="#34495e", hover_color="#2c3e50",
+                      command=self._modificar_feriado_unidad).pack(side="left", padx=8)
+        self.lbl_tot_fe = ctk.CTkLabel(f_fe, text="", font=(self.familia, 12, "bold"),
+                                       text_color="#8e44ad")
+        self.lbl_tot_fe.pack(side="left", padx=15)
+
         # ---- Resumen día por día (todas las unidades) ----
         self._tarjeta_resumen_dias()
 
@@ -7740,6 +7894,7 @@ class AsistenteCobranza(ctk.CTkToplevel):
         self.ent_fecha_hasta.bind("<KeyRelease>", lambda e: self._detectar_dia_ud())
         self._mapa_du = []
         self._mapa_ex = []
+        self._mapa_fer = []
         self._refrescar_ded_uni()
 
     def _rueda_tabla(self, event, tabla):
@@ -7762,16 +7917,19 @@ class AsistenteCobranza(ctk.CTkToplevel):
         f_td = ctk.CTkFrame(f_rd, fg_color="transparent")
         f_td.pack(fill="x", padx=15, pady=(4, 10))
         f_td.columnconfigure(0, weight=1)
-        cols_dia = ("fecha", "dia", "cat", "h_ded", "m_ded", "h_ex", "m_ex", "neto")
+        cols_dia = ("fecha", "dia", "cat", "h_ded", "m_ded", "h_ex", "m_ex",
+                    "h_fer", "m_fer", "neto")
         self.tabla_dia = ttk.Treeview(f_td, columns=cols_dia, show="headings", height=7,
                                       style="Treeview")
-        for col, txt, w, anc in (("fecha", "Fecha", 95, "center"), ("dia", "Día", 95, "center"),
-                                 ("cat", "Categoría", 150, "center"),
-                                 ("h_ded", "H. deducidas", 95, "center"),
-                                 ("m_ded", "Monto deducido", 115, "center"),
-                                 ("h_ex", "H. extras", 85, "center"),
-                                 ("m_ex", "Monto extras", 110, "center"),
-                                 ("neto", "Neto del día", 110, "center")):
+        for col, txt, w, anc in (("fecha", "Fecha", 90, "center"), ("dia", "Día", 80, "center"),
+                                 ("cat", "Categoría", 130, "center"),
+                                 ("h_ded", "H. deducidas", 85, "center"),
+                                 ("m_ded", "Monto deducido", 105, "center"),
+                                 ("h_ex", "H. extras", 75, "center"),
+                                 ("m_ex", "Monto extras", 100, "center"),
+                                 ("h_fer", "H. feriado", 75, "center"),
+                                 ("m_fer", "Monto feriado", 100, "center"),
+                                 ("neto", "Neto del día", 100, "center")):
             self.tabla_dia.heading(col, text=txt, anchor="center")
             self.tabla_dia.column(col, width=w, anchor=anc)
         self.tabla_dia.grid(row=0, column=0, sticky="nsew")
@@ -7781,8 +7939,9 @@ class AsistenteCobranza(ctk.CTkToplevel):
         self.tabla_dia.bind("<MouseWheel>", self._scroll_solo_tabla_dia)
         self.tabla_dia.bind("<Button-4>", self._scroll_solo_tabla_dia)
         self.tabla_dia.bind("<Button-5>", self._scroll_solo_tabla_dia)
-        ctk.CTkLabel(f_rd, text="Neto del día = horas extras − deducciones. Los totales ya están "
-                                "aplicados al total a cobrar del paso 5.",
+        ctk.CTkLabel(f_rd, text="Neto del día = horas extras − deducciones. Las horas de feriado "
+                                "ya están incluidas en la base (no se suman como extras). "
+                                "Los totales ya están aplicados al total a cobrar del paso 5.",
                      font=(self.familia, 10), text_color="#7f8c8d").pack(
             anchor="w", padx=15, pady=(0, 10))
 
@@ -7938,10 +8097,14 @@ class AsistenteCobranza(ctk.CTkToplevel):
         """Modifica las horas extras seleccionadas de la lista."""
         self._modificar_asiento_tabla("ext")
 
+    def _modificar_feriado_unidad(self):
+        """Modifica las horas de feriado seleccionadas de la lista."""
+        self._modificar_asiento_tabla("fer")
+
     def aplicar_cambio_asiento(self, u, pos, cual, fecha=None, categoria=None,
                                horas=None, minutos=None, motivo=None):
         """Guarda los cambios de un asiento ya registrado. Devuelve True si pudo."""
-        lista = u.get("extras_asientos" if cual == "ext" else "ded_asientos") or []
+        lista = u.get("extras_asientos" if cual in ("ext", "fer") else "ded_asientos") or []
         if not (0 <= pos < len(lista)):
             return False
         a = lista[pos]
@@ -7955,14 +8118,18 @@ class AsistenteCobranza(ctk.CTkToplevel):
             a["minutos"] = float(minutos or 0)
         if motivo is not None:
             a["motivo"] = str(motivo)
-        if cual != "ext":
+        if cual == "ded":
             u["ded"] = ded_agrupada_desde_asientos(u.get("ded_asientos") or [])
         return True
 
     def _modificar_asiento_tabla(self, cual):
-        """Abre una ventana para corregir el asiento (deducción u hora extra) seleccionado."""
-        tabla = self.tabla_ex if cual == "ext" else self.tabla_du
-        mapa = self._mapa_ex if cual == "ext" else self._mapa_du
+        """Abre una ventana para corregir el asiento (deducción, extra o feriado) seleccionado."""
+        if cual == "ext":
+            tabla, mapa = self.tabla_ex, self._mapa_ex
+        elif cual == "fer":
+            tabla, mapa = self.tabla_fe, self._mapa_fer
+        else:
+            tabla, mapa = self.tabla_du, self._mapa_du
         sel = tabla.selection()
         if not sel:
             messagebox.showinfo("Selecciona un registro",
@@ -7972,11 +8139,12 @@ class AsistenteCobranza(ctk.CTkToplevel):
         if not (0 <= idx < len(mapa)):
             return
         u, pos = mapa[idx]
-        lista = u.get("extras_asientos" if cual == "ext" else "ded_asientos") or []
+        lista = u.get("extras_asientos" if cual in ("ext", "fer") else "ded_asientos") or []
         if not (0 <= pos < len(lista)):
             return
         a = lista[pos]
-        titulo = "Modificar horas extras" if cual == "ext" else "Modificar deducción"
+        titulo = ("Modificar horas extras" if cual == "ext"
+                  else "Modificar feriado" if cual == "fer" else "Modificar deducción")
 
         v = ctk.CTkToplevel(self)
         v.title(titulo)
@@ -8066,9 +8234,16 @@ class AsistenteCobranza(ctk.CTkToplevel):
     def _quitar_extra_unidad(self):
         self._quitar_asiento_tabla("ext")
 
+    def _quitar_feriado_unidad(self):
+        self._quitar_asiento_tabla("fer")
+
     def _quitar_asiento_tabla(self, cual):
-        tabla = self.tabla_ex if cual == "ext" else self.tabla_du
-        mapa = self._mapa_ex if cual == "ext" else self._mapa_du
+        if cual == "ext":
+            tabla, mapa = self.tabla_ex, self._mapa_ex
+        elif cual == "fer":
+            tabla, mapa = self.tabla_fe, self._mapa_fer
+        else:
+            tabla, mapa = self.tabla_du, self._mapa_du
         sel = tabla.selection()
         if not sel:
             messagebox.showinfo("Selecciona un registro",
@@ -8077,10 +8252,10 @@ class AsistenteCobranza(ctk.CTkToplevel):
         idx = tabla.index(sel[0])
         try:
             u, pos = mapa[idx]
-            lista = u.get("extras_asientos" if cual == "ext" else "ded_asientos") or []
+            lista = u.get("extras_asientos" if cual in ("ext", "fer") else "ded_asientos") or []
             if 0 <= pos < len(lista):
                 lista.pop(pos)
-            if cual != "ext":
+            if cual == "ded":
                 u["ded"] = ded_agrupada_desde_asientos(u.get("ded_asientos") or [])
             self.app.pintar_unidades()
             self.app.recalcular()
@@ -8091,17 +8266,22 @@ class AsistenteCobranza(ctk.CTkToplevel):
     def _refrescar_ded_uni(self):
         if not getattr(self, "_vivo", False):
             return
-        if not hasattr(self, "tabla_du") or not hasattr(self, "tabla_ex"):
+        if not (hasattr(self, "tabla_du") and hasattr(self, "tabla_ex")
+                and hasattr(self, "tabla_fe")):
             return
         for it in self.tabla_du.get_children():
             self.tabla_du.delete(it)
         for it in self.tabla_ex.get_children():
             self.tabla_ex.delete(it)
+        for it in self.tabla_fe.get_children():
+            self.tabla_fe.delete(it)
         self._mapa_du = []
         self._mapa_ex = []
+        self._mapa_fer = []
         total_ded = 0.0
         total_ex = 0.0
-        filas_du, filas_ex = [], []
+        total_fer = 0.0
+        filas_du, filas_ex, filas_fer = [], [], []
         for u in self.app.unidades:
             precios = self._precios_unidad(u)
             for pos, a in enumerate(u.get("ded_asientos") or []):
@@ -8109,7 +8289,7 @@ class AsistenteCobranza(ctk.CTkToplevel):
                 if horas_a <= 0:
                     continue
                 cat = a.get("categoria") if a.get("categoria") in precios else "normal"
-                monto = horas_a * precios[cat]
+                monto = monto_asiento_por_hora(a.get("horas"), a.get("minutos"), precios[cat])
                 total_ded += monto
                 filas_du.append((u, pos, a, cat, monto))
             for pos, a in enumerate(u.get("extras_asientos") or []):
@@ -8117,14 +8297,24 @@ class AsistenteCobranza(ctk.CTkToplevel):
                 if horas_a <= 0:
                     continue
                 cat = a.get("categoria") if a.get("categoria") in precios else "normal"
-                monto = horas_a * precios[cat]
-                total_ex += monto
-                filas_ex.append((u, pos, a, cat, monto))
+                if asiento_es_feriado(self.app, a):
+                    # 🎌 Horas de feriado: YA se cobran en la base (precio feriado);
+                    #    no se suman como horas extras (el PDF las muestra aparte).
+                    monto = monto_asiento_por_hora(a.get("horas"), a.get("minutos"),
+                                                   precios["feriado"])
+                    total_fer += monto
+                    filas_fer.append((u, pos, a, "feriado", monto))
+                else:
+                    monto = monto_asiento_por_hora(a.get("horas"), a.get("minutos"),
+                                                   precios[cat])
+                    total_ex += monto
+                    filas_ex.append((u, pos, a, cat, monto))
         # Las listas se muestran ORDENADAS POR FECHA (de menor a mayor); los
         # asientos sin fecha van al final. El orden es estable, así que en una
         # misma fecha se mantiene el orden en que se registraron.
         for tabla, filas, mapa in ((self.tabla_du, filas_du, self._mapa_du),
-                                   (self.tabla_ex, filas_ex, self._mapa_ex)):
+                                   (self.tabla_ex, filas_ex, self._mapa_ex),
+                                   (self.tabla_fe, filas_fer, self._mapa_fer)):
             for u, pos, a, cat, monto in sorted(
                     filas, key=lambda f: clave_orden_fecha(f[2].get("fecha"))):
                 tabla.insert("", tk.END, values=(
@@ -8138,20 +8328,32 @@ class AsistenteCobranza(ctk.CTkToplevel):
                 text="TOTAL DEDUCCIONES: " + formatear_moneda(total_ded))
             self.lbl_tot_ex.configure(
                 text="TOTAL HORAS EXTRAS: " + formatear_moneda(total_ex))
+            if hasattr(self, "lbl_tot_fe"):
+                self.lbl_tot_fe.configure(
+                    text="TOTAL HORAS DE FERIADO (ya en la base): "
+                         + formatear_moneda(total_fer))
         except Exception:
             pass
         self._pintar_resumen_dias()
 
     def _pintar_resumen_dias(self):
-        """Llena la tabla de resumen día por día (deducciones y horas extras)."""
+        """Llena la tabla de resumen día por día (deducciones, extras y feriado)."""
         if not hasattr(self, "tabla_dia"):
             return
         for it in self.tabla_dia.get_children():
             self.tabla_dia.delete(it)
 
-        vacio = {"h_ded": 0.0, "m_ded": 0.0, "h_ex": 0.0, "m_ex": 0.0}
+        vacio = {"h_ded": 0.0, "m_ded": 0.0, "h_ex": 0.0, "m_ex": 0.0,
+                 "h_fer": 0.0, "m_fer": 0.0}
         acum = {}
         sin_fecha = dict(vacio)
+
+        def _dia(fecha):
+            d = acum.get(fecha)
+            if d is None:
+                d = dict(vacio)
+                acum[fecha] = d
+            return d
 
         for u in self.app.unidades:
             precios = self._precios_unidad(u)
@@ -8160,33 +8362,25 @@ class AsistenteCobranza(ctk.CTkToplevel):
                 if h <= 0:
                     continue
                 cat = a.get("categoria") if a.get("categoria") in precios else "normal"
-                h, m, es_ex = h, h * precios[cat], False
+                m = monto_asiento_por_hora(a.get("horas"), a.get("minutos"), precios[cat])
                 f = a.get("fecha")
-                if f is None:
-                    sin_fecha["h_ded"] += h
-                    sin_fecha["m_ded"] += m
-                else:
-                    d = acum.get(f)
-                    if d is None:
-                        d = dict(vacio)
-                        acum[f] = d
-                    d["h_ded"] += h
-                    d["m_ded"] += m
+                d = sin_fecha if f is None else _dia(f)
+                d["h_ded"] += h
+                d["m_ded"] += m
             for a in (u.get("extras_asientos") or []):
                 h = horas_de_asiento(a)
                 if h <= 0:
                     continue
                 cat = a.get("categoria") if a.get("categoria") in precios else "normal"
-                h, m = h, h * precios[cat]
+                es_fer = asiento_es_feriado(self.app, a)
+                precio_a = precios["feriado"] if es_fer else precios[cat]
+                m = monto_asiento_por_hora(a.get("horas"), a.get("minutos"), precio_a)
                 f = a.get("fecha")
-                if f is None:
-                    sin_fecha["h_ex"] += h
-                    sin_fecha["m_ex"] += m
+                d = sin_fecha if f is None else _dia(f)
+                if es_fer:
+                    d["h_fer"] += h
+                    d["m_fer"] += m
                 else:
-                    d = acum.get(f)
-                    if d is None:
-                        d = dict(vacio)
-                        acum[f] = d
                     d["h_ex"] += h
                     d["m_ex"] += m
 
@@ -8201,19 +8395,22 @@ class AsistenteCobranza(ctk.CTkToplevel):
                 str(dict(CATEGORIAS).get(dia["categoria"], "")),
                 f'{d["h_ded"]:g}', formatear_moneda(d["m_ded"]),
                 f'{d["h_ex"]:g}', formatear_moneda(d["m_ex"]),
+                f'{d["h_fer"]:g}', formatear_moneda(d["m_fer"]),
                 formatear_moneda(d["m_ex"] - d["m_ded"])))
-        if sin_fecha["h_ded"] or sin_fecha["h_ex"]:
+        if sin_fecha["h_ded"] or sin_fecha["h_ex"] or sin_fecha["h_fer"]:
             for k in tot:
                 tot[k] += sin_fecha[k]
             self.tabla_dia.insert("", tk.END, values=(
                 "(sin fecha)", "—", "—",
                 f'{sin_fecha["h_ded"]:g}', formatear_moneda(sin_fecha["m_ded"]),
                 f'{sin_fecha["h_ex"]:g}', formatear_moneda(sin_fecha["m_ex"]),
+                f'{sin_fecha["h_fer"]:g}', formatear_moneda(sin_fecha["m_fer"]),
                 formatear_moneda(sin_fecha["m_ex"] - sin_fecha["m_ded"])))
         self.tabla_dia.insert("", tk.END, values=(
             "TOTAL", "", "",
             f'{tot["h_ded"]:g}', formatear_moneda(tot["m_ded"]),
             f'{tot["h_ex"]:g}', formatear_moneda(tot["m_ex"]),
+            f'{tot["h_fer"]:g}', formatear_moneda(tot["m_fer"]),
             formatear_moneda(tot["m_ex"] - tot["m_ded"])))
 
     # ---------------- PASO 5: Resumen ----------------
