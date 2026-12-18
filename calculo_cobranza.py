@@ -3534,6 +3534,45 @@ class CalculoCobranzaApp:
                 monto_u + float(fila[11] or 0))
         m_extras_pdf = sum(v[1] for v in extras_por_unidad_pdf.values())
 
+        # 🗓️ Resumen de días por unidad para el plan Por Hora:
+        #    UNIDAD | DÍAS NORMALES | DÍAS DOMINGO | (DÍAS FESTIVOS) | MONTO.
+        #    Solo unidades con horas/día > 0 y días con monto > 0. Los días de
+        #    FERIADO no se cuentan aquí; sus horas van al cuadro de extras.
+        _cont_dias = {"normal": 0, "domingo": 0, "festivo": 0}
+        if str(plan).strip() != "Por Punto o Viaje":
+            for _f_d, _cat_d, _nombre_d in detalle:
+                _cat_txt = str(_cat_d or "").lower()
+                if _cat_txt in _cont_dias:
+                    _cont_dias[_cat_txt] += 1
+        filas_resumen_dias_pdf = []
+        hay_festivos_resumen_dias_pdf = False
+        if str(plan).strip() != "Por Punto o Viaje":
+            for _fila_u in unidades:
+                try:
+                    _uni_txt = str(_fila_u[0] or "")
+                    _pn = float(_fila_u[1] or 0)
+                    _pd = float(_fila_u[2] or 0)
+                    _pf = float(_fila_u[3] or 0)
+                    _hd = float(_fila_u[4] or 0)
+                except Exception:
+                    continue
+                if _hd <= 0:
+                    continue
+                _monto_n = monto_base_por_hora(1, _pn, _hd)
+                _monto_d = monto_base_por_hora(1, _pd, _hd)
+                _monto_f = monto_base_por_hora(1, _pf, _hd)
+                _dias_n = _cont_dias["normal"] if _monto_n > 0.005 else 0
+                _dias_d = _cont_dias["domingo"] if _monto_d > 0.005 else 0
+                _dias_f = _cont_dias["festivo"] if _monto_f > 0.005 else 0
+                if _dias_n == 0 and _dias_d == 0 and _dias_f == 0:
+                    continue
+                _monto_u = redondear_moneda(
+                    _dias_n * _monto_n + _dias_d * _monto_d + _dias_f * _monto_f)
+                filas_resumen_dias_pdf.append(
+                    (_uni_txt, _dias_n, _dias_d, _dias_f, _monto_u))
+                if _dias_f:
+                    hay_festivos_resumen_dias_pdf = True
+
         config = _cargar_config_local()
         ruc_empresa = config.get("ruc_empresa", "")
         razon_empresa = config.get("razon_social_empresa", "")
@@ -3696,14 +3735,16 @@ class CalculoCobranzaApp:
             (10.0, 13.0, 6.5, 12.0, 16.0),   # mínimo
             (8.4, 11.5, 6.0, 11.0, 14.0),    # cargado (muchos asientos)
         )
-        filas_tablas = len(unidades) + len(deducciones_pdf) + len(extras_pdf) + len(feriados_pdf)
+        filas_tablas = (len(filas_resumen_dias_pdf) + len(deducciones_pdf)
+                        + len(extras_pdf) + len(feriados_pdf))
         if viajes_pdf:
             filas_tablas += len(viajes_pdf)
         # ---- Constantes de la tabla (alto de fila, letra y saltos) ----
         plan_hoja = _PLANES_HOJA[-1]
         for _plan in _PLANES_HOJA:
             # Filas + encabezados + títulos, subtotales, TOTAL y notas
-            _y_tablas = (y_cli - 44.0) - 2 * _plan[3] - _plan[4]
+            _extra_periodo = 0.0 if str(plan).strip() == "Por Punto o Viaje" else 13.0
+            _y_tablas = (y_cli - 44.0 - _extra_periodo) - 2 * _plan[3] - _plan[4]
             _necesario = filas_tablas * _plan[0] + 4 * (_plan[1] + 14.0) + 165.0
             if _necesario <= (_y_tablas - 58.0):
                 plan_hoja = _plan
@@ -3729,84 +3770,22 @@ class CalculoCobranzaApp:
             periodo_txt = (f"{NOMBRES_MESES[mes-1]} {anio} — "
                            f"Quincena {'1ª (1 al 15)' if quincena == 1 else '2ª (16 al fin)'}")
         c.drawString(40, y_cli - 13.0, _recortar_texto(c, periodo_txt, ANCHO_TOTAL, tam=10))
-        c.drawString(40, y_cli - 26.0, f"Plan de Cobro: {plan}")
-        y = y_cli - 40.0
+        if str(plan).strip() != "Por Punto o Viaje":
+            _partes_conteo = [f"Días normales: {c_lunvie}",
+                              f"Domingos: {c_dom}",
+                              f"Feriados: {c_fer}"]
+            if c_fest:
+                _partes_conteo.append(f"Festivos: {c_fest}")
+            c.drawString(40, y_cli - 26.0, "  ·  ".join(_partes_conteo))
+            c.drawString(40, y_cli - 39.0, f"Plan de Cobro: {plan}")
+            y = y_cli - 53.0
+        else:
+            c.drawString(40, y_cli - 26.0, f"Plan de Cobro: {plan}")
+            y = y_cli - 40.0
 
         c.line(40, y, 572, y)
         y -= SALTO_TITULO
 
-        # ---- Días: solo se muestra en el plan Por Hora (por punto se cobra por traslado) ----
-        if str(plan).strip() != "Por Punto o Viaje":
-            c.setFillColorRGB(0, 0, 0)
-            c.setFont("Helvetica-Bold", 11)
-            c.drawString(40, y, "DETALLE DE DÍAS DE LA QUINCENA")
-            y -= SALTO_TITULO
-            c.setFont("Helvetica-Bold", 10)
-            c.drawString(40, y, f"Total días: {len(detalle)}  |  Días Normales (Lun–Sáb): {c_lunvie}  |  Domingos: {c_dom}  |  Feriados: {c_fer}  |  Festivos: {c_fest}")
-
-            # 📅 Detalle día por día: el PDF debe mostrar TODOS los registros
-            # de la quincena, no solo el resumen. Se usa una tabla compacta
-            # en dos columnas para que no desplace el cuadro de cobro.
-            if detalle:
-                _dias_izq = list(detalle[:8])
-                _dias_der = list(detalle[8:])
-                _filas_dias = max(len(_dias_izq), len(_dias_der))
-                _alto_dias = 12.0 + _filas_dias * 9.5 + 5.0
-                if y - _alto_dias < 58.0:
-                    c.showPage()
-                    y = 750.0
-                    c.setFillColorRGB(0, 0, 0)
-                    c.setFont("Helvetica-Bold", 11)
-                    c.drawString(40, y, "DETALLE DE DÍAS DE LA QUINCENA")
-                    y -= 14.0
-                y -= 10.0
-                _anchos_dias = [62.0, 38.0, 112.0]
-                _xs_dias = [40.0, 302.0]
-                _nombres_dia = ("LUN", "MAR", "MIÉ", "JUE", "VIE", "SÁB", "DOM")
-                # Encabezados de ambas columnas
-                c.setFillColorRGB(0.9, 0.93, 0.97)
-                for _x in _xs_dias:
-                    c.rect(_x, y - 10.0, sum(_anchos_dias), 10.0, stroke=0, fill=1)
-                c.setFillColorRGB(0, 0, 0)
-                c.setFont("Helvetica-Bold", 6.6)
-                for _x in _xs_dias:
-                    c.drawCentredString(_x + _anchos_dias[0] / 2, y - 7.0, "FECHA")
-                    c.drawCentredString(_x + _anchos_dias[0] + _anchos_dias[1] / 2, y - 7.0, "DÍA")
-                    c.drawCentredString(_x + _anchos_dias[0] + _anchos_dias[1] + _anchos_dias[2] / 2,
-                                        y - 7.0, "TIPO")
-                y -= 10.0
-                c.setFont("Helvetica", 6.6)
-                for _i in range(_filas_dias):
-                    for _bloque, _x in ((_dias_izq, _xs_dias[0]), (_dias_der, _xs_dias[1])):
-                        if _i >= len(_bloque):
-                            continue
-                        _fecha_d, _cat_d, _nombre_d = _bloque[_i]
-                        _fecha_txt = fecha_para_pdf(_fecha_d)
-                        _dia_txt = ""
-                        try:
-                            _dia_txt = _nombres_dia[
-                                datetime.strptime(_fecha_txt, "%d/%m/%Y").weekday()]
-                        except Exception:
-                            pass
-                        _tipo_d = {"normal": "Normal", "domingo": "Domingo",
-                                   "feriado": "Feriado", "festivo": "Festivo"}.get(
-                                       str(_cat_d or "").lower(), str(_cat_d or "").title())
-                        if str(_cat_d or "").lower() in ("feriado", "festivo") and _nombre_d:
-                            _tipo_d += " · " + str(_nombre_d)
-                        c.setFillColorRGB(0, 0, 0)
-                        c.drawCentredString(_x + _anchos_dias[0] / 2, y - 6.5, _fecha_txt)
-                        c.drawCentredString(_x + _anchos_dias[0] + _anchos_dias[1] / 2,
-                                            y - 6.5, _dia_txt)
-                        c.drawString(_x + _anchos_dias[0] + _anchos_dias[1] + 3, y - 6.5,
-                                     _recortar_texto(c, _tipo_d, _anchos_dias[2] - 5,
-                                                     "Helvetica", 6.4))
-                    c.setStrokeColorRGB(0.88, 0.88, 0.88)
-                    c.setLineWidth(0.4)
-                    c.line(40, y - 9.0, 40 + sum(_anchos_dias) * 2 + 30, y - 9.0)
-                    y -= 9.5
-                c.setStrokeColorRGB(0, 0, 0)
-                c.setLineWidth(1)
-                y -= 4.0
         y -= SALTO_BLOQUE
 
         if viajes_pdf:
@@ -3951,8 +3930,9 @@ class CalculoCobranzaApp:
                 y -= ALTO_FILA
             c.setStrokeColorRGB(0, 0, 0)
             c.setLineWidth(1)
-            c.line(40, y + 1, 40 + ancho_tabla, y + 1)
-            y -= 8.0
+            c.line(40, y + 1 - (72.0 / 25.4), 40 + ancho_tabla,
+                   y + 1 - (72.0 / 25.4))
+            y -= 8.0 + (72.0 / 25.4)
 
             # 🧮 Cantidades por tarifa y totales calculados de esta misma tabla
             tot_norm = sum(f[3] for f in filas_pdf if f[2] == "Normal")
@@ -3971,85 +3951,99 @@ class CalculoCobranzaApp:
             c.drawString(42, y - BASE_TXT, "VIAJES: " + "  ·  ".join(partes))
             y -= ALTO_FILA
             c.drawString(42, y - BASE_TXT, "")
-            c.drawRightString(40 + ancho_tabla - 2, y - BASE_TXT,
-                              f"{simbolo} {formatear_numero(round(total_tabla, 2))}")
+            _monto_col = len(columnas) - 1
+            _monto_cx = xs[_monto_col] + columnas[_monto_col][1] / 2
+            c.drawCentredString(_monto_cx, y - BASE_TXT,
+                                f"{simbolo} {formatear_numero(round(total_tabla, 2))}")
             y -= ALTO_FILA
             monto_ded_calc = float(m_ded or 0)
             if abs(monto_ded_calc) > 0.005:
                 c.drawString(42, y - BASE_TXT, "TOTAL NO REALIZADOS (DEDUCCIÓN)")
-                c.drawRightString(40 + ancho_tabla - 2, y - BASE_TXT,
-                                  f"- {simbolo} {formatear_numero(round(monto_ded_calc, 2))}")
+                c.drawCentredString(_monto_cx, y - BASE_TXT,
+                                    f"- {simbolo} {formatear_numero(round(monto_ded_calc, 2))}")
                 y -= ALTO_FILA
             # ✅ Los totales del documento se recalculan con esta misma tabla
             total = max(0.0, total_tabla - monto_ded_calc)
             m_base = total_tabla
             y -= SALTO_SECCION
         else:
-            # ---- Cuadro de cobro POR UNIDAD ----
+            # ---- Resumen de días por unidad ----
+            # UNIDAD | DÍAS NORMALES | DÍAS DOMINGO | (DÍAS FESTIVOS) | MONTO
             c.setFont("Helvetica-Bold", 11)
-            c.drawString(40, y, "CUADRO DE COBRO POR UNIDAD")
+            c.drawString(40, y, "DETALLE DE DÍAS DE LA QUINCENA")
             y -= ALTO_CAB
-            # Cuadro limpio: solo precios y base por unidad (sin deducciones ni horas extras)
-            # La columna UNIDAD es ancha y TODO texto se recorta a su columna,
-            # así los nombres largos no se montan sobre los precios.
-            cols_u = [176, 58, 62, 62, 62, 100]
-            xs_u = [40]
-            for w in cols_u:
-                xs_u.append(xs_u[-1] + w)
-            ancho_tabla = sum(cols_u)
-            cab_u = ["UNIDAD", "HORAS/DÍA", "P. NORMAL", "P. DOMINGO", "P. FERIADO", "BASE"]
+            if hay_festivos_resumen_dias_pdf:
+                cols_d = [220, 78, 78, 78, 78]
+                cab_d = ["UNIDAD", "DÍAS NORMALES", "DÍAS DOMINGO",
+                         "DÍAS FESTIVOS", "MONTO"]
+            else:
+                cols_d = [250, 92, 92, 98]
+                cab_d = ["UNIDAD", "DÍAS NORMALES", "DÍAS DOMINGO", "MONTO"]
+            xs_d = [40]
+            for w in cols_d:
+                xs_d.append(xs_d[-1] + w)
+            ancho_tabla = sum(cols_d)
+            _col_monto = len(cols_d) - 1
 
-            def _cabecera_unidades():
+            def _cabecera_dias():
                 nonlocal y
                 c.setFillColorRGB(0.9, 0.93, 0.97)
                 c.rect(40, y - ALTO_CAB, ancho_tabla, ALTO_CAB, stroke=0, fill=1)
                 c.setFillColorRGB(0, 0, 0)
                 c.setFont("Helvetica-Bold", FUENTE_TABLA)
-                for j, (w, txt) in enumerate(zip(cols_u, cab_u)):
-                    c.drawCentredString(xs_u[j] + w / 2, y - BASE_CAB, txt)
-                c.setFont("Helvetica", FUENTE_UNIDADES)
+                for j, (w, txt) in enumerate(zip(cols_d, cab_d)):
+                    c.drawCentredString(xs_d[j] + w / 2, y - BASE_CAB, txt)
+                c.setFont("Helvetica", FUENTE_TABLA)
                 y -= ALTO_CAB
 
             if y - (ALTO_CAB + ALTO_FILA) < 58.0:
                 c.showPage()
                 y = 750.0
-            _cabecera_unidades()
-            for (uni, pn, pd, pf, hd, cn, cdom, cfer,
-                 dn, dd, df, mn, md, mf, mded, sub) in unidades:
+            _cabecera_dias()
+            for _uni_f, _dias_n, _dias_d, _dias_f, _monto_u in filas_resumen_dias_pdf:
                 if y - ALTO_FILA < 58.0:
                     c.showPage()
                     y = 750.0
-                    _cabecera_unidades()
-                # Base de la unidad = días normales + domingos + feriados (sin ajustes)
-                base_u = round(float(mn or 0) + float(md or 0) + float(mf or 0), 2)
+                    _cabecera_dias()
                 c.setFillColorRGB(0, 0, 0)
                 texto_uni, tam_uni = _fuente_ajustada(
-                    c, str(uni or ""), cols_u[0] - 8, "Helvetica", FUENTE_UNIDADES, 6.0)
+                    c, _uni_f, cols_d[0] - 6, "Helvetica", FUENTE_TABLA, 6.0)
                 c.setFont("Helvetica", tam_uni)
-                c.drawString(xs_u[0] + 4, y - BASE_TXT, texto_uni)
-                c.setFont("Helvetica", FUENTE_UNIDADES)
-                # La jornada se muestra en horas y minutos ('12 h', '7 h 30 min')
-                c.drawCentredString(xs_u[1] + cols_u[1] / 2, y - BASE_TXT,
-                                    formato_horas_minutos(hd, etiqueta_cero="0 h"))
-                c.drawCentredString(xs_u[2] + cols_u[2] / 2, y - BASE_TXT,
-                                    f"{simbolo} {formatear_numero(round(float(pn or 0), 2))}")
-                c.drawCentredString(xs_u[3] + cols_u[3] / 2, y - BASE_TXT,
-                                    f"{simbolo} {formatear_numero(round(float(pd or 0), 2))}")
-                c.drawCentredString(xs_u[4] + cols_u[4] / 2, y - BASE_TXT,
-                                    f"{simbolo} {formatear_numero(round(float(pf or 0), 2))}")
-                c.drawCentredString(xs_u[5] + cols_u[5] / 2, y - BASE_TXT,
-                                    f"{simbolo} {formatear_numero(base_u)}")
+                c.drawString(xs_d[0] + 3, y - BASE_TXT, texto_uni)
+                c.setFont("Helvetica", FUENTE_TABLA)
+                c.drawCentredString(xs_d[1] + cols_d[1] / 2, y - BASE_TXT, str(_dias_n))
+                c.drawCentredString(xs_d[2] + cols_d[2] / 2, y - BASE_TXT, str(_dias_d))
+                if hay_festivos_resumen_dias_pdf:
+                    c.drawCentredString(xs_d[3] + cols_d[3] / 2, y - BASE_TXT, str(_dias_f))
+                c.drawCentredString(xs_d[_col_monto] + cols_d[_col_monto] / 2,
+                                    y - BASE_TXT,
+                                    f"{simbolo} {formatear_numero(round(_monto_u, 2))}")
                 c.setStrokeColorRGB(0.85, 0.85, 0.85)
                 c.line(40, y - LINEA_FILA, 40 + ancho_tabla, y - LINEA_FILA)
                 y -= ALTO_FILA
+            # Línea final del cuadro (bajada 1 mm) y TOTAL debajo de la línea,
+            # igual que los demás cuadros.
             c.setStrokeColorRGB(0, 0, 0)
             c.setLineWidth(1)
-            c.line(40, y + 1, 40 + ancho_tabla, y + 1)
-            c.setFont("Helvetica-Bold", 10)
-            c.drawString(xs_u[0] + 4, y - BASE_TXT, "")
-            c.drawRightString(40 + ancho_tabla, y - BASE_TXT,
-                              f"{simbolo} {formatear_numero(round(float(m_base or 0), 2))}")
-            y -= ALTO_FILA + SALTO_SECCION
+            _linea_final_y = y + 1 - (72.0 / 25.4)
+            c.line(40, _linea_final_y, 40 + ancho_tabla, _linea_final_y)
+            _total_n = sum(int(_r[1]) for _r in filas_resumen_dias_pdf)
+            _total_d = sum(int(_r[2]) for _r in filas_resumen_dias_pdf)
+            _total_f = sum(int(_r[3]) for _r in filas_resumen_dias_pdf)
+            _total_dia_pdf = redondear_moneda(
+                sum(float(_r[4] or 0) for _r in filas_resumen_dias_pdf))
+            _y_total_dia = _linea_final_y - (BASE_TXT + 2.0)
+            c.setFillColorRGB(0, 0, 0)
+            c.setFont("Helvetica-Bold", min(max(FUENTE_TABLA + 1.5, 7.5), 10.0))
+            c.drawString(42, _y_total_dia, "TOTAL")
+            c.drawCentredString(xs_d[1] + cols_d[1] / 2, _y_total_dia, str(_total_n))
+            c.drawCentredString(xs_d[2] + cols_d[2] / 2, _y_total_dia, str(_total_d))
+            if hay_festivos_resumen_dias_pdf:
+                c.drawCentredString(xs_d[3] + cols_d[3] / 2, _y_total_dia, str(_total_f))
+            c.drawCentredString(xs_d[_col_monto] + cols_d[_col_monto] / 2,
+                                _y_total_dia,
+                                f"{simbolo} {formatear_numero(round(_total_dia_pdf, 2))}")
+            y = _y_total_dia - (2.0 * SALTO_FIN_TABLA)
 
         # ---- Asientos con fecha: deducciones y horas extras (uno por uno) ----
         es_viaje_pdf = (plan == "Por Punto o Viaje")
@@ -4132,13 +4126,15 @@ class CalculoCobranzaApp:
                 y -= ALTO_FILA
             c.setStrokeColorRGB(0, 0, 0)
             c.setLineWidth(1)
-            c.line(40, y + 1, 40 + ancho_dd, y + 1)
+            _mm_pt = 72.0 / 25.4
+            c.line(40, y + 1 - _mm_pt, 40 + ancho_dd, y + 1 - _mm_pt)
             total_asientos = round(total_asientos, 2)
             c.setFont("Helvetica-Bold", 10)
-            c.drawString(42, y - BASE_TXT - 1.0, etiqueta_total)
-            c.drawRightString(40 + ancho_dd, y - BASE_TXT - 1.0,
-                              f"{signo}{simbolo} {formatear_numero(total_asientos)}")
-            y -= SALTO_FIN_TABLA
+            c.drawString(42, y - BASE_TXT - 1.0 - _mm_pt, etiqueta_total)
+            c.drawCentredString(xs_dd[5] + cols_dd[5] / 2,
+                                y - BASE_TXT - 1.0 - _mm_pt,
+                                f"{signo}{simbolo} {formatear_numero(total_asientos)}")
+            y -= SALTO_FIN_TABLA + _mm_pt
             if monto_declarado is not None:
                 diferencia_ded = round(float(monto_declarado) - total_asientos, 2)
                 if abs(diferencia_ded) > 0.009:
@@ -4154,15 +4150,32 @@ class CalculoCobranzaApp:
 
         _tabla_asientos("DETALLE DE DEDUCCIONES REGISTRADAS (ASIENTOS CON FECHA)",
                         deducciones_pdf, "TOTAL ASIENTOS DE DEDUCCIÓN", "- ", float(m_ded or 0))
-        _tabla_asientos("DETALLE DE HORAS EXTRAS (ASIENTOS CON FECHA)",
-                        extras_pdf, "TOTAL HORAS EXTRAS", "+ ")
-        _tabla_asientos("DETALLE DE HORAS DE FERIADO (YA INCLUIDAS EN EL PRECIO FERIADO)",
-                        feriados_pdf, "TOTAL HORAS DE FERIADO", "= ")
+        # 🎌 El cuadro de feriado va unido al de horas extras: el TIPO de cada
+        #    fila indica Normal/Domingo/Feriado y el total suma ambos.
+        def _clave_fecha_orden_pdf(_valor):
+            try:
+                return (0, datetime.strptime(fecha_para_pdf(_valor), "%d/%m/%Y").date())
+            except Exception:
+                return (1, datetime.max.date())
+        _extras_y_feriado = sorted(extras_pdf + feriados_pdf,
+                                   key=lambda _f: _clave_fecha_orden_pdf(_f[2]))
+        _tabla_asientos("DETALLE DE HORAS EXTRAS Y FERIADO (ASIENTOS CON FECHA)",
+                        _extras_y_feriado, "TOTAL HORAS EXTRAS", "+ ")
 
         # ---- Resumen de deducciones y horas extras ----
         # Se imprime siempre, aunque sea S/ 0,00, para que el PDF deje claro
         # qué se descontó y qué se agregó antes del total.
-        if y < 92.0:
+        # 🎌 En el plan Por Hora las horas de feriado se presentan dentro del
+        #    cuadro de horas extras: la base del PDF queda solo con días
+        #    normales/domingo/festivo y el total de extras suma extras + feriado.
+        feriado_total_pdf = redondear_moneda(
+            sum(float(_f[11] or 0) for _f in feriados_pdf))
+        total_extras_pdf = redondear_moneda(
+            float(m_extras_pdf or 0) + feriado_total_pdf)
+        base_pdf = redondear_moneda(float(m_base or 0))
+        if not es_viaje_pdf:
+            base_pdf = redondear_moneda(base_pdf - feriado_total_pdf)
+        if y < 105.0:
             c.showPage()
             y = 750.0
         c.setFont("Helvetica-Bold", 9)
@@ -4171,11 +4184,16 @@ class CalculoCobranzaApp:
         c.setFont("Helvetica", 8.5)
         c.drawString(40, y - 11.0,
                      "Base: %s %s    ·    Deducciones: -%s %s    ·    Horas extras: +%s %s"
-                     % (simbolo, formatear_numero(round(float(m_base or 0), 2)),
+                     % (simbolo, formatear_numero(round(base_pdf, 2)),
                         simbolo, formatear_numero(round(float(m_ded or 0), 2)),
                         simbolo, formatear_numero(round(float(m_extras_pdf or 0), 2))))
+        if not es_viaje_pdf:
+            c.drawString(40, y - 22.0,
+                         "Feriado: +%s %s    ·    Total horas extras: +%s %s"
+                         % (simbolo, formatear_numero(round(feriado_total_pdf, 2)),
+                            simbolo, formatear_numero(round(total_extras_pdf, 2))))
         c.setFillColorRGB(0, 0, 0)
-        y -= 22.0
+        y -= (33.0 if not es_viaje_pdf else 22.0)
 
         # ---- Total ----
         c.setFillColorRGB(0.9, 0.97, 0.93)

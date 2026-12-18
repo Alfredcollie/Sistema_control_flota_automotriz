@@ -2364,7 +2364,8 @@ class ModuloNominaApp:
                 ", ".join(r["fechas_cero"]) or "—", r["sin_marca"]))
         ctk.CTkLabel(
             v, text=("Días válidos: 2 o más marcas con hora distinta.  "
-                     "0.00 h: una sola marca o marcas repetidas.  "
+                     "0.00 h: una sola marca (las lecturas repetidas del reloj a la misma hora "
+                     "o un minuto después cuentan como una sola).  "
                      "Sin marca: sin ninguna marcación en el rango (incluye descansos/domingos)."),
             font=("Arial", 10), text_color=COLOR_GRIS, justify="left",
             wraplength=1120).pack(anchor="w", padx=14, pady=(2, 6))

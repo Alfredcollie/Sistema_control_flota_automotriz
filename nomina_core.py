@@ -338,6 +338,26 @@ def hora_de_minutos(minutos):
     return "%02d:%02d" % (minutos // 60, minutos % 60)
 
 
+def _depurar_marcas_repetidas(minutos, minimo):
+    """Descarta las lecturas repetidas de una rafaga del reloj.
+
+    Recibe los minutos del dia ya ordenados. Una lectura que este a menos de
+    `minimo` minutos de la anterior se considera la misma marcacion y se
+    descarta, tomando siempre la primera. La comparacion se hace contra la
+    lectura inmediatamente anterior (tambien si esa se descarto), de modo que
+    una rafaga como 05:46, 05:47 y 05:48 cuenta como una sola marca.
+    """
+    depuradas = []
+    anterior = None
+    for valor in minutos:
+        if anterior is not None and (valor - anterior) < minimo:
+            anterior = valor
+            continue
+        depuradas.append(valor)
+        anterior = valor
+    return depuradas
+
+
 def formato_duracion(minutos):
     """Minutos -> '8h 30m'."""
     try:
@@ -2020,11 +2040,14 @@ def importar_marcaciones(ruta, mapeo=None, fila_encabezado=None, usuario="sistem
 def resumen_marcaciones(desde, hasta, dnis=None):
     """Control rápido de marcas por chofer para el rango indicado.
 
+    - Antes de medir se descartan las lecturas repetidas del reloj: la misma
+      hora o un minuto despues se considera la misma marcacion y solo se toma
+      la primera (mismo criterio que el calculo de asistencia).
     - Total Horas: suma de (última - primera marca) de los días con dos o más
       marcas distintas.
     - Días Válidos: días con dos o más marcas y hora distinta.
     - Promedio Diario: Total Horas / Días Válidos.
-    - 0.00 h: días con una sola marca o marcas repetidas a la misma hora.
+    - 0.00 h: días que quedan con una sola marca tras depurar las repetidas.
     - Sin marca: días del rango sin ninguna marca (incluye descansos/domingos).
     """
     inicio = parse_fecha(desde)
@@ -2032,6 +2055,8 @@ def resumen_marcaciones(desde, hasta, dnis=None):
     if not inicio or not fin or inicio > fin:
         return []
     dias_rango = rango_fechas(inicio, fin)
+    parametros = obtener_parametros()
+    minimo_marcas = max(0, a_int(parametros.get("minutos_minimos_entre_marcas"), 2))
     activos = listar_empleados(solo_activos=True, incluir_sin_chofer=False)
     if dnis:
         filtro = {str(d).strip() for d in dnis}
@@ -2064,13 +2089,15 @@ def resumen_marcaciones(desde, hasta, dnis=None):
         for fecha in dias_rango:
             clave = fecha.strftime("%Y-%m-%d")
             horas = por_fecha.get(clave) or []
-            total_marcas += len(horas)
-            valores = [v for v in (_minutos(h) for h in horas) if v is not None]
+            valores = sorted(v for v in (_minutos(h) for h in horas) if v is not None)
+            # Lecturas repetidas del reloj: se conserva solo la primera de cada
+            # rafaga (misma hora o un minuto despues). La primera marca del dia
+            # es la entrada y la ultima que queda, la salida. Es la misma
+            # depuracion que aplica el calculo de asistencia.
+            valores = _depurar_marcas_repetidas(valores, minimo_marcas)
+            total_marcas += len(valores)
             if len(valores) >= 2:
-                minimo, maximo = min(valores), max(valores)
-                if maximo < minimo:
-                    maximo += 24 * 60
-                lapso = maximo - minimo
+                lapso = valores[-1] - valores[0]
                 if lapso > 0:
                     total_min += lapso
                     validos += 1
@@ -2354,17 +2381,7 @@ def _marcas_del_dia(dni, fecha, fecha_texto, turno, contexto, parametros):
                 crudas.append(minutos + 24 * 60)
     crudas.sort()
     minimo = max(0, a_int(parametros.get("minutos_minimos_entre_marcas"), 2))
-    depuradas = []
-    anterior = None
-    for minutos in crudas:
-        if anterior is not None and (minutos - anterior) < minimo:
-            # Lectura repetida de la misma rafaga: se descarta pero sigue contando
-            # como referencia para las que vienen inmediatamente despues.
-            anterior = minutos
-            continue
-        depuradas.append(minutos)
-        anterior = minutos
-    return depuradas
+    return _depurar_marcas_repetidas(crudas, minimo)
 
 
 def calcular_dia(dni, fecha, contexto, parametros=None):
