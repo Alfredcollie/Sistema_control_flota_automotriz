@@ -965,6 +965,88 @@ def _json_de_texto(texto):
     return None
 
 
+# =========================================================
+# 🧾 RECONOCIMIENTO DE ENCABEZADOS EXCEL (RESPALDO)
+# =========================================================
+# Se usa únicamente cuando las reglas de despacho_excel no encuentran la fila
+# de encabezados. Reutiliza la misma clave, cliente y modelos de Gemini; no es
+# una integración paralela. Se envían solo unas primeras filas de la hoja y el
+# llamador anonimiza teléfonos/identificadores antes de llamar.
+def analizar_encabezados_excel(filas, hoja="", config=None):
+    """Pide a Gemini que identifique la fila de encabezados y sus columnas.
+
+    ``filas`` es una lista de diccionarios {"fila": N, "celdas": [...]}.
+    Devuelve un dict con fila_encabezado/columnas/confianza, o None.
+    """
+    global ULTIMO_ERROR, ULTIMO_MODELO
+    ULTIMO_ERROR = ""
+    clave, _origen = obtener_clave(config)
+    if not clave:
+        ULTIMO_ERROR = "No hay GEMINI_API_KEY configurada."
+        return None
+    try:
+        cliente = crear_cliente(clave)
+    except Exception as e:
+        ULTIMO_ERROR = str(e)
+        return None
+
+    campos = (
+        "numero_pedido: número del pedido; "
+        "fecha_entrega: fecha comprometida de entrega; "
+        "fecha_pedido: fecha de creación del pedido (no la de entrega); "
+        "hora_entrega: hora comprometida; "
+        "descripcion_producto: producto o artículo; "
+        "cantidad: unidades; categoria: grupo/rubro; "
+        "nombre_cliente: nombre o razón social del cliente; "
+        "ruc_cliente: RUC o código del cliente, aunque sea texto como K00001 o T00031; "
+        "contacto_nombre: nombre de la persona de contacto; "
+        "contacto_telefono: teléfono/celular; direccion: dirección de entrega; "
+        "distrito: distrito; referencia: referencia/observaciones de entrega; "
+        "serie_numero: serie y número de documento; item_docu: número de línea"
+    )
+    prompt = f"""Eres un asistente de importación de pedidos desde Excel.
+Recibirás las primeras filas de una hoja (solo las celdas necesarias para
+reconocer la estructura; el llamador ya anonimizó teléfonos y documentos).
+
+Identifica:
+1. La fila que contiene los encabezados de las columnas (1-based).
+2. Qué columna corresponde a cada campo canónico.
+
+Campos canónicos: {campos}.
+
+Reglas:
+- Devuelve columnas como letras de Excel: A, B, C, ...
+- No inventes columnas que no existan. Si un campo no está, omítelo o usa null.
+- No interpretes los datos de clientes; solo la estructura.
+- Si no estás seguro, baja la confianza.
+
+Devuelve SOLO este JSON:
+{{"fila_encabezado": 2, "columnas": {{"numero_pedido": "B"}}, "confianza": 0.9, "nota": ""}}
+
+Hoja: {hoja}
+Filas:
+{json.dumps(filas, ensure_ascii=False, default=str)}
+"""
+    for modelo in _modelos(config):
+        try:
+            respuesta = _generar(cliente, modelo, prompt)
+            texto = (getattr(respuesta, "text", "") or "").strip()
+            datos = _json_de_texto(texto)
+            if isinstance(datos, dict) and isinstance(datos.get("columnas"), dict):
+                try:
+                    fila = int(datos.get("fila_encabezado"))
+                except Exception:
+                    fila = 0
+                if fila >= 1:
+                    ULTIMO_MODELO = modelo
+                    ULTIMO_ERROR = ""
+                    return datos
+        except Exception as e:
+            ULTIMO_ERROR = "%s: %s" % (modelo, e)
+            continue
+    return None
+
+
 def _resultado_completo(datos):
     """True si la lectura tiene los datos mínimos para no probar otro modelo."""
     if not datos:

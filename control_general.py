@@ -315,6 +315,27 @@ def _sumar_meses_fecha(fecha_txt, meses):
         return ""
 
 
+def _ultima_fecha_valida(*fechas):
+    """Devuelve la fecha DD/MM/AAAA más reciente de las indicadas.
+
+    Ignora las vacías o mal escritas. Se usa para leer el último cambio de
+    aceite aunque haya quedado en 'fec_aceite' o en 'fecha_ultimo_aceite'
+    (las dos columnas guardan lo mismo; si alguna quedó vieja, manda la nueva).
+    """
+    mejor = None
+    for valor in fechas:
+        texto = str(valor or "").strip()
+        if not texto:
+            continue
+        try:
+            dt = datetime.strptime(texto, "%d/%m/%Y")
+        except Exception:
+            continue
+        if mejor is None or dt > mejor:
+            mejor = dt
+    return mejor.strftime("%d/%m/%Y") if mejor else ""
+
+
 
 def maximizar_ventana_seguro(ventana):
     """Maximiza una ventana de forma compatible con Windows y macOS.
@@ -878,7 +899,7 @@ def cargar_configuracion_general():
         "escaner_origen": "Cristal (una página a la vez)", "escaner_paginas": "1",
         "escaner_ocr": "Sí", "escaner_idioma_ocr": "Automático", "escaner_optimizar": "Sí",
         "escaner_modo": "Automático (sin ventanas)", "escaner_carpeta": "",
-        "orden_operativos": ["clientes", "ordenes_cliente", "cronograma", "ordenes", "proveedores", "flota", "choferes"],
+        "orden_operativos": ["clientes", "ordenes_cliente", "cronograma", "ordenes", "proveedores", "flota", "planificacion_despacho", "choferes"],
         "orden_finanzas": ["ventas", "compras", "libro_diario", "libro_mayor", "impuestos", "cobranza", "dashboard", "banco", "cuentas", "nomina"],
         "orden_ajustes": ["configuracion", "usuarios", "bitacora"]
     }
@@ -1409,6 +1430,22 @@ def inicializar_seguridad_db():
 INSTANCIA_ACTIVA = None
 
 
+def refrescar_dashboard_activo():
+    """Recarga el panel de alertas del dashboard si el sistema está abierto.
+
+    La usan los módulos (Flota, Compras, Cronograma) al guardar fechas y
+    kilómetros de mantenimiento. Así el dashboard no sigue mostrando las
+    alertas viejas aunque el módulo siga abierto.
+    """
+    instancia = INSTANCIA_ACTIVA
+    if instancia is None:
+        return
+    try:
+        instancia._programar_refresco_dashboard(forzar=True)
+    except Exception as e:
+        print("Aviso - refrescando el dashboard:", e)
+
+
 # =========================================================
 # 🪟 AYUDAS DE LAS VENTANAS DE MÓDULOS
 # =========================================================
@@ -1634,6 +1671,7 @@ class ControlGeneralEventos:
             "ordenes": "📝 Órdenes de Servicio / Compra",
             "proveedores": "📦 Gestión de Proveedores",
             "flota": "🚙 Flota Automotriz",
+            "planificacion_despacho": "🚚 Planificación de Despacho",
             "choferes": "👤 Control de Choferes",
             "ventas": "💼 Ventas (Facturas y Cobros)",
             "compras": "🛒 Compras (Facturas y Pagos)",
@@ -1659,6 +1697,7 @@ class ControlGeneralEventos:
             "ordenes": self.abrir_modulo_ordenes,
             "proveedores": self.abrir_modulo_proveedores,
             "flota": self.abrir_modulo_flota,
+            "planificacion_despacho": self.abrir_modulo_planificacion_despacho,
             "choferes": self.abrir_modulo_choferes,
             "ventas": self.abrir_modulo_ventas,
             "compras": self.abrir_modulo_compras,
@@ -2557,9 +2596,33 @@ class ControlGeneralEventos:
             return
         try:
             self.root.bind("<FocusIn>", self._subir_modulo_activo, add="+")
+            self.root.bind("<FocusIn>", self._al_enfocar_dashboard, add="+")
             self.root._foco_modulo_enganchado = True
         except Exception:
             pass
+
+    def _al_enfocar_dashboard(self, evento=None):
+        """Al volver a la ventana principal, recarga el panel de alertas.
+
+        Los módulos son ventanas aparte. Si se actualizó un vehículo (fechas o
+        kilómetros de aceite/mantenimiento) y se regresa al dashboard sin
+        cerrar el módulo, antes el panel seguía mostrando las alertas viejas.
+        """
+        try:
+            if not getattr(self, "dashboard_listo", False):
+                return
+            try:
+                if self.root.grab_current() is not None:
+                    return              # hay un diálogo modal abierto: esperar
+            except Exception:
+                pass
+            ahora = time.time()
+            if ahora - getattr(self, "_ultimo_refresco_dashboard", 0.0) < 3.0:
+                return                  # evita reconstruir varias veces seguidas
+            self._ultimo_refresco_dashboard = ahora
+            self.refrescar_dashboard()
+        except Exception as e:
+            print("Aviso - refresco al enfocar el dashboard:", e)
 
     def _subir_modulo_activo(self, evento=None):
         """Si la principal recibe el foco, el módulo activo vuelve a ponerse delante."""
@@ -3101,15 +3164,18 @@ class ControlGeneralEventos:
             print("Aviso - refrescar dashboard:", e)
 
     def _auto_refrescar_dashboard(self):
-        """Cada 10 minutos reconstruye el dashboard si no hay módulos ni diálogos abiertos."""
+        """Cada 10 minutos reconstruye el dashboard con datos frescos.
+
+        Se hace aunque haya módulos abiertos (son ventanas aparte, no tocan el
+        dashboard); solo se espera a que no haya un diálogo modal abierto.
+        """
         try:
-            if not getattr(self, "ventanas_modulos", {}):
-                try:
-                    hay_modal = self.root.grab_current() is not None
-                except Exception:
-                    hay_modal = False
-                if not hay_modal:
-                    self.refrescar_dashboard()
+            try:
+                hay_modal = self.root.grab_current() is not None
+            except Exception:
+                hay_modal = False
+            if not hay_modal:
+                self.refrescar_dashboard()
         except Exception as e:
             print("Aviso - auto-refresco del dashboard:", e)
         finally:
@@ -3118,16 +3184,40 @@ class ControlGeneralEventos:
             except Exception:
                 pass
 
-    def _programar_refresco_dashboard(self):
-        """Refresca una sola vez el dashboard cuando ya no queda ningún módulo abierto."""
+    def _programar_refresco_dashboard(self, forzar=False):
+        """Programa la recarga del panel de alertas del dashboard.
+
+        Sin argumentos: recarga cuando ya no queda ningún módulo abierto
+        (comportamiento histórico).
+        forzar=True: recarga aunque haya módulos abiertos, porque acaba de
+        cambiar un dato que el dashboard muestra (fechas o kilómetros de
+        mantenimiento, configuración, etc.). Si hay un diálogo modal abierto
+        se espera a que se cierre.
+        """
+        if forzar:
+            self._refresco_dashboard_forzado = True
         if getattr(self, "_refresco_dashboard_pendiente", False):
             return
         self._refresco_dashboard_pendiente = True
+        intentos = [0]
 
         def _hacer():
-            self._refresco_dashboard_pendiente = False
             try:
-                if not getattr(self, "ventanas_modulos", {}):
+                hay_modal = self.root.grab_current() is not None
+            except Exception:
+                hay_modal = False
+            if hay_modal and intentos[0] < 20:
+                intentos[0] += 1
+                try:
+                    self.root.after(400, _hacer)
+                    return
+                except Exception:
+                    pass
+            self._refresco_dashboard_pendiente = False
+            forzado = bool(getattr(self, "_refresco_dashboard_forzado", False))
+            self._refresco_dashboard_forzado = False
+            try:
+                if forzado or not getattr(self, "ventanas_modulos", {}):
                     self.refrescar_dashboard()
             except Exception as e:
                 print("Aviso - refresco automático del dashboard:", e)
@@ -3249,7 +3339,8 @@ class ControlGeneralEventos:
                                        fec_rev_gas, fec_venc_bat, fec_venc_extintor, fec_aceite, 
                                        km_prox_correa, kilometraje, fecha_ultimo_general,
                                        km_ultimo_general, km_ultimo_aceite,
-                                       emision_mant_gas, km_mant_gas, neu_fecha, neu_km
+                                       emision_mant_gas, km_mant_gas, neu_fecha, neu_km,
+                                       fecha_ultimo_aceite
                                 FROM flota_vehiculos 
                                 WHERE estado = 'Operativo'
                             """)
@@ -3258,7 +3349,7 @@ class ControlGeneralEventos:
                             conn.rollback()
                             cursor.execute("SELECT placa, vencimiento_soat, vencimiento_seguro, vencimiento_rt FROM flota_vehiculos WHERE estado = 'Operativo'")
                             vehiculos = [(r[0], r[1], r[2], r[3], None, None, None, None, None, None, None, None,
-                                          None, None, None, None, None) for r in cursor.fetchall()]
+                                          None, None, None, None, None, None) for r in cursor.fetchall()]
 
                         for v in vehiculos:
                             placa = v[0]
@@ -3282,11 +3373,14 @@ class ControlGeneralEventos:
                                     except Exception:
                                         pass
 
-                            fec_aceite = v[7]
+                            # 🛢️ El último cambio de aceite se guarda en dos
+                            #    columnas (fec_aceite y fecha_ultimo_aceite).
+                            #    Si una quedó vieja, se toma la más reciente.
+                            fec_aceite = _ultima_fecha_valida(
+                                v[7], v[17] if len(v) > 17 else "")
                             if fec_aceite and str(fec_aceite).strip():
                                 try:
                                     meses_aceite = int(config.get("alerta_aceite_meses", "6"))
-                                    dt_aceite = datetime.strptime(str(fec_aceite), "%d/%m/%Y").date()
                                     dt_prox_aceite = datetime.strptime(
                                         _sumar_meses_fecha(fec_aceite, meses_aceite), "%d/%m/%Y").date()
                                     dias_restantes = (dt_prox_aceite - hoy.date()).days
@@ -3304,8 +3398,10 @@ class ControlGeneralEventos:
                             if fec_general and str(fec_general).strip():
                                 try:
                                     meses_prev = int(config.get("alerta_mantenimiento_general_meses", "6"))
-                                    dt_prev = datetime.strptime(str(fec_general), "%d/%m/%Y").date()
-                                    dt_prox_prev = dt_prev + timedelta(days=30 * meses_prev)
+                                    # 📅 Meses de calendario (igual que el Cronograma)
+                                    dt_prox_prev = datetime.strptime(
+                                        _sumar_meses_fecha(fec_general, meses_prev),
+                                        "%d/%m/%Y").date()
                                     dias_restantes = (dt_prox_prev - hoy.date()).days
                                     if dias_restantes < 0:
                                         alertas.append({"tipo": "peligro", "icono": "🛠️", "titulo": f"Mantenimiento Preventivo Vencido ({placa})", "mensaje": f"Toca mantenimiento hace {abs(dias_restantes)} días (último: {fec_general})."})
@@ -3683,6 +3779,33 @@ class ControlGeneralEventos:
             importlib.reload(flota_automotriz)
             return flota_automotriz.FlotaAutomotrizApp(cuerpo, self.usuario_activo)
         self.abrir_ventana_modulo("flota", self._titulo_modulo("flota"), construir)
+
+    def abrir_modulo_planificacion_despacho(self):
+        if not self.tiene_permiso("planificacion_despacho"):
+            return messagebox.showerror("Denegado", "No tiene permisos para Planificación de Despacho.")
+        def construir(cuerpo):
+            # Recargar también las dependencias: al actualizar el módulo en el
+            # disco, Python conservaba en memoria una versión vieja de
+            # despacho_db/despacho_excel y faltaban funciones nuevas.
+            try:
+                import ia_gemini
+                importlib.reload(ia_gemini)
+            except Exception:
+                pass
+            import despacho_excel
+            import despacho_db
+            import despacho_maps
+            importlib.reload(despacho_excel)
+            importlib.reload(despacho_db)
+            importlib.reload(despacho_maps)
+            import planificacion_despacho
+            importlib.reload(planificacion_despacho)
+            app = planificacion_despacho.PlanificacionDespachoApp(cuerpo, self.usuario_activo)
+            registrar_auditoria(self.usuario_activo, "Planificación de Despacho",
+                                "Accedió al módulo de Planificación de Despacho")
+            return app
+        self.abrir_ventana_modulo("planificacion_despacho",
+                                  self._titulo_modulo("planificacion_despacho"), construir)
 
     def abrir_modulo_choferes(self):
         if not self.tiene_permiso("choferes"): return messagebox.showerror("Denegado", "No tiene permisos.")

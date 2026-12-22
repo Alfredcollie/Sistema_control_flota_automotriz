@@ -5384,10 +5384,17 @@ def abrir_reset_mantenimientos_vehiculo(parent, placa, usuario_activo="", al_ter
             messagebox.showinfo("Mantenimientos",
                                 f"Se actualizaron los mantenimientos de {vehiculo['placa']}:\n\n" +
                                 "\n".join("• " + r for r in resumen) +
-                                "\n\nYa se reflejan en Flota Automotriz y en el Cronograma.", parent=v)
+                                "\n\nYa se reflejan en Flota Automotriz, el Cronograma y el Dashboard.", parent=v)
             v.destroy()
             if al_terminar:
                 al_terminar()
+            # 🔄 Que el panel de alertas del dashboard lea las fechas nuevas
+            #    aunque el módulo de Compras siga abierto.
+            try:
+                import control_general
+                control_general.refrescar_dashboard_activo()
+            except Exception as e_dash:
+                print("Aviso - refrescando dashboard:", e_dash)
         except Exception as e:
             messagebox.showerror("Error", f"No se pudieron actualizar los mantenimientos:\n{e}", parent=v)
         finally:
@@ -14277,6 +14284,71 @@ class CuentasPorPagarTab:
         buscar_factura()
 
 
+    def _leer_pago_ia(self, ruta):
+        """Lee un comprobante de pago con Gemini. Devuelve dict o None."""
+        if ia_gemini is None:
+            return None
+        try:
+            resultado = ia_gemini.leer_comprobante_pago(ruta, timeout_ms=15000)
+        except Exception as e:
+            print("Aviso - comprobante de pago IA:", e)
+            return None
+        if resultado.get("ok") and resultado.get("datos"):
+            return resultado["datos"]
+        print("Aviso - comprobante de pago IA:", resultado.get("error"))
+        return None
+
+    def _aviso_pago_ia(self, mensaje="🤖 Leyendo el comprobante con IA (Gemini)... espere"):
+        """Ventanita al frente mientras la IA lee el comprobante de pago."""
+        try:
+            ventana = ctk.CTkToplevel(self.main_root)
+            ventana.title("Leyendo comprobante")
+            ventana.geometry("390x120")
+            ventana.resizable(False, False)
+            try:
+                ventana.transient(self.main_root)
+                ventana.grab_set()
+            except Exception:
+                pass
+            ctk.CTkLabel(ventana, text=mensaje, font=("Arial", 12, "bold"),
+                         wraplength=350, justify="center").pack(expand=True, padx=16, pady=16)
+            try:
+                ventana._inicio_aviso = time.time()
+            except Exception:
+                pass
+            ventana.update_idletasks()
+            ventana.update()
+            try:
+                ventana.lift()
+                ventana.attributes("-topmost", True)
+            except Exception:
+                pass
+            return ventana
+        except Exception:
+            return None
+
+    def _cerrar_pago_ia(self, ventana, minimo=1.0):
+        try:
+            if ventana is None:
+                return
+            try:
+                restante = float(minimo) - (time.time() - getattr(ventana, "_inicio_aviso", time.time()))
+                if restante > 0:
+                    ventana.update()
+                    time.sleep(min(restante, 1.5))
+            except Exception:
+                pass
+            try:
+                ventana.grab_release()
+            except Exception:
+                pass
+            try:
+                ventana.destroy()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def cargar_comprobante_pago(self):
         ruta_base = obtener_ruta_base_drive()
         if not ruta_base:
@@ -14691,6 +14763,13 @@ class CuentasPorPagarTab:
 
         def _aplicar_datos_comprobante(ruta_archivo):
             # ⚡ Híbrido: IA en segundo plano + OCR en paralelo.
+            try:
+                lbl_soporte.configure(
+                    text="🤖 Leyendo el comprobante con IA/OCR... espere",
+                    text_color="#b9770e")
+                v_pago.update_idletasks()
+            except Exception:
+                pass
             import threading
             _ia_holder = {"done": False, "datos": None}
 
@@ -14889,28 +14968,16 @@ class CuentasPorPagarTab:
                 if not pdf:
                     return messagebox.showerror("Escáner", "No se pudo crear el PDF del escaneo.",
                                                 parent=v_pago)
-                # 🔍 Se comprueba que el escaneo tenga contenido (hoja en el cristal)
-                _aviso_scan_ocr = _aviso_ocr_comprobante(v_pago)
-                try:
-                    texto_scan = _ocr_comprobante_con_reintentos(paginas)
-                except Exception:
-                    texto_scan = ""
-                finally:
-                    _cerrar_aviso_ocr_comprobante(_aviso_scan_ocr)
                 self._soporte_pago = pdf
                 # 🪟 La ventana del módulo se queda AL FRENTE tras el escaneo
                 _traer_ventana_al_frente()
-                if not str(texto_scan or "").strip():
+                try:
                     lbl_soporte.configure(
-                        text="⚠️ El escaneo salió en blanco: " + os.path.basename(pdf) +
-                             "\nRevise que la hoja esté en el cristal y vuelva a pulsar 📷 Escanear.")
-                    return messagebox.showwarning(
-                        "Escaneo en blanco",
-                        "El escaneo no tiene texto legible.\n\n"
-                        "Revise que la hoja esté sobre el cristal del escáner (derecho, sin "
-                        "tapas) y vuelva a escanear.\n\n"
-                        "El archivo se guardó, pero no se pudieron leer los datos.",
-                        parent=v_pago)
+                        text="🤖 Leyendo el comprobante con IA/OCR... espere",
+                        text_color="#b9770e")
+                    v_pago.update_idletasks()
+                except Exception:
+                    pass
                 _aplicar_datos_comprobante(pdf)
 
             ejecutar_en_hilo(v_pago, tarea, al_terminar=al_terminar)

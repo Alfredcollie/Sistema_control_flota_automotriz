@@ -1042,6 +1042,10 @@ class FlotaAutomotrizApp:
                                             text_color="#e67e22", justify="left", anchor="w",
                                             wraplength=330)
         self.lbl_prox_aceite.pack(fill="x", padx=10, pady=(0, 8))
+        # 🛠️ Mantenimiento Preventivo / General: mismas fechas que controla el
+        #    dashboard y el cronograma (antes solo se podía registrar desde Compras).
+        self.ent_fec_general = crear_campo_fecha("Último Mantenimiento General:")
+        self.ent_km_general = crear_campo("Km del Último Mantenimiento General:", "Ej: 45000")
         # El cálculo del próximo cambio se actualiza mientras se escriben los km
         self.ent_km_aceite.bind("<KeyRelease>", lambda e: self.actualizar_proximo_aceite())
         self.ent_kilometraje.bind("<KeyRelease>", lambda e: self.actualizar_proximo_aceite())
@@ -1256,6 +1260,11 @@ class FlotaAutomotrizApp:
             self.lbl_prox_aceite.configure(text="")
         except Exception:
             pass
+        try:
+            self.ent_fec_general.delete(0, tk.END)
+            self.ent_km_general.delete(0, tk.END)
+        except Exception:
+            pass
         self.ent_motor.delete(0, tk.END)
         self.ent_carroceria.delete(0, tk.END)
         self.cmb_combustible.set("Gasolina")
@@ -1461,6 +1470,8 @@ class FlotaAutomotrizApp:
         
         fec_aceite = self.ent_fec_aceite.get().strip()
         km_aceite = a_numero(self.ent_km_aceite.get())   # 🛢️ km del último cambio de aceite
+        fec_general = self.ent_fec_general.get().strip()
+        km_general = a_numero(self.ent_km_general.get())
         fec_correa = self.ent_fec_correa.get().strip()
         km_prox_correa = self.ent_km_prox_correa.get().strip()
         fec_gas = self.ent_fec_rev_gas.get().strip()
@@ -1538,6 +1549,7 @@ class FlotaAutomotrizApp:
                     soat_archivo=%s, extintor_archivo=%s,
                     seguro_num=%s, rt_archivo=%s, gas_archivo=%s,
                     emision_mant_gas=%s, km_mant_gas=%s,
+                    fecha_ultimo_general=%s, km_ultimo_general=%s,
                     bat_marca=%s, bat_modelo=%s,
                     neu_marca=%s, neu_modelo=%s, neu_medidas=%s, neu_km=%s, neu_fecha=%s
                     WHERE id=%s
@@ -1552,12 +1564,13 @@ class FlotaAutomotrizApp:
                       str(getattr(self, "_gas_archivo", "") or ""),
                       self.ent_emi_rev_gas.get().strip() if hasattr(self, "ent_emi_rev_gas") else "",
                       self.ent_km_rev_gas.get().strip() if hasattr(self, "ent_km_rev_gas") else "",
+                      fec_general, km_general,
                       self._valor("ent_bat_marca"), self._valor("ent_bat_modelo"),
                       self._valor("ent_neu_marca"), self._valor("ent_neu_modelo"),
                       self._valor("ent_neu_medidas"), self._valor("ent_neu_km"), self._valor("ent_neu_fecha"),
                       self.id_edicion))
-                registrar_auditoria(self.usuario_activo, "Flota", f"Actualizó datos del vehículo placa {placa}")
-                messagebox.showinfo("Éxito", "Vehículo actualizado correctamente.")
+                mensaje_exito = "Vehículo actualizado correctamente."
+                accion_auditoria = f"Actualizó datos del vehículo placa {placa}"
             else:
                 cursor.execute("SELECT id FROM flota_vehiculos WHERE placa = %s", (placa,))
                 if cursor.fetchone():
@@ -1571,9 +1584,10 @@ class FlotaAutomotrizApp:
                     fec_venc_bat, extintor_num, fec_venc_extintor, km_ultimo_aceite, fecha_ultimo_aceite,
                     soat_archivo, extintor_archivo, seguro_num, rt_archivo, gas_archivo,
                     emision_mant_gas, km_mant_gas,
+                    fecha_ultimo_general, km_ultimo_general,
                     bat_marca, bat_modelo,
                     neu_marca, neu_modelo, neu_medidas, neu_km, neu_fecha) 
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """, (placa, marca, modelo, anio, color, kilometraje, motor, carroceria, combustible, 
                       emi_soat, venc_soat, emi_seguro, venc_seguro, rt, estado, categoria, titulo, 
                       fecha_titulo, ruta_final_archivo, fec_aceite, fec_correa, km_prox_correa, fec_gas, fec_compra_bat, 
@@ -1585,28 +1599,47 @@ class FlotaAutomotrizApp:
                       str(getattr(self, "_gas_archivo", "") or ""),
                       self.ent_emi_rev_gas.get().strip() if hasattr(self, "ent_emi_rev_gas") else "",
                       self.ent_km_rev_gas.get().strip() if hasattr(self, "ent_km_rev_gas") else "",
+                      fec_general, km_general,
                       self._valor("ent_bat_marca"), self._valor("ent_bat_modelo"),
                       self._valor("ent_neu_marca"), self._valor("ent_neu_modelo"),
                       self._valor("ent_neu_medidas"), self._valor("ent_neu_km"), self._valor("ent_neu_fecha")))
-                registrar_auditoria(self.usuario_activo, "Flota", f"Registró nuevo vehículo placa {placa}")
-                messagebox.showinfo("Éxito", "Vehículo registrado correctamente.")
-            
+                mensaje_exito = "Vehículo registrado correctamente."
+                accion_auditoria = f"Registró nuevo vehículo placa {placa}"
+
+            # ✅ Primero se confirma el vehículo. El mensaje de "Éxito" se
+            #    muestra DESPUÉS de confirmar (antes salía antes del commit).
+            conn.commit()
+            cache_sistema.invalidar() # 🚀 FIX: Borrar caché
+            cache_sistema.invalidar("lista_vehiculos_combobox") # Refrescar lista desplegable de otros módulos
+
+            # 🗑️ Limpieza de tareas viejas del cronograma en su propia
+            #    transacción: si fallara, no deshace lo recién guardado.
             try:
                 c_crono = conn.cursor()
                 c_crono.execute("DELETE FROM tareas_evento WHERE evento_asociado = 'FLOTA | Vencimientos' AND responsable = %s", (placa,))
-                
+                conn.commit()
                 # ℹ️ Los vencimientos del vehículo (SOAT, seguro, RT, gas, batería,
                 # extintor, aceite) ya los calcula el CRONOGRAMA automáticamente con
                 # su fecha real de vencimiento. Aquí solo se limpian las tareas viejas
                 # para no duplicarlas con una fecha equivocada.
-            except Exception as e_crono: print("Aviso - Sincronización Cronograma:", e_crono)
+            except Exception as e_crono:
+                print("Aviso - Sincronización Cronograma:", e_crono)
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
 
-            conn.commit()
-            cache_sistema.invalidar() # 🚀 FIX: Borrar caché
-            cache_sistema.invalidar("lista_vehiculos_combobox") # Refrescar lista desplegable de otros módulos
-            
+            registrar_auditoria(self.usuario_activo, "Flota", accion_auditoria)
+            messagebox.showinfo("Éxito", mensaje_exito)
             self.limpiar_formulario()
             self.cargar_datos(reset_pagina=True)
+            # 🔄 El dashboard muestra alertas con estas fechas: recargarlo ya
+            #    mismo aunque el módulo de Flota siga abierto.
+            try:
+                import control_general
+                control_general.refrescar_dashboard_activo()
+            except Exception as e_dash:
+                print("Aviso - refrescando dashboard:", e_dash)
         except Exception as e:
             conn.rollback()
             messagebox.showerror("Error", str(e))
@@ -1636,7 +1669,8 @@ class FlotaAutomotrizApp:
                 COALESCE(emision_mant_gas, ''), COALESCE(km_mant_gas, ''),
                 COALESCE(bat_marca, ''), COALESCE(bat_modelo, ''),
                 COALESCE(neu_marca, ''), COALESCE(neu_modelo, ''), COALESCE(neu_medidas, ''),
-                COALESCE(neu_km, ''), COALESCE(neu_fecha, '')
+                COALESCE(neu_km, ''), COALESCE(neu_fecha, ''),
+                COALESCE(fecha_ultimo_general, ''), COALESCE(km_ultimo_general, 0)
                 FROM flota_vehiculos WHERE id = %s
             """, (vid,))
             r = cursor.fetchone()
@@ -1730,6 +1764,14 @@ class FlotaAutomotrizApp:
                     self.ent_km_aceite.insert(0, f"{float(r[28]):,.0f}")
                 if not self.ent_fec_aceite.get().strip() and r[29]:
                     self.ent_fec_aceite.insert(0, r[29])
+                # 🛠️ Último mantenimiento preventivo / general (r[44] y r[45])
+                try:
+                    if r[44]:
+                        self.ent_fec_general.insert(0, str(r[44]))
+                    if r[45]:
+                        self.ent_km_general.insert(0, f"{float(r[45]):,.0f}")
+                except Exception:
+                    pass
                 self.actualizar_proximo_aceite()
 
                 # El botón se habilita si la tarjeta se puede encontrar en ESTE equipo

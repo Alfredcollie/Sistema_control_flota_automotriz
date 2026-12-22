@@ -1526,6 +1526,12 @@ class CronogramaApp:
                 messagebox.showinfo("Éxito", f"Mantenimiento de {placa} registrado correctamente.\nLas proyecciones se recalcularán al instante.", parent=v_res)
                 v_res.destroy()
                 self.calcular_proyecciones()
+                # 🔄 Recargar también el panel de alertas del dashboard
+                try:
+                    import control_general
+                    control_general.refrescar_dashboard_activo()
+                except Exception as e_dash:
+                    print("Aviso - refrescando dashboard:", e_dash)
             except Exception as e:
                 messagebox.showerror("Error", str(e), parent=v_res)
             finally:
