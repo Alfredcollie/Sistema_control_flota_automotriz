@@ -2596,7 +2596,6 @@ class ControlGeneralEventos:
             return
         try:
             self.root.bind("<FocusIn>", self._subir_modulo_activo, add="+")
-            self.root.bind("<FocusIn>", self._al_enfocar_dashboard, add="+")
             self.root._foco_modulo_enganchado = True
         except Exception:
             pass
@@ -3166,15 +3165,17 @@ class ControlGeneralEventos:
     def _auto_refrescar_dashboard(self):
         """Cada 10 minutos reconstruye el dashboard con datos frescos.
 
-        Se hace aunque haya módulos abiertos (son ventanas aparte, no tocan el
-        dashboard); solo se espera a que no haya un diálogo modal abierto.
+        Solo se refresca cuando no hay módulos abiertos. Reconstruir el
+        dashboard mientras el usuario trabaja bloquea la interfaz durante
+        varios segundos (medido: ~8-17 s), por eso se difiere al cerrar todos
+        los módulos.
         """
         try:
             try:
                 hay_modal = self.root.grab_current() is not None
             except Exception:
                 hay_modal = False
-            if not hay_modal:
+            if not hay_modal and not getattr(self, "ventanas_modulos", {}):
                 self.refrescar_dashboard()
         except Exception as e:
             print("Aviso - auto-refresco del dashboard:", e)
@@ -3189,10 +3190,9 @@ class ControlGeneralEventos:
 
         Sin argumentos: recarga cuando ya no queda ningún módulo abierto
         (comportamiento histórico).
-        forzar=True: recarga aunque haya módulos abiertos, porque acaba de
-        cambiar un dato que el dashboard muestra (fechas o kilómetros de
-        mantenimiento, configuración, etc.). Si hay un diálogo modal abierto
-        se espera a que se cierre.
+        El parámetro forzar se conserva por compatibilidad, pero el refresco
+        se difiere hasta que no quede ningún módulo abierto: reconstruir el
+        dashboard bloquea la interfaz varios segundos.
         """
         if forzar:
             self._refresco_dashboard_forzado = True
@@ -3217,7 +3217,7 @@ class ControlGeneralEventos:
             forzado = bool(getattr(self, "_refresco_dashboard_forzado", False))
             self._refresco_dashboard_forzado = False
             try:
-                if forzado or not getattr(self, "ventanas_modulos", {}):
+                if not getattr(self, "ventanas_modulos", {}):
                     self.refrescar_dashboard()
             except Exception as e:
                 print("Aviso - refresco automático del dashboard:", e)
@@ -4033,6 +4033,127 @@ class ControlGeneralEventos:
         lbl_ia_estado = ctk.CTkLabel(f_ia, text="", font=("Arial", 10, "bold"),
                                      text_color="gray", justify="left", wraplength=820, anchor="w")
         lbl_ia_estado.pack(anchor="w", padx=15, pady=(2, 0))
+
+        # ---------- GOOGLE MAPS (CLAVE EN EL LLAVERO DEL SISTEMA) ----------
+        try:
+            import despacho_maps as _dm_maps
+            _maps_configurada, _maps_origen = _dm_maps.clave_configurada()
+        except Exception:
+            _dm_maps = None
+            _maps_configurada, _maps_origen = False, ""
+        f_maps = ctk.CTkFrame(
+            f_scroll, corner_radius=10, fg_color="#f1f8f1",
+            border_width=1, border_color="#9ccf9c")
+        f_maps.pack(fill="x", padx=10, pady=10, ipady=10)
+        ctk.CTkLabel(
+            f_maps, text="🗺 Google Maps (Planificación de Despacho)",
+            font=("Arial", 14, "bold"), text_color="#1f538d"
+        ).pack(anchor="w", padx=15, pady=(10, 2))
+        ctk.CTkLabel(
+            f_maps,
+            text="Clave para geocodificar direcciones y calcular rutas. Se guarda "
+                 "cifrada en el llavero del sistema operativo (Windows Credential "
+                 "Manager / macOS Keychain); no se escribe en config_local.json ni "
+                 "en el código y no se muestra por seguridad. Déjala vacía para "
+                 "conservar la clave actual.",
+            font=("Arial", 10, "italic"), text_color="#5d6d7e",
+            justify="left", wraplength=820).pack(anchor="w", padx=15, pady=(0, 8))
+        f_maps_row = ctk.CTkFrame(f_maps, fg_color="transparent")
+        f_maps_row.pack(fill="x", padx=15, pady=4)
+        ctk.CTkLabel(
+            f_maps_row, text="Clave API (GOOGLE_MAPS_API_KEY):",
+            font=("Arial", 11, "bold"), width=220, anchor="w"
+        ).pack(side="left")
+        ent_google_maps_key = ctk.CTkEntry(
+            f_maps_row, width=420, show="•",
+            placeholder_text="Escribe una nueva clave solo si deseas cambiarla")
+        ent_google_maps_key.pack(side="left", padx=5)
+
+        def _ver_maps_key():
+            try:
+                ent_google_maps_key.configure(
+                    show="" if str(ent_google_maps_key.cget("show")) else "•")
+            except Exception:
+                pass
+
+        ctk.CTkButton(
+            f_maps_row, text="👁", width=40, fg_color="#7f8c8d",
+            hover_color="#606b6b", command=_ver_maps_key
+        ).pack(side="left", padx=4)
+
+        def _probar_maps():
+            if _dm_maps is None:
+                messagebox.showerror(
+                    "Google Maps",
+                    "No se pudo cargar el módulo de Google Maps.",
+                    parent=v_conf)
+                return
+            clave = ent_google_maps_key.get().strip()
+            if not clave:
+                clave, _origen = _dm_maps.obtener_clave()
+            if not clave:
+                messagebox.showwarning(
+                    "Google Maps",
+                    "Escriba la clave API de Google Maps o configure una primero.",
+                    parent=v_conf)
+                return
+            lbl_maps_estado.configure(
+                text="⏳ Probando la clave de Google Maps...",
+                text_color="#1f538d")
+            try:
+                v_conf.update_idletasks()
+            except Exception:
+                pass
+
+            def tarea():
+                try:
+                    r = _dm_maps.geocodificar(
+                        "Av. Del Ejército 1324", "Magdalena del Mar", clave,
+                        _permitir_fallback=False)
+                    ok = r.get("estado") == "validada"
+                    e = r.get("elegido") or {}
+                    if ok:
+                        detalle = "Clave válida. Google respondió: %s" % (
+                            e.get("direccion_normalizada") or "dirección encontrada")
+                    else:
+                        detalle = "Google respondió: %s. %s" % (
+                            r.get("estado") or "sin resultado",
+                            r.get("mensaje") or "")
+                except Exception as e:
+                    ok = False
+                    detalle = str(e)
+
+                def mostrar():
+                    try:
+                        lbl_maps_estado.configure(
+                            text=("✅ " if ok else "❌ ") + detalle,
+                            text_color="#1e7c2b" if ok else "#c0392b")
+                    except Exception:
+                        pass
+                    if not ok:
+                        messagebox.showerror(
+                            "Google Maps", detalle, parent=v_conf)
+
+                try:
+                    v_conf.after(0, mostrar)
+                except Exception:
+                    mostrar()
+
+            threading.Thread(target=tarea, daemon=True).start()
+
+        ctk.CTkButton(
+            f_maps_row, text="🔌 Probar", width=105, fg_color="#1f538d",
+            hover_color="#163b65", command=_probar_maps
+        ).pack(side="left", padx=4)
+        lbl_maps_estado = ctk.CTkLabel(
+            f_maps,
+            text=("✅ Clave configurada en el llavero del sistema"
+                  if _maps_configurada else
+                  "No hay clave de Google Maps configurada."),
+            font=("Arial", 10, "bold"),
+            text_color="#1e7c2b" if _maps_configurada else "#c0392b",
+            justify="left", wraplength=820, anchor="w")
+        lbl_maps_estado.pack(anchor="w", padx=15, pady=(2, 0))
 
         def actualizar_tasas_regimen(choice):
             ent_igv.delete(0, tk.END); ent_renta_m.delete(0, tk.END); ent_renta_a.delete(0, tk.END)
@@ -5340,6 +5461,17 @@ class ControlGeneralEventos:
                 config_actual.get("ruta_drive", ""), ent_drive.get().strip(), v_conf)
             if estado_mudanza is None:
                 return                      # canceló o falló: no se guarda nada
+            clave_maps_nueva = ent_google_maps_key.get().strip()
+            if clave_maps_nueva:
+                try:
+                    import despacho_maps as _dm_maps_guardar
+                    _dm_maps_guardar.guardar_clave(clave_maps_nueva)
+                except Exception as e:
+                    messagebox.showerror(
+                        "Google Maps",
+                        "No se pudo guardar la clave en el llavero del sistema:\n%s" % e,
+                        parent=v_conf)
+                    return
 
             def ext_ord(lb):
                 return [nombres_a_keys[lb.get(i)] for i in range(lb.size())]
@@ -5502,6 +5634,10 @@ class ControlGeneralEventos:
             # No se escriben en el JSON local (viven en Supabase).
             nueva_config.pop("cuentas_bancarias", None)
             nueva_config.pop("cuenta_grifo_pagos", None)
+            # La API Key de Google Maps vive solo en el llavero del sistema.
+            nueva_config.pop("google_maps_api_key", None)
+            nueva_config.pop("maps_api_key", None)
+            nueva_config.pop("GOOGLE_MAPS_API_KEY", None)
 
             try:
                 with open(archivo_config, "w", encoding="utf-8") as f:

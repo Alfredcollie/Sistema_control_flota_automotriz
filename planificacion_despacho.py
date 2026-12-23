@@ -35,6 +35,12 @@ from tareas_seguras import ejecutar_en_hilo
 import despacho_excel as excel
 import despacho_db as db
 import despacho_maps as google_maps
+import despacho_rutas as rutas
+import despacho_autoasignacion as autoasig
+import despacho_geoia as geoia
+import despacho_recorrido_maps as recorrido_maps
+import despacho_quitar_pedido as quitar_pedido
+import despacho_recalcular_ruta as recalcular_ruta
 
 
 def _texto(valor):
@@ -122,8 +128,22 @@ class PlanificacionDespachoApp:
         self._btn_productos_preview = None
         self._btn_editar_preview = None
         self._chk_actualizar = None
+        self._preview_marco = None
+        self._progreso_import_frame = None
+        self._progreso_import_lbl = None
+        self._progreso_import_bar = None
         self._importando = False
         self._geocodificando = False
+        self._calculando_ruta = False
+        self._distancias_principales = {}
+        self._calculando_distancias = False
+        self._ruta_win = None
+        self._asig_win = None
+        self._auto_win = None
+        self._bultos_post_win = None
+        self._ruta_resultados = None
+        self._ruta_btn_calcular = None
+        self._ruta_lbl_estado = None
         self._aviso_previo = ""
         self._seg_win = None
         self._seg_tree = None
@@ -211,7 +231,24 @@ class PlanificacionDespachoApp:
             barra, text="🔍 Buscar", width=90, height=32,
             fg_color="#34495e", hover_color="#2c3e50", command=self.cargar_datos
         ).pack(side="left")
-
+        self.btn_autoasignar = ctk.CTkButton(
+            barra, text="🤖 Autoasignar", width=140, height=32,
+            font=("Arial", 11, "bold"), fg_color="#1f7a8c",
+            hover_color="#145e6d", command=self._abrir_autoasignacion
+        )
+        self.btn_autoasignar.pack(side="left", padx=(8, 0))
+        self.btn_limpiar = ctk.CTkButton(
+            barra, text="🧹 Limpiar datos", width=140, height=32,
+            font=("Arial", 11, "bold"), fg_color="#b03a2e",
+            hover_color="#7b241c", command=self._limpiar_datos_modulo
+        )
+        self.btn_limpiar.pack(side="left", padx=(8, 0))
+        self.btn_recorrido_maps = ctk.CTkButton(
+            barra, text="🗺 Recorrido Maps", width=170, height=32,
+            font=("Arial", 11, "bold"), fg_color="#6c3483",
+            hover_color="#512e5f", command=self._abrir_recorrido_google_maps
+        )
+        self.btn_recorrido_maps.pack(side="left", padx=(8, 0))
         # Fila de configuración de unidades y filtros.
         barra2 = ctk.CTkFrame(self.parent_frame, fg_color="transparent")
         barra2.pack(fill="x", padx=15, pady=(0, 5))
@@ -241,18 +278,24 @@ class PlanificacionDespachoApp:
         )
         self.cmb_filtro_tipo.set("Todos")
         self.cmb_filtro_tipo.pack(side="left")
-        self.btn_maps = ctk.CTkButton(
-            barra2, text="🗺 Google Maps", width=135, height=30,
-            font=("Arial", 10, "bold"), fg_color="#2c3e50",
-            hover_color="#1c2b36", command=self._abrir_config_maps
-        )
-        self.btn_maps.pack(side="left", padx=(12, 0))
         self.btn_geocodificar = ctk.CTkButton(
             barra2, text="📍 Geocodificar", width=130, height=30,
             font=("Arial", 10, "bold"), fg_color="#2980b9",
             hover_color="#1f618d", command=self._geocodificar_pendientes
         )
         self.btn_geocodificar.pack(side="left", padx=(6, 0))
+        self.btn_pdf_pedidos = ctk.CTkButton(
+            barra2, text="📄 PDF Pedidos", width=150, height=30,
+            font=("Arial", 10, "bold"), fg_color="#117a65",
+            hover_color="#0e5f50", command=self._abrir_pdf_pedidos
+        )
+        self.btn_pdf_pedidos.pack(side="left", padx=(8, 0))
+        self.btn_quitar_ruta = ctk.CTkButton(
+            barra2, text="✂️ Quitar de ruta", width=150, height=30,
+            font=("Arial", 10, "bold"), fg_color="#922b21",
+            hover_color="#641e16", command=self._quitar_pedido_de_ruta
+        )
+        self.btn_quitar_ruta.pack(side="left", padx=(8, 0))
 
         # Fila de asignación masiva.
         barra3 = ctk.CTkFrame(self.parent_frame, fg_color="transparent")
@@ -266,7 +309,8 @@ class PlanificacionDespachoApp:
         self.cmb_bulk_movil.set("— Seleccionar móvil —")
         self.cmb_bulk_movil.pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            barra3, text="Asignar", width=85, height=30,
+            barra3, text="🧭 Asignar y planificar", width=180, height=30,
+            font=("Arial", 10, "bold"),
             fg_color="#27ae60", hover_color="#1e8449",
             command=self._aplicar_asignacion_seleccionados
         ).pack(side="left", padx=(0, 6))
@@ -277,7 +321,8 @@ class PlanificacionDespachoApp:
         ).pack(side="left")
         ctk.CTkLabel(
             barra3,
-            text="Ctrl/Shift + clic para varios · Clic en la columna Móvil para asignar uno",
+            text="Ctrl/Shift + clic para varios · Clic en Bultos para cargar cantidad · "
+                 "Clic en Móvil para asignar uno · Rojo: ubicación por revisar",
             font=("Arial", 9, "italic"), text_color="#6c757d"
         ).pack(side="left", padx=(15, 0))
 
@@ -322,23 +367,26 @@ class PlanificacionDespachoApp:
         self.tabla = ttk.Treeview(
             tabla_frame, style="Despacho.Treeview",
             columns=("numero", "fecha", "hora", "cliente", "contacto",
-                     "distrito", "direccion", "lineas", "unidades",
-                     "movil", "estado", "foto"),
+                     "distrito", "direccion", "lineas", "unidades", "bultos",
+                     "dist_principal", "movil", "ruta", "estado", "foto"),
             show="headings", height=12, selectmode="extended"
         )
         encabezados = [
-            ("numero", "Nro Pedido", 95, "w"),
-            ("fecha", "Fecha", 72, "center"),
-            ("hora", "Hora", 50, "center"),
-            ("cliente", "Cliente", 170, "w"),
-            ("contacto", "Contacto", 100, "w"),
-            ("distrito", "Distrito", 95, "w"),
-            ("direccion", "Dirección", 235, "w"),
-            ("lineas", "Líneas", 45, "center"),
-            ("unidades", "Unidades", 60, "center"),
-            ("movil", "Móvil", 95, "center"),
-            ("estado", "Estado", 95, "center"),
-            ("foto", "Foto", 75, "center"),
+            ("numero", "Nro Pedido", 85, "w"),
+            ("fecha", "Fecha", 66, "center"),
+            ("hora", "Hora", 48, "center"),
+            ("cliente", "Cliente", 115, "w"),
+            ("contacto", "Teléfono / Contacto", 110, "w"),
+            ("distrito", "Distrito", 78, "w"),
+            ("direccion", "Dirección", 170, "w"),
+            ("lineas", "Cantidad de productos", 138, "center"),
+            ("unidades", "Unidades", 55, "center"),
+            ("bultos", "Bultos", 50, "center"),
+            ("dist_principal", "Dist. principal", 88, "center"),
+            ("movil", "Móvil", 98, "center"),
+            ("ruta", "Ruta", 85, "center"),
+            ("estado", "Estado", 73, "center"),
+            ("foto", "Foto", 45, "center"),
         ]
         for clave, titulo, ancho, alineacion in encabezados:
             self.tabla.heading(clave, text=titulo)
@@ -348,13 +396,15 @@ class PlanificacionDespachoApp:
         self.tabla.tag_configure("con_movil", background="#f1f9f2")
         self.tabla.tag_configure("error", background="#fdeaea")
         self.tabla.tag_configure("advertencia", background="#fff4df")
+        self.tabla.tag_configure(
+            "ubicacion_revisar", background="#ffd6d6", foreground="#9b1c1c")
 
         scroll_y = ttk.Scrollbar(tabla_frame, orient="vertical", command=self.tabla.yview)
         scroll_x = ttk.Scrollbar(tabla_frame, orient="horizontal", command=self.tabla.xview)
         self.tabla.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
-        self.tabla.pack(side="left", fill="both", expand=True)
-        scroll_y.pack(side="right", fill="y")
         scroll_x.pack(side="bottom", fill="x")
+        scroll_y.pack(side="right", fill="y")
+        self.tabla.pack(side="left", fill="both", expand=True)
 
         self.tabla.bind("<Button-1>", self._click_tabla, add="+")
         self.tabla.bind("<Double-1>", self._doble_click_tabla, add="+")
@@ -394,6 +444,53 @@ class PlanificacionDespachoApp:
                 id_vehiculo=filtro_movil,
                 tipo_unidad=filtro_tipo,
             )
+            # En el escritorio: por fecha y, dentro de cada fecha, de menor a
+            # mayor hora comprometida. La app Android sí puede ordenar por la
+            # secuencia de la ruta asignada.
+            def _clave_hora(r):
+                f = r.get("fecha_entrega")
+                h = r.get("hora_comprometida")
+                return (
+                    0 if f is not None else 1,
+                    f.isoformat() if hasattr(f, "isoformat") else str(f or ""),
+                    0 if h is not None else 1,
+                    h.strftime("%H:%M:%S")
+                    if hasattr(h, "strftime") else str(h or ""),
+                    str(r.get("numero_pedido") or ""),
+                )
+            filas.sort(key=_clave_hora)
+            try:
+                fechas_orden_auto = db.obtener_fechas_orden_ruta_auto()
+            except Exception:
+                fechas_orden_auto = set()
+            if fechas_orden_auto:
+                def _clave_pantalla(r):
+                    f = str(r.get("fecha_entrega"))
+                    if f in fechas_orden_auto:
+                        if r.get("ruta_id") is not None:
+                            bloque = str(r.get("ruta_bloque") or "").upper()
+                            rango_bloque = 0 if bloque == "AM" else 1
+                            return (
+                                f, 0, rango_bloque,
+                                str(r.get("placa") or ""),
+                                int(r.get("ruta_viaje") or 0),
+                                int(r.get("ruta_orden") or 0),
+                            )
+                        return (f, 1, _clave_hora(r))
+                    return (f, 2, _clave_hora(r))
+                filas.sort(key=_clave_pantalla)
+            base_dist = self._coords_punto_principal()
+            claves_dist = set()
+            faltantes_dist = []
+            for r in filas:
+                clave = self._clave_distancia(r, base_dist)
+                if (clave is not None
+                        and clave not in self._distancias_principales
+                        and clave not in claves_dist):
+                    claves_dist.add(clave)
+                    faltantes_dist.append((
+                        clave, float(r.get("latitud")),
+                        float(r.get("longitud"))))
         except Exception as e:
             if not automatico:
                 messagebox.showerror("Error", "No se pudieron cargar los pedidos:\n%s" % e,
@@ -421,6 +518,7 @@ class PlanificacionDespachoApp:
         self._filas_por_iid = {}
         sin_movil = 0
         sin_contacto = 0
+        ubic_revisar = 0
         for r in filas:
             iid = str(r["id"])
             self._filas_por_iid[iid] = r
@@ -436,6 +534,9 @@ class PlanificacionDespachoApp:
             if not (r.get("contacto_nombre") or r.get("contacto_telefono")):
                 sin_contacto += 1
             tags = ("sin_movil",) if not r.get("placa") else ("con_movil",)
+            if str(r.get("ubicacion_estado") or "") == "revisar":
+                tags = ("ubicacion_revisar",)
+                ubic_revisar += 1
             self.tabla.insert(
                 "", "end", iid=iid,
                 values=(
@@ -448,7 +549,10 @@ class PlanificacionDespachoApp:
                     r.get("direccion") or "",
                     r.get("lineas") or 0,
                     ("%g" % float(r.get("unidades") or 0)),
+                    str(r.get("bultos") or 0),
+                    self._texto_distancia(r, base_dist),
                     movil,
+                    self._texto_ruta_tabla(r),
                     r.get("estado") or "",
                     "Ver foto" if r.get("id") in self._foto_evento_por_pedido else "—",
                 ),
@@ -462,11 +566,13 @@ class PlanificacionDespachoApp:
             self.tabla.yview_moveto(posicion_tabla)
         except Exception:
             pass
+        self._solicitar_distancias_principales(base_dist, faltantes_dist)
         self.lbl_resumen.configure(
             text="Pedidos: %d   ·   Asignados: %d   ·   Sin móvil: %d   ·   "
-                 "Móviles de despacho: %d   ·   Sin contacto: %d"
+                 "Móviles de despacho: %d   ·   Sin contacto: %d   ·   "
+                 "Ubicación por revisar: %d"
                  % (len(filas), len(filas) - sin_movil, sin_movil,
-                    len(self._moviles_despacho), sin_contacto)
+                    len(self._moviles_despacho), sin_contacto, ubic_revisar)
         )
         if not self._moviles_despacho:
             self.lbl_estado.configure(
@@ -540,9 +646,21 @@ class PlanificacionDespachoApp:
         except Exception:
             return
         if (self._preview_win is not None or self._combo_inline is not None
-                or self._importando or self._geocodificando):
+                or self._importando or self._geocodificando
+                or self._calculando_ruta):
             self._programar_actualizacion()
             return
+        try:
+            ventana = self.winfo_toplevel()
+            if str(ventana.state()) == "iconic":
+                self._programar_actualizacion()
+                return
+            if ventana.focus_displayof() is None:
+                # No bloquear los otros módulos mientras este está detrás.
+                self._programar_actualizacion()
+                return
+        except Exception:
+            pass
         try:
             self.cargar_datos(automatico=True)
         except Exception:
@@ -606,6 +724,182 @@ class PlanificacionDespachoApp:
         except Exception:
             return "#10"
 
+    def _tabla_columna_bultos(self):
+        try:
+            columnas = list(self.tabla["columns"])
+            return "#%d" % (columnas.index("bultos") + 1)
+        except Exception:
+            return "#10"
+
+    # ------------------------------------------------------------------
+    # Distancia por carretera desde el punto de partida principal
+    # ------------------------------------------------------------------
+    def _coords_punto_principal(self):
+        base = None
+        try:
+            for p in db.listar_puntos_partida():
+                if p.get("latitud") is None or p.get("longitud") is None:
+                    continue
+                if base is None or p.get("es_principal"):
+                    base = p
+        except Exception:
+            return None
+        if base is None:
+            return None
+        try:
+            return (round(float(base["latitud"]), 7),
+                    round(float(base["longitud"]), 7))
+        except Exception:
+            return None
+
+    def _clave_distancia(self, r, base):
+        if base is None:
+            return None
+        try:
+            if r.get("latitud") is None or r.get("longitud") is None:
+                return None
+            return (
+                round(float(r["latitud"]), 7),
+                round(float(r["longitud"]), 7),
+                round(float(base[0]), 7),
+                round(float(base[1]), 7),
+            )
+        except Exception:
+            return None
+
+    def _texto_distancia(self, r, base):
+        clave = self._clave_distancia(r, base)
+        if clave is None:
+            return "—"
+        dato = self._distancias_principales.get(clave)
+        if dato is None:
+            return "..."
+        metros = dato.get("m")
+        if metros is None:
+            return "—"
+        return "%.1f km" % (float(metros) / 1000.0)
+
+    def _texto_ruta_tabla(self, r):
+        if r.get("ruta_id") is None:
+            return "—"
+        partes = []
+        bloque = str(r.get("ruta_bloque") or "").strip()
+        if bloque:
+            partes.append(bloque)
+        if r.get("ruta_viaje"):
+            partes.append("V%s" % r.get("ruta_viaje"))
+        if r.get("ruta_orden"):
+            partes.append("P%s" % r.get("ruta_orden"))
+        return " · ".join(partes) or ("R%s" % r.get("ruta_id"))
+
+    def _limpiar_datos_modulo(self):
+        if self._calculando_ruta:
+            messagebox.showwarning(
+                "Operación en curso",
+                "Espera a que termine el cálculo antes de limpiar los datos.",
+                parent=self.winfo_toplevel())
+            return
+        if (self._asig_win is not None or self._auto_win is not None
+                or self._bultos_post_win is not None):
+            messagebox.showwarning(
+                "Cierre las ventanas",
+                "Cierra las ventanas de asignación antes de limpiar los datos.",
+                parent=self.winfo_toplevel())
+            return
+        if not messagebox.askyesno(
+                "Limpiar datos del módulo",
+                "Se eliminarán TODOS los datos operativos del módulo:\n"
+                "pedidos, detalle, ubicaciones, geocache, importaciones, "
+                "eventos, posiciones, rutas, paradas y cambios.\n\n"
+                "Se conservarán la tienda principal, la configuración y los "
+                "perfiles de las unidades.\n\n"
+                "Se guardará un respaldo JSON antes de borrar. "
+                "¿Continuar?",
+                parent=self.winfo_toplevel()):
+            return
+        try:
+            res = db.limpiar_datos_despacho(usuario=self.usuario_activo)
+        except Exception as e:
+            messagebox.showerror(
+                "No se pudo limpiar", str(e),
+                parent=self.winfo_toplevel())
+            return
+        self._distancias_principales.clear()
+        self.cargar_datos()
+        total = sum(int(v or 0) for v in (res.get("eliminados") or {}).values())
+        mensaje = (
+            "Datos operativos eliminados (%d fila(s) en las tablas del módulo).\n\n"
+            "Respaldo guardado en:\n%s" % (total, res.get("respaldo") or ""))
+        try:
+            self.lbl_estado.configure(
+                text="Datos del módulo eliminados. Respaldo guardado.",
+                text_color="#1e7c2b")
+        except Exception:
+            pass
+        try:
+            registrar_auditoria(
+                self.usuario_activo, "Planificación de Despacho",
+                "Limpió los datos operativos del módulo. Respaldo: %s"
+                % res.get("respaldo"))
+        except Exception:
+            pass
+        messagebox.showinfo("Datos eliminados", mensaje,
+                            parent=self.winfo_toplevel())
+
+    def _solicitar_distancias_principales(self, base, faltantes):
+        """Calcula en segundo plano la distancia de manejo tienda → pedido."""
+        if not faltantes or self._calculando_distancias or base is None:
+            return
+        self._calculando_distancias = True
+
+        def tarea(estado):
+            estado["matriz"] = google_maps.matriz_rutas(
+                [base], [(lat, lng) for _clave, lat, lng in faltantes])
+
+        def terminar(estado):
+            self._calculando_distancias = False
+            if estado.get("error"):
+                for clave, _lat, _lng in faltantes:
+                    self._distancias_principales[clave] = {"m": None}
+            else:
+                matriz = estado.get("matriz") or []
+                fila = matriz[0] if matriz else []
+                for i, (clave, _lat, _lng) in enumerate(faltantes):
+                    celda = fila[i] if i < len(fila) else None
+                    self._distancias_principales[clave] = {
+                        "m": (celda or {}).get("distance_m"),
+                        "s": (celda or {}).get("duration_sec"),
+                    }
+            base_actual = self._coords_punto_principal()
+            for iid, r in list(self._filas_por_iid.items()):
+                try:
+                    if self.tabla.exists(iid):
+                        self.tabla.set(
+                            iid, "dist_principal",
+                            self._texto_distancia(r, base_actual))
+                except Exception:
+                    pass
+            # Si mientras tanto aparecieron pedidos nuevos, programar solo
+            # los que aún no tienen distancia; nunca repetir los ya cacheados.
+            try:
+                restantes = []
+                vistos = set()
+                for iid, r in self._filas_por_iid.items():
+                    clave = self._clave_distancia(r, base_actual)
+                    if (clave is not None
+                            and clave not in self._distancias_principales
+                            and clave not in vistos):
+                        vistos.add(clave)
+                        restantes.append((clave, float(r["latitud"]),
+                                          float(r["longitud"])))
+                if restantes:
+                    self._solicitar_distancias_principales(base_actual, restantes)
+            except Exception:
+                pass
+
+        ejecutar_en_hilo(
+            self.parent_frame, tarea, al_terminar=terminar)
+
     def _tabla_columna_foto(self):
         try:
             columnas = list(self.tabla["columns"])
@@ -635,6 +929,10 @@ class PlanificacionDespachoApp:
                 self.tabla.selection_set(fila)
                 self._ver_foto_pedido(fila)
                 return
+            if fila and columna == self._tabla_columna_bultos():
+                self.tabla.selection_set(fila)
+                self.parent_frame.after(50, lambda r=fila: self._abrir_combo_bultos(r))
+                return
             if fila and columna == self._tabla_columna_movil():
                 self.tabla.selection_set(fila)
                 self.parent_frame.after(50, lambda r=fila: self._abrir_combo_movil(r))
@@ -649,12 +947,76 @@ class PlanificacionDespachoApp:
                 self.tabla.selection_set(fila)
                 self._ver_foto_pedido(fila)
                 return "break"
+            if fila and columna == self._tabla_columna_bultos():
+                self._abrir_combo_bultos(fila)
+                return "break"
             if fila and columna == self._tabla_columna_movil():
                 self._abrir_combo_movil(fila)
                 return "break"
         except Exception:
             pass
         self.abrir_detalle()
+
+    def _abrir_combo_bultos(self, fila):
+        """Desplegable de bultos en la celda de la tabla principal."""
+        try:
+            bbox = self.tabla.bbox(fila, self._tabla_columna_bultos())
+        except Exception:
+            bbox = None
+        if not bbox:
+            return
+        self._cerrar_combo_inline()
+        actual = int((self._filas_por_iid.get(fila) or {}).get("bultos") or 0)
+        valores = [str(i) for i in range(0, 100)]
+        if actual > 99:
+            valores.append(str(actual))
+        combo = ttk.Combobox(
+            self.tabla, values=valores, state="readonly",
+            font=("Arial", 10, "bold"), height=12
+        )
+        combo.place(x=bbox[0], y=bbox[1], width=bbox[2], height=bbox[3])
+        combo.set(str(actual))
+        self._combo_inline = combo
+        combo.bind("<<ComboboxSelected>>",
+                   lambda _e, r=fila: self._combo_bultos_seleccionado(r))
+        combo.bind("<Escape>", lambda _e: self._cerrar_combo_inline())
+        try:
+            combo.focus_set()
+        except Exception:
+            pass
+
+    def _combo_bultos_seleccionado(self, fila):
+        if self._combo_inline is None:
+            return
+        texto = self._combo_inline.get()
+        self._cerrar_combo_inline()
+        actual = self._filas_por_iid.get(fila) or {}
+        try:
+            n = int(str(texto).strip())
+        except Exception:
+            return
+        if int(actual.get("bultos") or 0) == n:
+            return
+        try:
+            db.actualizar_bultos_pedido(
+                int(fila), n, usuario=self.usuario_activo)
+        except Exception as e:
+            messagebox.showerror(
+                "No se pudo guardar los bultos", str(e),
+                parent=self.winfo_toplevel())
+            return
+        actual["bultos"] = n
+        try:
+            self.tabla.set(fila, "bultos", str(n))
+        except Exception:
+            self.cargar_datos()
+        try:
+            self.lbl_estado.configure(
+                text="Bultos del pedido %s: %d" % (
+                    actual.get("numero_pedido") or "", n),
+                text_color="#1e7c2b")
+        except Exception:
+            pass
 
     def _abrir_combo_movil(self, fila):
         if not self._moviles_despacho:
@@ -706,7 +1068,11 @@ class PlanificacionDespachoApp:
         nuevo = self._label_movil_a_id.get(etiqueta)
         if actual.get("id_vehiculo") == nuevo:
             return
-        self._guardar_asignacion([int(fila)], nuevo)
+        if nuevo is None:
+            self._guardar_asignacion([int(fila)], None)
+        else:
+            self._abrir_asignacion_con_ruta(
+                [int(fila)], nuevo, etiqueta)
 
     def _guardar_asignacion(self, ids, id_vehiculo):
         try:
@@ -748,7 +1114,1191 @@ class PlanificacionDespachoApp:
                 ids.append(int(iid))
             except Exception:
                 pass
-        self._guardar_asignacion(ids, self._label_movil_a_id.get(etiqueta))
+        self._abrir_asignacion_con_ruta(
+            ids, self._label_movil_a_id.get(etiqueta), etiqueta)
+
+    def _abrir_asignacion_con_ruta(self, ids, id_vehiculo, etiqueta_movil):
+        """Bultos -> una ruta optimizada -> aceptar -> guardar y enviar a la app."""
+        if self._asig_win is not None:
+            try:
+                if self._asig_win.winfo_exists():
+                    self._asig_win.deiconify()
+                    self._asig_win.lift()
+                    self._asig_win.focus_force()
+                    return
+            except Exception:
+                pass
+        try:
+            ids = [int(x) for x in ids]
+        except Exception:
+            return
+        if not ids:
+            return
+        try:
+            filas_sel = [self._filas_por_iid.get(str(i)) or {} for i in ids]
+        except Exception:
+            filas_sel = []
+        if len(filas_sel) != len(ids) or any(not f for f in filas_sel):
+            messagebox.showwarning(
+                "Aviso", "No se pudieron leer todos los pedidos seleccionados.",
+                parent=self.winfo_toplevel())
+            return
+        estados_terminales = {"Entregado", "Cancelado", "Reprogramado",
+                              "Entrega fallida"}
+        for f in filas_sel:
+            if str(f.get("estado") or "") in estados_terminales:
+                messagebox.showwarning(
+                    "No se puede planificar",
+                    "El pedido %s está en estado %s."
+                    % (f.get("numero_pedido"), f.get("estado")),
+                    parent=self.winfo_toplevel())
+                return
+        try:
+            datos = db.listar_pedidos_para_ruta(ids_pedido=ids)
+        except Exception:
+            datos = []
+        if len(datos) != len(ids):
+            messagebox.showwarning(
+                "No se puede planificar",
+                "No se encontraron todos los pedidos seleccionados o alguno "
+                "ya fue entregado.",
+                parent=self.winfo_toplevel())
+            return
+        fechas = {str(f.get("fecha_entrega")) for f in datos
+                  if f.get("fecha_entrega") is not None}
+        if len(fechas) != 1:
+            messagebox.showwarning(
+                "No se puede planificar",
+                "Seleccione pedidos de una misma fecha de entrega. "
+                "La ruta y sus tiempos se calculan para un solo día.",
+                parent=self.winfo_toplevel())
+            return
+        fecha_obj = datos[0].get("fecha_entrega")
+        sin_coord = [str(f.get("numero_pedido")) for f in datos
+                     if f.get("latitud") is None or f.get("longitud") is None]
+        if sin_coord:
+            messagebox.showwarning(
+                "Faltan coordenadas",
+                "Estos pedidos no tienen coordenadas. Geodifíquelos primero:\n"
+                + ", ".join(sin_coord),
+                parent=self.winfo_toplevel())
+            return
+        base = None
+        for punto in db.listar_puntos_partida():
+            if punto.get("latitud") is None or punto.get("longitud") is None:
+                continue
+            if base is None or punto.get("es_principal"):
+                base = punto
+        if base is None:
+            messagebox.showwarning(
+                "Punto de partida",
+                "No hay un punto de partida con coordenadas. "
+                "Configúrelo en «Unidades de despacho».",
+                parent=self.winfo_toplevel())
+            return
+        try:
+            etiqueta_movil = str(etiqueta_movil or self._id_movil_a_label.get(
+                int(id_vehiculo)) or "móvil")
+        except Exception:
+            etiqueta_movil = "móvil"
+
+        win = ctk.CTkToplevel(self.winfo_toplevel())
+        self._asig_win = win
+        win.title("Asignar pedidos y planificar ruta")
+        self._ajustar_ventana(win, 1120, 760, minimo_ancho=920, minimo_alto=600)
+        try:
+            win.transient(self.winfo_toplevel())
+        except Exception:
+            pass
+
+        def cerrar():
+            if self._calculando_ruta:
+                try:
+                    if not messagebox.askyesno(
+                            "Cálculo en curso",
+                            "Se está calculando la ruta. ¿Cerrar la ventana?",
+                            parent=win):
+                        return
+                except Exception:
+                    return
+                self._calculando_ruta = False
+            self._asig_win = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", cerrar)
+
+        ctk.CTkLabel(
+            win, text="🚚 ASIGNAR PEDIDOS Y PLANIFICAR RUTA",
+            font=("Arial", 17, "bold"), text_color="#1f538d"
+        ).pack(anchor="w", padx=16, pady=(12, 2))
+        ctk.CTkLabel(
+            win,
+            text="Móvil: %s  ·  %d pedido(s)  ·  Fecha: %s" % (
+                etiqueta_movil, len(datos), _fecha_visible(fecha_obj)),
+            font=("Arial", 11, "bold"), text_color="#4d5656"
+        ).pack(anchor="w", padx=16, pady=(0, 2))
+        ctk.CTkLabel(
+            win,
+            text="Ingrese la cantidad de BULTOS de cada pedido. La ruta se "
+                 "calculará solo con los pedidos seleccionados. No se guardará "
+                 "ni se enviará nada hasta que acepte la ruta propuesta.",
+            font=("Arial", 10), text_color="#4d5656", justify="left",
+            wraplength=1070
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        fase1 = ctk.CTkFrame(win, fg_color="transparent")
+        fase1.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        cont = ctk.CTkScrollableFrame(fase1, fg_color="#eef2f5", corner_radius=8)
+        cont.pack(fill="both", expand=True)
+        entradas = {}
+        for r in datos:
+            fila = ctk.CTkFrame(cont, fg_color="#ffffff", corner_radius=7)
+            fila.pack(fill="x", padx=6, pady=3)
+            ctk.CTkLabel(
+                fila, text="Pedido %s" % (r.get("numero_pedido") or ""),
+                width=145, font=("Arial", 11, "bold"), text_color="#1f538d"
+            ).pack(side="left", padx=(12, 4), pady=7)
+            ctk.CTkLabel(
+                fila, text=str(r.get("cliente_nombre") or "")[:34],
+                width=250, anchor="w", font=("Arial", 10)
+            ).pack(side="left", padx=(0, 4), pady=7)
+            ctk.CTkLabel(
+                fila, text="%s  ·  %s" % (
+                    r.get("distrito") or "",
+                    _hora_visible(r.get("hora_comprometida"))),
+                width=185, anchor="w", font=("Arial", 10),
+                text_color="#6c757d"
+            ).pack(side="left", padx=(0, 4), pady=7)
+            ctk.CTkLabel(
+                fila, text="Unid. %s" % r.get("unidades", ""),
+                width=75, font=("Arial", 9), text_color="#6c757d"
+            ).pack(side="left", padx=(0, 8), pady=7)
+            ctk.CTkLabel(fila, text="Bultos:",
+                         font=("Arial", 10), text_color="#4d5656"
+                         ).pack(side="left", padx=(0, 4), pady=7)
+            actual_bultos = int(r.get("bultos") or 0)
+            opciones_bultos = [str(i) for i in range(0, 100)]
+            if actual_bultos > 99:
+                opciones_bultos.append(str(actual_bultos))
+            ent = ctk.CTkOptionMenu(
+                fila, values=opciones_bultos, width=86, height=32,
+                font=("Arial", 12))
+            ent.set(str(actual_bultos if actual_bultos > 0 else 1))
+            ent.pack(side="left", padx=(0, 12), pady=5)
+            entradas[int(r["id"])] = ent
+
+        lbl_estado_local = ctk.CTkLabel(
+            fase1, text="", font=("Arial", 10, "bold"), text_color="#1f538d"
+        )
+        lbl_estado_local.pack(anchor="w", padx=4, pady=(6, 2))
+        pie1 = ctk.CTkFrame(win, fg_color="transparent")
+        pie1.pack(fill="x", padx=16, pady=(0, 10))
+        btn_calcular = ctk.CTkButton(
+            pie1, text="🧭 Calcular ruta", width=170, height=34,
+            font=("Arial", 11, "bold"), fg_color="#d35400",
+            hover_color="#a04000")
+        btn_calcular.pack(side="right")
+        ctk.CTkButton(
+            pie1, text="Cancelar", width=95, height=34,
+            fg_color="#7f8c8d", hover_color="#5d6d7e", command=cerrar
+        ).pack(side="right", padx=(0, 6))
+
+        def mostrar_ruta(ruta, bultos):
+            for w in win.winfo_children():
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+
+            carga = int(ruta.get("carga_min") or 0)
+            excede = (int(ruta.get("carga_seg") or 0) > 120 * 60
+                      or carga > 120)
+            ctk.CTkLabel(
+                win, text="🗺 RUTA CALCULADA — %s" % etiqueta_movil,
+                font=("Arial", 17, "bold"), text_color="#1f538d"
+            ).pack(anchor="w", padx=16, pady=(12, 2))
+            ctk.CTkLabel(
+                win,
+                text="%s  ·  Salida: %s  ·  Regreso aprox.: %s  ·  "
+                     "Tiempo con carga: %s min  ·  Distancia: %.1f km" % (
+                         _fecha_visible(ruta.get("fecha")),
+                         ruta.get("salida") or "", ruta.get("regreso") or "",
+                         carga, float(ruta.get("distancia_km") or 0)),
+                font=("Arial", 11), text_color="#4d5656"
+            ).pack(anchor="w", padx=16, pady=(0, 4))
+            if excede:
+                caja = ctk.CTkFrame(win, fg_color="#fff1f0", corner_radius=8,
+                                    border_width=2, border_color="#c0392b")
+                caja.pack(fill="x", padx=16, pady=(4, 8))
+                ctk.CTkLabel(
+                    caja,
+                    text="⚠ ADVERTENCIA: la ruta supera las 2 horas con carga "
+                         "(%d min). Los productos alimenticios no refrigerados "
+                         "estarían demasiado tiempo en el vehículo.\n"
+                         "Puede aceptarla igual o rechazarla." % carga,
+                    font=("Arial", 11, "bold"), text_color="#c0392b",
+                    justify="left", wraplength=1040
+                ).pack(anchor="w", padx=12, pady=10)
+            else:
+                ctk.CTkLabel(
+                    win,
+                    text="✓ La ruta cumple el máximo de 120 min desde la salida "
+                         "hasta terminar la última entrega.",
+                    font=("Arial", 10, "bold"), text_color="#1e7c2b"
+                ).pack(anchor="w", padx=16, pady=(0, 4))
+            if (ruta.get("revisar") or 0) > 0:
+                ctk.CTkLabel(
+                    win,
+                    text="⚠ %d dirección(es) están marcadas «revisar»; los "
+                         "tiempos pueden variar." % int(ruta.get("revisar") or 0),
+                    font=("Arial", 10, "bold"), text_color="#9a6700"
+                ).pack(anchor="w", padx=16, pady=(0, 4))
+
+            marco_tabla = tk.Frame(win, background="#ffffff")
+            marco_tabla.pack(fill="both", expand=True, padx=14, pady=(4, 8))
+            cols = ("n", "pedido", "cliente", "distrito", "bultos",
+                    "hora_ref", "llega", "entrega", "viaje", "geo")
+            titulos = ("#", "Pedido", "Cliente", "Distrito", "Bultos",
+                       "Hora ref.", "Llega", "Entrega", "Viaje", "Ubicación")
+            anchos = (34, 100, 250, 130, 65, 65, 60, 65, 56, 80)
+            tree = ttk.Treeview(marco_tabla, columns=cols, show="headings",
+                                height=min(len(ruta.get("paradas") or []), 16),
+                                style="Despacho.Treeview")
+            for c, t, a in zip(cols, titulos, anchos):
+                tree.heading(c, text=t)
+                tree.column(c, width=a, anchor="w",
+                            stretch=(c in ("cliente", "distrito")))
+            tree.tag_configure("revisar", background="#fff3cd",
+                               foreground="#7a4b00")
+            sy = ttk.Scrollbar(marco_tabla, orient="vertical", command=tree.yview)
+            tree.configure(yscrollcommand=sy.set)
+            tree.pack(side="left", fill="both", expand=True)
+            sy.pack(side="right", fill="y")
+            num_a_id = {str(p.get("numero_pedido")): int(p["id"]) for p in datos}
+            for p in ruta.get("paradas") or []:
+                idp = num_a_id.get(str(p.get("numero_pedido")))
+                tree.insert("", tk.END, values=(
+                    p.get("orden"), p.get("numero_pedido"),
+                    str(p.get("cliente_nombre") or "")[:34],
+                    str(p.get("distrito") or "")[:20],
+                    bultos.get(idp, 0),
+                    p.get("hora_cita"), p.get("llegada"),
+                    p.get("inicio_entrega"), "%s min" % p.get("viaje_min"),
+                    "Revisar" if p.get("revisar") else "OK",
+                ), tags=("revisar",) if p.get("revisar") else ())
+
+            pie = ctk.CTkFrame(win, fg_color="transparent")
+            pie.pack(fill="x", padx=16, pady=(0, 10))
+            ctk.CTkLabel(
+                pie,
+                text="Si acepta: se guardan móvil y bultos y la ruta queda "
+                     "disponible para la app Android en su próximo refresco (30 s). "
+                     "Si rechaza: no se guarda nada.",
+                font=("Arial", 9, "italic"), text_color="#6c757d"
+            ).pack(side="left")
+
+            def aceptar():
+                try:
+                    resultado = db.guardar_asignacion_con_ruta(
+                        ids, id_vehiculo, bultos, ruta,
+                        usuario=self.usuario_activo)
+                except Exception as e:
+                    messagebox.showerror(
+                        "No se pudo guardar la asignación",
+                        "No se guardó la asignación ni la ruta:\n\n%s" % e,
+                        parent=win)
+                    return
+                try:
+                    self._asig_win = None
+                    win.destroy()
+                except Exception:
+                    pass
+                self.cargar_datos()
+                mensaje = (
+                    "Ruta #%s asignada a %s. Se verá en la app Android en su "
+                    "próxima actualización (30 s)."
+                    % (resultado.get("id_ruta"), etiqueta_movil))
+                try:
+                    self.lbl_estado.configure(text=mensaje, text_color="#1e7c2b")
+                except Exception:
+                    pass
+                try:
+                    registrar_auditoria(
+                        self.usuario_activo, "Planificación de Despacho",
+                        "Asignó %d pedido(s) a %s con ruta #%s; bultos %s; "
+                        "carga %s min%s" % (
+                            len(ids), etiqueta_movil, resultado.get("id_ruta"),
+                            bultos, carga,
+                            " (ACEPTÓ ADVERTENCIA >2h)" if excede else ""))
+                except Exception:
+                    pass
+                if any(int(p.get("bultos") or 0) <= 0 for p in datos):
+                    try:
+                        self.parent_frame.after(
+                            150,
+                            lambda f=fecha_obj: self._abrir_bultos_post_auto(f))
+                    except Exception:
+                        pass
+
+            def rechazar():
+                self._asig_win = None
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+                try:
+                    self.lbl_estado.configure(
+                        text="Ruta rechazada: no se asignó ni se envió nada.",
+                        text_color="#c0392b")
+                except Exception:
+                    pass
+
+            ctk.CTkButton(
+                pie,
+                text="Aceptar y asignar igual" if excede else "Asignar y enviar a la app",
+                width=230 if excede else 220, height=36,
+                font=("Arial", 11, "bold"),
+                fg_color="#c0392b" if excede else "#27ae60",
+                hover_color="#922b21" if excede else "#1e8449",
+                command=aceptar
+            ).pack(side="right")
+            ctk.CTkButton(
+                pie, text="Rechazar" if excede else "Cancelar",
+                width=105, height=36,
+                fg_color="#7f8c8d", hover_color="#5d6d7e",
+                command=rechazar if excede else cerrar
+            ).pack(side="right", padx=(0, 6))
+
+        def calcular():
+            if self._calculando_ruta:
+                return
+            bultos = {}
+            for r in datos:
+                txt = entradas[int(r["id"])].get().strip()
+                try:
+                    n = int(txt)
+                except Exception:
+                    n = -1
+                if n < 0:
+                    messagebox.showwarning(
+                        "Bultos",
+                        "Escriba un número entero de bultos para el pedido %s."
+                        % r.get("numero_pedido"),
+                        parent=win)
+                    entradas[int(r["id"])].focus_set()
+                    return
+                bultos[int(r["id"])] = n
+            self._calculando_ruta = True
+            try:
+                btn_calcular.configure(state="disabled")
+            except Exception:
+                pass
+            lbl_estado_local.configure(
+                text="⏳ Consultando tiempos con Routes API y optimizando la ruta...",
+                text_color="#1f538d")
+            trafico = rutas.hora_para_trafico(fecha_obj, datos)
+            try:
+                # Para hoy se sale desde ahora (redondeado a 5 min); para una
+                # fecha futura/pasada se usa el inicio de la jornada 08:00.
+                if isinstance(fecha_obj, datetime):
+                    fdia = fecha_obj.date()
+                elif hasattr(fecha_obj, "year"):
+                    fdia = fecha_obj
+                else:
+                    fdia = datetime.strptime(str(fecha_obj)[:10], "%Y-%m-%d").date()
+                if fdia == datetime.now().date():
+                    ahora = datetime.now()
+                    seg = ahora.hour * 3600 + ahora.minute * 60 + ahora.second
+                    salida_inicial = max(8 * 3600, ((seg + 299) // 300) * 300)
+                else:
+                    salida_inicial = 8 * 3600
+            except Exception:
+                salida_inicial = 8 * 3600
+
+            def tarea(estado):
+                estado["ruta"] = rutas.planificar_ruta(
+                    base, datos, fecha=fecha_obj,
+                    ventana_dia=(8 * 3600, 20 * 3600), servicio_min=5,
+                    departure_time=trafico, max_carga_min=None,
+                    salida_forzada=salida_inicial)
+
+            def terminar(estado):
+                self._calculando_ruta = False
+                try:
+                    if not win.winfo_exists():
+                        return
+                except Exception:
+                    return
+                try:
+                    btn_calcular.configure(state="normal")
+                except Exception:
+                    pass
+                if estado.get("error"):
+                    try:
+                        lbl_estado_local.configure(
+                            text="No se pudo calcular la ruta: " + str(estado["error"]),
+                            text_color="#c0392b")
+                    except Exception:
+                        pass
+                    messagebox.showerror(
+                        "No se pudo calcular la ruta",
+                        str(estado["error"]), parent=win)
+                    return
+                mostrar_ruta(estado["ruta"], bultos)
+
+            ejecutar_en_hilo(win, tarea, al_terminar=terminar)
+
+        btn_calcular.configure(command=calcular)
+        try:
+            win.lift()
+            win.focus_force()
+        except Exception:
+            pass
+
+    def _abrir_autoasignacion(self, fecha_sel=None, auto_generar=False):
+        """Asignación automática de todos los pendientes de una fecha."""
+        if self._auto_win is not None:
+            try:
+                if self._auto_win.winfo_exists():
+                    if not auto_generar:
+                        self._auto_win.deiconify()
+                        self._auto_win.lift()
+                        self._auto_win.focus_force()
+                        return
+                    if self._calculando_ruta:
+                        messagebox.showwarning(
+                            "Cálculo en curso",
+                            "Espera a que termine el cálculo de Autoasignar.",
+                            parent=self.winfo_toplevel())
+                        return
+                    self._auto_win.destroy()
+                    self._auto_win = None
+            except Exception:
+                pass
+        excluidos = {"Entregado", "Cancelado", "Reprogramado",
+                     "Entrega fallida", "En ruta"}
+        try:
+            todos = db.listar_pedidos(limite=2000)
+        except Exception as e:
+            messagebox.showerror("Autoasignación", str(e),
+                                 parent=self.winfo_toplevel())
+            return
+        pendientes = [p for p in todos
+                      if p.get("fecha_entrega")
+                      and str(p.get("estado") or "") not in excluidos
+                      and str(p.get("ubicacion_estado") or "").strip().lower()
+                      == "validada"]
+        if not pendientes:
+            messagebox.showinfo(
+                "Autoasignación",
+                "No hay pedidos pendientes con ubicación validada para asignar.\n\n"
+                "Primero corrige o valida las ubicaciones que están por revisar.",
+                parent=self.winfo_toplevel())
+            return
+        fechas = sorted({str(p.get("fecha_entrega")) for p in pendientes})
+        etiquetas = {}
+        for f in fechas:
+            try:
+                etiquetas[f] = _fecha_visible(
+                    datetime.strptime(f, "%Y-%m-%d").date())
+            except Exception:
+                etiquetas[f] = f
+        hoy_iso = datetime.now().date().isoformat()
+        if hoy_iso in fechas:
+            fecha_inicial = hoy_iso
+        else:
+            futuras = [f for f in fechas if f >= hoy_iso]
+            fecha_inicial = futuras[0] if futuras else fechas[0]
+        if fecha_sel and str(fecha_sel) in fechas:
+            fecha_inicial = str(fecha_sel)
+
+        win = ctk.CTkToplevel(self.winfo_toplevel())
+        self._auto_win = win
+        win.title("Asignación automática de despacho")
+        self._ajustar_ventana(win, 1200, 760, minimo_ancho=980, minimo_alto=620)
+        try:
+            win.transient(self.winfo_toplevel())
+        except Exception:
+            pass
+
+        def cerrar():
+            if self._calculando_ruta:
+                try:
+                    if not messagebox.askyesno(
+                            "Cálculo en curso",
+                            "Se está generando la asignación automática. ¿Cerrar?",
+                            parent=win):
+                        return
+                except Exception:
+                    return
+                self._calculando_ruta = False
+            self._auto_win = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", cerrar)
+
+        ctk.CTkLabel(
+            win, text="🤖 ASIGNACIÓN AUTOMÁTICA DE DESPACHO",
+            font=("Arial", 17, "bold"), text_color="#1f7a8c"
+        ).pack(anchor="w", padx=16, pady=(12, 3))
+        ctk.CTkLabel(
+            win,
+            text="Solo se incluyen pedidos con ubicación validada; los que "
+                 "están por revisar o sin validar no entran en la propuesta. "
+                 "Divide todos los pedidos pendientes de la fecha en AM (hora "
+                 "de referencia antes de las 12:00) y PM (desde las 12:00). "
+                 "Prioriza los pedidos y distritos más lejanos, agrupa por "
+                 "zona y asigna a las unidades habilitadas. Cada viaje apunta "
+                 "a 120 minutos con carga y nunca supera 150 minutos. Una "
+                 "unidad puede hacer varios viajes. Las salidas se separan "
+                 "30 minutos entre sí para que no se junten en la carga. "
+                 "No se usan las unidades marcadas como «No usar en "
+                 "Autoasignar» para la fecha seleccionada. También se "
+                 "respeta el máximo de pedidos por viaje configurado en "
+                 "Unidades de despacho.\n"
+                 "La autoasignación no exige bultos. Después de aplicarla se "
+                 "abrirá la carga de bultos en el orden de las rutas; también "
+                 "puedes cargarlos luego en la columna «Bultos».",
+            font=("Arial", 10), text_color="#4d5656", justify="left",
+            wraplength=1150
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        bar = ctk.CTkFrame(win, fg_color="transparent")
+        bar.pack(fill="x", padx=16, pady=(0, 5))
+        ctk.CTkLabel(bar, text="Fecha:", font=("Arial", 10, "bold")
+                     ).pack(side="left")
+        cmb_fecha = ctk.CTkOptionMenu(
+            bar, values=[etiquetas[f] for f in fechas], width=130, height=32)
+        cmb_fecha.set(etiquetas[fecha_inicial])
+        cmb_fecha.pack(side="left", padx=(6, 14))
+        lbl_unidades = ctk.CTkLabel(
+            bar, text="", font=("Arial", 10), text_color="#4d5656")
+        lbl_unidades.pack(side="left")
+        excluidas_fecha = 0
+
+        def actualizar_unidades_fecha():
+            nonlocal excluidas_fecha
+            fecha_sel = next((f for f, e in etiquetas.items()
+                              if e == cmb_fecha.get()), "")
+            try:
+                disponibles = db.listar_moviles_despacho(fecha=fecha_sel)
+            except Exception:
+                disponibles = []
+            excluidas_fecha = max(0, len(self._moviles_despacho) - len(disponibles))
+            lbl_unidades.configure(
+                text="Unidades disponibles para la fecha: %d   ·   Excluidas: %d"
+                     % (len(disponibles), excluidas_fecha))
+
+        cmb_fecha.configure(command=lambda _v=None: actualizar_unidades_fecha())
+        actualizar_unidades_fecha()
+        btn_generar = ctk.CTkButton(
+            bar, text="⚙ Generar asignación automática", width=240, height=36,
+            font=("Arial", 11, "bold"), fg_color="#1f7a8c",
+            hover_color="#145e6d")
+        btn_generar.pack(side="right")
+        lbl_estado = ctk.CTkLabel(
+            win, text="", font=("Arial", 10, "bold"), text_color="#1f538d")
+        lbl_estado.pack(anchor="w", padx=16, pady=(2, 6))
+        inicial = ctk.CTkLabel(
+            win,
+            text="Selecciona la fecha y pulsa «Generar asignación automática».\n\n"
+                 "Se reasignarán todos los pedidos pendientes de esa fecha "
+                 "(estado Importado y ubicación validada) entre las unidades "
+                 "habilitadas. Los pedidos que estén por revisar no se "
+                 "incluyen en la propuesta y quedarán sin asignación al "
+                 "aplicarla. Se "
+                 "reemplazarán las rutas y asignaciones actuales de esa fecha "
+                 "solo cuando apliques la propuesta. Los bultos se cargan "
+                 "después de aplicar; si ya había cantidades, se conservan.\n\n"
+                 "La propuesta se muestra antes de aplicar; nada se modifica "
+                 "hasta que la aceptes.",
+            font=("Arial", 11), justify="left", text_color="#34495e",
+            wraplength=1120
+        )
+        inicial.pack(anchor="w", padx=18, pady=14)
+
+        def generar():
+            if self._calculando_ruta:
+                return
+            etiqueta = cmb_fecha.get()
+            fecha_iso = next((f for f, e in etiquetas.items()
+                              if e == etiqueta), "")
+            if not fecha_iso:
+                messagebox.showwarning("Fecha", "Seleccione una fecha válida.",
+                                       parent=win)
+                return
+            try:
+                todos_hoy = db.listar_pedidos(limite=2000)
+            except Exception as e:
+                messagebox.showerror("Autoasignación", str(e), parent=win)
+                return
+            candidatos = [p for p in todos_hoy
+                          if str(p.get("fecha_entrega")) == fecha_iso
+                          and str(p.get("estado") or "") not in excluidos]
+            pend = [p for p in candidatos
+                    if str(p.get("ubicacion_estado") or "").strip().lower()
+                    == "validada"]
+            excluidos_ubicacion = len(candidatos) - len(pend)
+            if not pend:
+                messagebox.showinfo(
+                    "Sin pedidos",
+                    "No hay pedidos pendientes con ubicación validada para "
+                    "esa fecha." +
+                    (("\n\n%d pedido(s) están por revisar o sin validar."
+                      % excluidos_ubicacion) if excluidos_ubicacion else ""),
+                    parent=win)
+                return
+            ids = [int(p["id"]) for p in pend]
+            datos = db.listar_pedidos_para_ruta(ids_pedido=ids)
+            if len(datos) != len(ids):
+                messagebox.showwarning(
+                    "Autoasignación",
+                    "No se encontraron todos los pedidos pendientes de esa fecha.",
+                    parent=win)
+                return
+            sin_coord = [str(p.get("numero_pedido")) for p in datos
+                         if p.get("latitud") is None or p.get("longitud") is None]
+            if sin_coord:
+                messagebox.showwarning(
+                    "Faltan coordenadas",
+                    "Geodifica primero estos pedidos: " + ", ".join(sin_coord[:15]),
+                    parent=win)
+                return
+            unidades = db.listar_moviles_despacho(fecha=fecha_iso)
+            if not unidades:
+                messagebox.showwarning(
+                    "Sin unidades",
+                    "No hay unidades disponibles para despacho en esa fecha.\n\n"
+                    "Revisa «Unidades de despacho»: las unidades marcadas "
+                    "como «No usar en Autoasignar» no se consideran.",
+                    parent=win)
+                return
+            excluidas_fecha = max(0, len(self._moviles_despacho) - len(unidades))
+            base = None
+            for punto in db.listar_puntos_partida():
+                if punto.get("latitud") is None or punto.get("longitud") is None:
+                    continue
+                if base is None or punto.get("es_principal"):
+                    base = punto
+            if base is None:
+                messagebox.showwarning(
+                    "Punto de partida",
+                    "No hay punto de partida con coordenadas.", parent=win)
+                return
+            am = sum(1 for p in datos
+                     if autoasig._hora_pedido(p) < autoasig.CORTE_AM)
+            pm = len(datos) - am
+            actuales = sum(1 for p in datos if p.get("id_vehiculo") is not None)
+            fecha_obj = datos[0].get("fecha_entrega")
+            if not messagebox.askyesno(
+                    "Asignación automática",
+                    "Se reasignarán TODOS los %d pedidos pendientes del %s "
+                    "con ubicación validada entre %d unidades disponibles.\n\n"
+                    "Unidades excluidas para esta fecha: %d\n"
+                    "AM: %d   ·   PM: %d\n"
+                    "Excluidos por ubicación por revisar/sin validar: %d\n"
+                    "Asignados actualmente en esa fecha: %d\n\n"
+                    "Separación entre salidas: %d minutos.\n\n"
+                    "Al aplicar la propuesta se reemplazarán las rutas y "
+                    "asignaciones actuales de esta fecha. Después de aplicar "
+                    "podrás cargar los bultos de cada pedido.\n\n¿Continuar?"
+                    % (len(datos), etiqueta, len(unidades), excluidas_fecha,
+                       am, pm,
+                       excluidos_ubicacion, actuales,
+                       autoasig.SEPARACION_SALIDAS_MIN),
+                    parent=win):
+                return
+
+            self._calculando_ruta = True
+            try:
+                btn_generar.configure(state="disabled")
+            except Exception:
+                pass
+            lbl_estado.configure(
+                text="⏳ Calculando matriz de tiempos y agrupando por zona...",
+                text_color="#1f538d")
+            for w in win.winfo_children():
+                if w is bar or w is lbl_estado:
+                    continue
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+
+            def tarea(estado):
+                estado["res"] = autoasig.planificar_autoasignacion(
+                    base, datos, unidades, fecha=fecha_obj,
+                    ahora=datetime.now(), servicio_min=5,
+                    departure_time=rutas.hora_para_trafico(fecha_obj, datos))
+
+            def terminar(estado):
+                self._calculando_ruta = False
+                try:
+                    if not win.winfo_exists():
+                        return
+                except Exception:
+                    return
+                try:
+                    btn_generar.configure(state="normal")
+                except Exception:
+                    pass
+                if estado.get("error"):
+                    lbl_estado.configure(
+                        text="No se pudo generar la asignación: " +
+                             str(estado["error"]),
+                        text_color="#c0392b")
+                    messagebox.showerror(
+                        "No se pudo autoasignar", str(estado["error"]),
+                        parent=win)
+                    return
+                mostrar_propuesta(estado["res"], datos, fecha_obj)
+
+            ejecutar_en_hilo(win, tarea, al_terminar=terminar)
+
+        def mostrar_propuesta(res, datos, fecha_obj):
+            for w in win.winfo_children():
+                try:
+                    w.destroy()
+                except Exception:
+                    pass
+            rutas_res = res.get("rutas") or []
+            sin_asignar = res.get("sin_asignar") or []
+            ctk.CTkLabel(
+                win, text="📋 PROPUESTA DE ASIGNACIÓN AUTOMÁTICA",
+                font=("Arial", 16, "bold"), text_color="#1f7a8c"
+            ).pack(anchor="w", padx=16, pady=(12, 3))
+            ctk.CTkLabel(
+                win,
+                text="Fecha: %s   ·   Pedidos: %d   ·   AM: %d   ·   PM: %d   ·   "
+                     "Asignados: %d   ·   Sin asignar: %d   ·   Viajes: %d" % (
+                         _fecha_visible(res.get("fecha")), res.get("total_pedidos", 0),
+                         res.get("bloques", {}).get("AM", 0),
+                         res.get("bloques", {}).get("PM", 0),
+                         res.get("asignados", 0), len(sin_asignar),
+                         len(rutas_res)),
+                font=("Arial", 11, "bold"), text_color="#34495e"
+            ).pack(anchor="w", padx=16, pady=(0, 4))
+            exceden = sum(1 for r in rutas_res
+                          if int(r.get("carga_min") or 0) > 120)
+            ctk.CTkLabel(
+                win,
+                text="Cada viaje apunta a 120 min con carga; máximo permitido: "
+                     "150 min. Viajes entre 121 y 150 min: %d. "
+                     "Separación entre salidas: %d min." % (
+                         exceden, res.get("separacion_salidas_min") or 0),
+                font=("Arial", 10), text_color="#a04000" if exceden else "#1e7c2b"
+            ).pack(anchor="w", padx=16, pady=(0, 6))
+            if sin_asignar:
+                ctk.CTkLabel(
+                    win,
+                    text="⚠ Quedaron %d pedido(s) sin ruta: %s" % (
+                        len(sin_asignar),
+                        ", ".join(str(x.get("numero_pedido") or "")
+                                  for x in sin_asignar[:20]) +
+                        ("…" if len(sin_asignar) > 20 else "")),
+                    font=("Arial", 10, "bold"), text_color="#c0392b",
+                    justify="left", wraplength=1140
+                ).pack(anchor="w", padx=16, pady=(0, 4))
+
+            marco = tk.Frame(win, background="#ffffff")
+            marco.pack(fill="both", expand=True, padx=14, pady=(2, 8))
+            cols = ("bloque", "placa", "viaje", "salida", "regreso",
+                    "carga", "km", "bultos", "paradas")
+            titulos = ("Bloque", "Móvil", "Viaje", "Salida", "Regreso",
+                       "Carga min", "Km", "Bultos", "Pedidos en secuencia")
+            anchos = (58, 86, 50, 55, 58, 70, 55, 55, 500)
+            tree = ttk.Treeview(marco, columns=cols, show="headings",
+                                height=min(len(rutas_res), 18),
+                                style="Despacho.Treeview")
+            for c, t, a in zip(cols, titulos, anchos):
+                tree.heading(c, text=t)
+                tree.column(c, width=a, anchor="w",
+                            stretch=(c == "paradas"))
+            tree.tag_configure("excede", background="#fff3cd",
+                               foreground="#7a4b00")
+            sy = ttk.Scrollbar(marco, orient="vertical", command=tree.yview)
+            tree.configure(yscrollcommand=sy.set)
+            tree.pack(side="left", fill="both", expand=True)
+            sy.pack(side="right", fill="y")
+            bultos_por_num = {str(p.get("numero_pedido")): int(p.get("bultos") or 0)
+                              for p in datos}
+            for r in rutas_res:
+                paradas = r.get("paradas") or []
+                secuencia = " → ".join(str(p.get("numero_pedido") or "")
+                                      for p in paradas)
+                total_b = sum(bultos_por_num.get(
+                    str(p.get("numero_pedido")), 0) for p in paradas)
+                tree.insert("", tk.END, values=(
+                    r.get("bloque") or "", r.get("placa") or "",
+                    r.get("viaje_num") or "", r.get("salida") or "",
+                    r.get("regreso") or "", r.get("carga_min") or 0,
+                    "%.1f" % float(r.get("distancia_km") or 0),
+                    total_b, secuencia,
+                ), tags=("excede",) if int(r.get("carga_min") or 0) > 120 else ())
+
+            pie = ctk.CTkFrame(win, fg_color="transparent")
+            pie.pack(fill="x", padx=16, pady=(0, 12))
+            ctk.CTkLabel(
+                pie,
+                text="La propuesta no se ha guardado. Al aplicarla, los "
+                     "pedidos sin ruta quedarán sin asignar. La app recibirá "
+                     "la ruta en su próximo refresco de 30 s.",
+                font=("Arial", 9, "italic"), text_color="#6c757d"
+            ).pack(side="left")
+
+            def aplicar():
+                if not rutas_res:
+                    return
+                try:
+                    out = db.guardar_asignacion_automatica(
+                        fecha_obj, rutas_res, usuario=self.usuario_activo)
+                except Exception as e:
+                    messagebox.showerror(
+                        "No se pudo aplicar la asignación",
+                        "No se modificó nada:\n\n%s" % e, parent=win)
+                    return
+                self._auto_win = None
+                try:
+                    win.destroy()
+                except Exception:
+                    pass
+                self.cargar_datos()
+                mensaje = (
+                    "Asignación automática aplicada: %d pedido(s) en %d viaje(s); "
+                    "%d quedaron sin ruta. La app los verá en hasta 30 s."
+                    % (out.get("asignados", 0), out.get("viajes", 0),
+                       out.get("pendientes_sin_ruta", 0)))
+                try:
+                    self.lbl_estado.configure(text=mensaje, text_color="#1e7c2b")
+                except Exception:
+                    pass
+                try:
+                    registrar_auditoria(
+                        self.usuario_activo, "Planificación de Despacho",
+                        "Asignación automática %s: %d pedidos, %d viajes, "
+                        "%d sin ruta." % (
+                            _fecha_visible(fecha_obj), out.get("asignados", 0),
+                            out.get("viajes", 0), out.get("pendientes_sin_ruta", 0)))
+                except Exception:
+                    pass
+
+            ctk.CTkButton(
+                pie, text="Aplicar asignación", width=180, height=34,
+                font=("Arial", 11, "bold"), fg_color="#27ae60",
+                hover_color="#1e8449", command=aplicar,
+                state="normal" if rutas_res else "disabled"
+            ).pack(side="right")
+            ctk.CTkButton(
+                pie, text="Cancelar", width=95, height=34,
+                fg_color="#7f8c8d", hover_color="#5d6d7e", command=cerrar
+            ).pack(side="right", padx=(0, 6))
+
+        btn_generar.configure(command=generar)
+        if auto_generar:
+            win.after(350, generar)
+        try:
+            win.lift()
+            win.focus_force()
+        except Exception:
+            pass
+
+    def _abrir_bultos_post_auto(self, fecha):
+        """Carga de bultos posterior a la autoasignación, en orden de ruta."""
+        if self._bultos_post_win is not None:
+            try:
+                if self._bultos_post_win.winfo_exists():
+                    self._bultos_post_win.deiconify()
+                    self._bultos_post_win.lift()
+                    self._bultos_post_win.focus_force()
+                    return
+            except Exception:
+                pass
+        try:
+            fecha_iso = (fecha.isoformat()[:10] if hasattr(fecha, "isoformat")
+                         else str(fecha)[:10])
+        except Exception:
+            fecha_iso = str(fecha)[:10]
+        excluidos = {"Entregado", "Cancelado", "Reprogramado",
+                     "Entrega fallida"}
+        filas = []
+        for iid in self.tabla.get_children():
+            r = self._filas_por_iid.get(iid)
+            if not r or str(r.get("fecha_entrega")) != fecha_iso:
+                continue
+            if str(r.get("estado") or "") in excluidos:
+                continue
+            filas.append((iid, r))
+        if not filas:
+            messagebox.showinfo(
+                "Cargar bultos",
+                "No hay pedidos pendientes de esa fecha para cargar bultos.",
+                parent=self.winfo_toplevel())
+            return
+
+        win = ctk.CTkToplevel(self.winfo_toplevel())
+        self._bultos_post_win = win
+        win.title("Cargar bultos después de autoasignar")
+        self._ajustar_ventana(win, 1120, 720, minimo_ancho=900, minimo_alto=540)
+        try:
+            win.transient(self.winfo_toplevel())
+        except Exception:
+            pass
+
+        def cerrar():
+            self._bultos_post_win = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", cerrar)
+        ctk.CTkLabel(
+            win, text="📦 CARGAR BULTOS DESPUÉS DE LA AUTOASIGNACIÓN",
+            font=("Arial", 17, "bold"), text_color="#1f7a8c"
+        ).pack(anchor="w", padx=16, pady=(12, 2))
+        ctk.CTkLabel(
+            win,
+            text="Fecha: %s   ·   %d pedido(s). La autoasignación ya quedó "
+                 "guardada; ahora carga los bultos en el mismo orden de las "
+                 "rutas. Se guardan al pulsar «Guardar bultos». Si cierras, "
+                 "puedes cargarlos después en la columna «Bultos»."
+                 % (_fecha_visible(fecha), len(filas)),
+            font=("Arial", 10), text_color="#4d5656", justify="left",
+            wraplength=1070
+        ).pack(anchor="w", padx=16, pady=(0, 6))
+
+        scroll = ctk.CTkScrollableFrame(
+            win, fg_color="#f8f9f9", label_text="")
+        scroll.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+        cab = ctk.CTkFrame(scroll, fg_color="transparent")
+        cab.pack(fill="x", padx=4, pady=(2, 4))
+        for txt, ancho in (("Sec.", 34), ("Pedido", 100),
+                           ("Cliente · distrito", 470), ("Ruta", 110),
+                           ("Móvil", 92), ("Bultos", 68)):
+            ctk.CTkLabel(
+                cab, text=txt, font=("Arial", 9, "bold"),
+                text_color="#5d6d7e", width=ancho, anchor="w"
+            ).pack(side="left", padx=(0, 4))
+        campos = []
+        for n, (iid, r) in enumerate(filas, 1):
+            fila = ctk.CTkFrame(scroll, fg_color="#ffffff", corner_radius=4)
+            fila.pack(fill="x", padx=2, pady=1)
+            ctk.CTkLabel(
+                fila, text="%02d" % n, font=("Arial", 9),
+                text_color="#6c757d", width=34, anchor="w"
+            ).pack(side="left", padx=(2, 4))
+            ctk.CTkLabel(
+                fila, text=str(r.get("numero_pedido") or ""),
+                font=("Arial", 9, "bold"), width=100, anchor="w"
+            ).pack(side="left", padx=(0, 4))
+            cliente = str(r.get("cliente_nombre") or "").strip()
+            distrito = str(r.get("distrito") or "").strip()
+            texto = cliente + (" · " + distrito if distrito else "")
+            ctk.CTkLabel(
+                fila, text=texto, font=("Arial", 9), width=470, anchor="w"
+            ).pack(side="left", padx=(0, 4))
+            ctk.CTkLabel(
+                fila, text=self._texto_ruta_tabla(r), font=("Arial", 9),
+                width=110, anchor="w"
+            ).pack(side="left", padx=(0, 4))
+            ctk.CTkLabel(
+                fila, text=str(r.get("placa") or "—"), font=("Arial", 9),
+                width=92, anchor="w"
+            ).pack(side="left", padx=(0, 4))
+            actual = int(r.get("bultos") or 0)
+            valores = [str(i) for i in range(0, 100)]
+            if actual > 99:
+                valores.append(str(actual))
+            combo = ttk.Combobox(
+                fila, values=valores, state="readonly", width=5,
+                font=("Arial", 9, "bold"))
+            combo.set(str(actual))
+            combo.pack(side="right", padx=(4, 10))
+            campos.append((int(r["id"]), actual, combo))
+
+        pie = ctk.CTkFrame(win, fg_color="transparent")
+        pie.pack(fill="x", padx=16, pady=(0, 12))
+        ctk.CTkLabel(
+            pie,
+            text="Los cambios se guardan solo al pulsar «Guardar bultos».",
+            font=("Arial", 9, "italic"), text_color="#6c757d"
+        ).pack(side="left")
+
+        def guardar():
+            cambios = {}
+            for idp, actual, combo in campos:
+                try:
+                    n = int(str(combo.get()).strip())
+                except Exception:
+                    continue
+                if n != actual:
+                    cambios[idp] = n
+            if not cambios:
+                messagebox.showinfo(
+                    "Bultos", "No cambiaste ninguna cantidad.", parent=win)
+                return
+            try:
+                db.actualizar_bultos_varios(
+                    cambios, usuario=self.usuario_activo)
+            except Exception as e:
+                messagebox.showerror(
+                    "No se pudieron guardar los bultos", str(e), parent=win)
+                return
+            cerrar()
+            self.cargar_datos()
+            try:
+                self.lbl_estado.configure(
+                    text="Bultos guardados: %d pedido(s). La app los verá en "
+                         "su próximo refresco de 30 s." % len(cambios),
+                    text_color="#1e7c2b")
+            except Exception:
+                pass
+            messagebox.showinfo(
+                "Bultos guardados",
+                "Se guardaron los bultos de %d pedido(s)." % len(cambios),
+                parent=self.winfo_toplevel())
+
+        ctk.CTkButton(
+            pie, text="Guardar bultos", width=150, height=34,
+            font=("Arial", 11, "bold"), fg_color="#27ae60",
+            hover_color="#1e8449", command=guardar
+        ).pack(side="right")
+        ctk.CTkButton(
+            pie, text="Omitir por ahora", width=130, height=34,
+            fg_color="#7f8c8d", hover_color="#5d6d7e", command=cerrar
+        ).pack(side="right", padx=(0, 6))
+        try:
+            win.lift()
+            win.focus_force()
+        except Exception:
+            pass
+
+    def _quitar_pedido_de_ruta(self):
+        """Saca un pedido de su salida y recalcula la ruta restante."""
+        if getattr(self, "_calculando_ruta", False):
+            messagebox.showwarning(
+                "Operación en curso",
+                "Espera a que termine el cálculo actual antes de quitar pedidos.",
+                parent=self.winfo_toplevel())
+            return
+        sel = self.tabla.selection()
+        if not sel:
+            messagebox.showwarning(
+                "Quitar de ruta",
+                "Selecciona un pedido en la tabla.", parent=self.winfo_toplevel())
+            return
+        if len(sel) > 1:
+            messagebox.showwarning(
+                "Quitar de ruta",
+                "Selecciona un solo pedido para quitar de su salida.",
+                parent=self.winfo_toplevel())
+            return
+        r = self._filas_por_iid.get(sel[0]) or {}
+        if r.get("ruta_id") is None:
+            messagebox.showinfo(
+                "Quitar de ruta",
+                "El pedido seleccionado no está en una ruta activa.",
+                parent=self.winfo_toplevel())
+            return
+        estado_pedido = str(r.get("estado") or "")
+        if estado_pedido in ("Entregado", "Cancelado", "Reprogramado",
+                             "Entrega fallida"):
+            messagebox.showwarning(
+                "Quitar de ruta",
+                "El pedido está en estado %s y no se puede modificar su ruta."
+                % estado_pedido,
+                parent=self.winfo_toplevel())
+            return
+        try:
+            id_pedido = int(r["id"])
+        except Exception:
+            messagebox.showerror(
+                "Quitar de ruta", "No se pudo identificar el pedido.",
+                parent=self.winfo_toplevel())
+            return
+        placa = str(r.get("placa") or "la unidad")
+        viaje = " · ".join(x for x in (
+            str(r.get("ruta_bloque") or "").strip(),
+            ("V%s" % r.get("ruta_viaje")) if r.get("ruta_viaje") else "",
+        ) if x)
+        etiqueta_ruta = placa + ((" · " + viaje) if viaje else "")
+        aviso_extra = (
+            "\n\nSe recalculará la ruta con las paradas restantes, manteniendo "
+            "la misma hora de salida. Si no quedan paradas, la ruta se elimina."
+        )
+        if not messagebox.askyesno(
+                "Quitar pedido de la ruta",
+                "¿Quitar el pedido %s de la salida %s?\n\n"
+                "La unidad saldrá sin este pedido y la APP recibirá la ruta "
+                "corregida en el siguiente refresco.\n\n"
+                "El pedido no se cancela: quedará sin móvil asignado.%s"
+                % (r.get("numero_pedido") or id_pedido, etiqueta_ruta,
+                   aviso_extra),
+                parent=self.winfo_toplevel()):
+            return
+        self._calculando_ruta = True
+        try:
+            self.btn_quitar_ruta.configure(state="disabled")
+        except Exception:
+            pass
+        self.lbl_estado.configure(
+            text="⏳ Recalculando la ruta de %s sin el pedido %s..."
+                 % (etiqueta_ruta, r.get("numero_pedido") or id_pedido),
+            text_color="#1f538d")
+
+        def tarea(estado):
+            estado["res"] = quitar_pedido.quitar_pedido_de_ruta(
+                id_pedido, usuario=self.usuario_activo)
+
+        def terminar(estado):
+            self._calculando_ruta = False
+            try:
+                self.btn_quitar_ruta.configure(state="normal")
+            except Exception:
+                pass
+            if estado.get("error"):
+                self.cargar_datos()
+                messagebox.showerror(
+                    "No se pudo quitar el pedido", str(estado["error"]),
+                    parent=self.winfo_toplevel())
+                return
+            res = estado.get("res") or {}
+            self.cargar_datos()
+            if res.get("ruta_eliminada"):
+                texto = (
+                    "Pedido %s retirado. Era la única parada: la ruta %s "
+                    "quedó eliminada." % (
+                        res.get("numero_pedido") or id_pedido,
+                        res.get("ruta") or etiqueta_ruta))
+            else:
+                texto = (
+                    "Pedido %s retirado de %s. Ruta recalculada: %d parada(s), "
+                    "salida %s, regreso %s." % (
+                        res.get("numero_pedido") or id_pedido,
+                        res.get("ruta") or etiqueta_ruta,
+                        res.get("paradas_restantes") or 0,
+                        res.get("salida") or "—", res.get("regreso") or "—"))
+            self.lbl_estado.configure(text=texto, text_color="#27ae60")
+            try:
+                registrar_auditoria(
+                    self.usuario_activo, "Planificación de Despacho", texto)
+            except Exception:
+                pass
+            messagebox.showinfo(
+                "Pedido retirado de la ruta", texto,
+                parent=self.winfo_toplevel())
+
+        ejecutar_en_hilo(
+            self.winfo_toplevel(), tarea, al_terminar=terminar)
 
     def _quitar_asignacion_seleccionados(self):
         sel = self.tabla.selection()
@@ -775,8 +2325,8 @@ class PlanificacionDespachoApp:
         unidades = db.listar_unidades_config()
         win = ctk.CTkToplevel(self.winfo_toplevel())
         win.title("Unidades de despacho")
-        win.geometry("920x620")
-        win.minsize(760, 480)
+        win.geometry("1220x660")
+        win.minsize(1040, 500)
         try:
             win.transient(self.winfo_toplevel())
             win.grab_set()
@@ -788,11 +2338,15 @@ class PlanificacionDespachoApp:
         ).pack(anchor="w", padx=16, pady=(12, 2))
         ctk.CTkLabel(
             win,
-            text="Marque las unidades que se usarán para despacho. "
-                 "Solo se clasifican como Moto o Auto. "
-                 "Las unidades no operativas no aparecen.",
+            text="La columna Despacho define la disponibilidad general de la "
+                 "unidad para despacho. La columna No usar en Autoasignar "
+                 "excluye la unidad solo para la fecha seleccionada: no se usa "
+                 "en la próxima Autoasignación de esa fecha, pero sigue "
+                 "disponible para asignación manual. Las unidades no operativas "
+                 "no aparecen. Máx. pedidos/viaje limita cuántos pedidos puede "
+                 "llevar cada viaje de la unidad; «Sin límite» no aplica tope.",
             font=("Arial", 10), text_color="#6c757d", justify="left",
-            wraplength=850
+            wraplength=1150
         ).pack(anchor="w", padx=16, pady=(0, 8))
         if not unidades:
             ctk.CTkLabel(win, text="No hay unidades operativas en la flota.",
@@ -800,9 +2354,62 @@ class PlanificacionDespachoApp:
             ctk.CTkButton(win, text="Cerrar", command=win.destroy).pack()
             return
 
+        hoy = datetime.now().date()
+        fechas_candidatas = {hoy + timedelta(days=i) for i in range(-7, 31)}
+        fechas_con_pedidos = set()
+        asignadas_por_fecha = {}
+        try:
+            for p in db.listar_pedidos(limite=2000):
+                fecha_txt = str(p.get("fecha_entrega") or "")[:10]
+                if not fecha_txt:
+                    continue
+                try:
+                    fecha_obj = datetime.strptime(fecha_txt, "%Y-%m-%d").date()
+                except Exception:
+                    continue
+                fechas_candidatas.add(fecha_obj)
+                fechas_con_pedidos.add(fecha_obj)
+                if p.get("id_vehiculo") is not None:
+                    asignadas_por_fecha.setdefault(fecha_txt, set()).add(
+                        int(p.get("id_vehiculo")))
+        except Exception:
+            pass
+        fechas = sorted(fechas_candidatas)
+        fechas_map = {
+            f.strftime("%d/%m/%Y"): f.isoformat() for f in fechas
+        }
+        if fechas_con_pedidos:
+            futuras = [f for f in fechas_con_pedidos if f >= hoy]
+            fecha_inicial = min(futuras) if futuras else max(fechas_con_pedidos)
+        else:
+            fecha_inicial = hoy
+        if fecha_inicial not in fechas_candidatas:
+            fechas_candidatas.add(fecha_inicial)
+            fechas = sorted(fechas_candidatas)
+            fechas_map = {
+                f.strftime("%d/%m/%Y"): f.isoformat() for f in fechas
+            }
+        barra_fecha = ctk.CTkFrame(win, fg_color="transparent")
+        barra_fecha.pack(fill="x", padx=20, pady=(0, 6))
+        ctk.CTkLabel(barra_fecha, text="Fecha:", font=("Arial", 10, "bold")
+                     ).pack(side="left")
+        cmb_fecha = ctk.CTkOptionMenu(
+            barra_fecha, values=list(fechas_map), width=150, height=30)
+        cmb_fecha.pack(side="left", padx=(6, 14))
+        cmb_fecha.set(fecha_inicial.strftime("%d/%m/%Y"))
+        ctk.CTkLabel(
+            barra_fecha,
+            text="«No usar en Autoasignar» aplica solo a la fecha seleccionada.",
+            font=("Arial", 9), text_color="#4d5656"
+        ).pack(side="left")
+
         cab = ctk.CTkFrame(win, fg_color="transparent")
         cab.pack(fill="x", padx=20, pady=(0, 2))
-        ctk.CTkLabel(cab, text="Despacho", width=78, font=("Arial", 9, "bold")).pack(side="left")
+        ctk.CTkLabel(cab, text="Despacho", width=76, font=("Arial", 9, "bold")).pack(side="left")
+        ctk.CTkLabel(cab, text="No usar en Autoasignar", width=145,
+                     font=("Arial", 9, "bold")).pack(side="left")
+        ctk.CTkLabel(cab, text="Máx. pedidos/viaje", width=150,
+                     font=("Arial", 9, "bold")).pack(side="left")
         ctk.CTkLabel(cab, text="Placa", width=100, font=("Arial", 9, "bold")).pack(side="left")
         ctk.CTkLabel(cab, text="Tipo", width=90, font=("Arial", 9, "bold")).pack(side="left")
         ctk.CTkLabel(cab, text="Marca / modelo", width=180, font=("Arial", 9, "bold")).pack(side="left")
@@ -812,16 +2419,35 @@ class PlanificacionDespachoApp:
         contenedor = ctk.CTkScrollableFrame(win, fg_color="transparent")
         contenedor.pack(fill="both", expand=True, padx=12, pady=(0, 8))
         variables = []
+        opciones_max = ["Sin límite"] + [str(i) for i in range(1, 31)]
         for u in unidades:
             fila = ctk.CTkFrame(contenedor, fg_color="#f8f9fa", corner_radius=6,
                                 border_width=1, border_color="#e0e0e0")
             fila.pack(fill="x", padx=4, pady=3)
             var = tk.BooleanVar(master=win, value=bool(u.get("disponible_despacho")))
+            var_excluir = tk.BooleanVar(master=win, value=False)
             tipo_var = tk.StringVar(
                 master=win,
                 value="Moto" if str(u.get("tipo_unidad")).lower() == "moto" else "Auto")
             ctk.CTkCheckBox(fila, text="", variable=var, width=42).pack(
                 side="left", padx=(10, 22), pady=8)
+            celda_excluir = ctk.CTkFrame(
+                fila, fg_color="transparent", width=145, height=38)
+            celda_excluir.pack(side="left")
+            celda_excluir.pack_propagate(False)
+            ctk.CTkCheckBox(celda_excluir, text="", variable=var_excluir,
+                            width=42).pack(side="left", pady=8)
+            max_actual = int(u.get("max_pedidos_viaje") or 0)
+            max_var = tk.StringVar(
+                master=win,
+                value=str(max_actual) if max_actual > 0 else "Sin límite")
+            opciones_u = list(opciones_max)
+            if max_var.get() not in opciones_u:
+                opciones_u.append(max_var.get())
+            ctk.CTkOptionMenu(
+                fila, values=opciones_u, variable=max_var,
+                width=132, height=26
+            ).pack(side="left", padx=(0, 8))
             ctk.CTkLabel(fila, text=u.get("placa") or "", width=100,
                          font=("Arial", 10, "bold")).pack(side="left")
             ctk.CTkOptionMenu(fila, values=["Moto", "Auto"], variable=tipo_var,
@@ -833,13 +2459,39 @@ class PlanificacionDespachoApp:
                          font=("Arial", 9)).pack(side="left")
             ctk.CTkLabel(fila, text=u.get("conductor") or "—", width=220,
                          font=("Arial", 9), anchor="w").pack(side="left")
-            variables.append((u, var, tipo_var))
+            variables.append((u, var, tipo_var, var_excluir, max_var))
+
+        def fecha_actual():
+            return fechas_map.get(cmb_fecha.get(), "")
+
+        def cargar_exclusiones():
+            ids = set()
+            try:
+                ids = set(db.listar_exclusiones_autoasignacion(fecha_actual()))
+            except Exception:
+                ids = set()
+            for u, _v, _t, var_ex, _m in variables:
+                try:
+                    var_ex.set(int(u.get("id")) in ids)
+                except Exception:
+                    var_ex.set(False)
+
+        def marcar_asignadas():
+            ids = asignadas_por_fecha.get(fecha_actual(), set())
+            for u, _v, _t, var_ex, _m in variables:
+                try:
+                    var_ex.set(int(u.get("id")) in ids)
+                except Exception:
+                    var_ex.set(False)
+
+        cmb_fecha.configure(command=lambda _v=None: cargar_exclusiones())
+        cargar_exclusiones()
 
         pie = ctk.CTkFrame(win, fg_color="transparent")
         pie.pack(fill="x", padx=16, pady=(0, 12))
 
         def seleccionar(valor):
-            for _u, var, _t in variables:
+            for _u, var, _t, _ex, _m in variables:
                 var.set(valor)
 
         ctk.CTkButton(
@@ -852,28 +2504,88 @@ class PlanificacionDespachoApp:
             fg_color="#7f8c8d", hover_color="#5d6d7e",
             command=lambda: seleccionar(False)
         ).pack(side="left", padx=(6, 0))
+        ctk.CTkButton(
+            pie, text="Marcar asignadas del día", width=190, height=28,
+            fg_color="#b9770e", hover_color="#935e0b",
+            command=marcar_asignadas
+        ).pack(side="left", padx=(8, 0))
 
-        def guardar():
+        def recolectar_datos_unidades():
             datos = []
-            for u, var, tipo_var in variables:
+            excluidos = []
+            for u, var, tipo_var, var_ex, var_max in variables:
+                texto_max = str(var_max.get() or "").strip()
+                try:
+                    max_pedidos = 0 if texto_max == "Sin límite" else int(texto_max)
+                except Exception:
+                    max_pedidos = 0
                 datos.append({
                     "id": u["id"],
                     "tipo_unidad": "moto" if tipo_var.get() == "Moto" else "auto",
                     "disponible_despacho": bool(var.get()),
+                    "max_pedidos_viaje": max_pedidos,
                 })
+                if var_ex.get():
+                    excluidos.append(int(u["id"]))
+            return datos, excluidos
+
+        def guardar():
+            datos, excluidos = recolectar_datos_unidades()
+            fecha_txt = fecha_actual()
             try:
                 db.guardar_config_unidades(datos)
+                db.guardar_exclusiones_autoasignacion(
+                    fecha_txt, excluidos, usuario=self.usuario_activo)
                 win.destroy()
                 self.cargar_datos()
                 try:
                     registrar_auditoria(
                         self.usuario_activo, "Planificación de Despacho",
-                        "Actualizó las unidades de despacho (Moto/Auto)")
+                        "Actualizó las unidades de despacho (Moto/Auto). "
+                        "Máximo de pedidos por viaje configurado. "
+                        "No usar en Autoasignar el %s: %d unidad(es)."
+                        % (cmb_fecha.get(), len(excluidos)))
                 except Exception:
                     pass
             except Exception as e:
                 messagebox.showerror("No se pudo guardar", str(e), parent=win)
 
+        def recalcular_todo():
+            if not messagebox.askyesno(
+                    "Recalcular todo",
+                    "Se guardarán los cambios de unidades y se abrirá "
+                    "Autoasignar para recalcular toda la fecha %s.\n\n"
+                    "Se mostrará la propuesta antes de aplicar; nada se "
+                    "modifica hasta que la aceptes.\n\n¿Continuar?"
+                    % cmb_fecha.get(), parent=win):
+                return
+            datos, excluidos = recolectar_datos_unidades()
+            fecha_txt = fecha_actual()
+            try:
+                db.guardar_config_unidades(datos)
+                db.guardar_exclusiones_autoasignacion(
+                    fecha_txt, excluidos, usuario=self.usuario_activo)
+            except Exception as e:
+                messagebox.showerror("No se pudo preparar el recálculo",
+                                     str(e), parent=win)
+                return
+            try:
+                registrar_auditoria(
+                    self.usuario_activo, "Planificación de Despacho",
+                    "Recalculó toda la fecha %s con los límites por viaje "
+                    "configurados." % cmb_fecha.get())
+            except Exception:
+                pass
+            win.destroy()
+            self.cargar_datos()
+            self._abrir_autoasignacion(
+                fecha_sel=fecha_txt, auto_generar=True)
+
+        ctk.CTkButton(
+            pie, text="🔄 Recalcular todo", width=190, height=28,
+            fg_color="#117a65", hover_color="#0e5f50",
+            command=recalcular_todo
+        ).pack(side="left", padx=(8, 0))
         ctk.CTkButton(
             pie, text="💾 Guardar", width=120, height=30,
             fg_color="#27ae60", hover_color="#1e8449", command=guardar
@@ -889,58 +2601,414 @@ class PlanificacionDespachoApp:
             pass
 
     def _mostrar_carga_por_movil(self):
-        datos = db.contar_pedidos_por_movil()
+        try:
+            datos = db.contar_pedidos_por_movil()
+            todos = db.listar_pedidos(limite=2000)
+        except Exception as e:
+            messagebox.showerror(
+                "Pedidos por móvil", str(e), parent=self.winfo_toplevel())
+            return
+        asignados = [
+            p for p in (todos or []) if p.get("id_vehiculo") is not None
+        ]
+        if not asignados:
+            messagebox.showinfo(
+                "Pedidos por móvil",
+                "No hay pedidos asignados a móviles de despacho.",
+                parent=self.winfo_toplevel())
+            return
+        def clave_orden(p):
+            fecha = str(p.get("fecha_entrega") or "")
+            es_ruta = p.get("ruta_id") is not None
+            salida = _hora_visible(p.get("ruta_salida")) if es_ruta else ""
+            return (
+                fecha,
+                salida if salida else "99:99",
+                0 if es_ruta else 1,
+                int(p.get("ruta_id") or 0) if es_ruta else 0,
+                int(p.get("ruta_orden") or 0),
+                str(p.get("numero_pedido") or ""),
+            )
+
+        asignados.sort(key=clave_orden)
         win = ctk.CTkToplevel(self.winfo_toplevel())
         win.title("Pedidos por móvil")
-        win.geometry("720x520")
+        self._ajustar_ventana(win, 900, 620, minimo_ancho=760, minimo_alto=480)
         try:
             win.transient(self.winfo_toplevel())
         except Exception:
             pass
         ctk.CTkLabel(
-            win, text="PEDIDOS POR MÓVIL DE DESPACHO",
+            win, text="PEDIDOS ASIGNADOS POR MÓVIL",
             font=("Arial", 15, "bold"), text_color="#1f538d"
-        ).pack(pady=(12, 8))
+        ).pack(anchor="w", padx=18, pady=(12, 2))
+        ctk.CTkLabel(
+            win,
+            text="Las unidades están agrupadas por viaje y ordenadas por hora "
+                 "de salida. Haz clic en la celda de Bultos para elegir la "
+                 "cantidad; se guarda al instante. Usa la búsqueda para "
+                 "filtrar por cualquier columna.",
+            font=("Arial", 10), text_color="#4d5656",
+            justify="left", wraplength=840
+        ).pack(anchor="w", padx=18, pady=(0, 8))
+        barra_busq = ctk.CTkFrame(win, fg_color="transparent")
+        barra_busq.pack(fill="x", padx=18, pady=(0, 8))
+        ctk.CTkLabel(
+            barra_busq, text="Buscar:", font=("Arial", 10, "bold")
+        ).pack(side="left")
+        ent_buscar_local = ctk.CTkEntry(
+            barra_busq, width=480, height=32,
+            placeholder_text="Buscar en todas las columnas...")
+        ent_buscar_local.pack(side="left", padx=(6, 8))
+        ctk.CTkButton(
+            barra_busq, text="Limpiar", width=85, height=30,
+            fg_color="#7f8c8d", hover_color="#5d6d7e",
+            command=lambda: limpiar_filtro_local()
+        ).pack(side="left")
         marco = ctk.CTkFrame(win, fg_color="transparent")
-        marco.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+        marco.pack(fill="both", expand=True, padx=16, pady=(0, 8))
         tabla = ttk.Treeview(
             marco, style="Despacho.Treeview",
-            columns=("placa", "tipo", "marca", "pedidos"),
-            show="headings", height=12
+            columns=("salida", "movil", "ruta", "numero", "cliente", "bultos"),
+            show="headings", height=14, selectmode="browse"
         )
         for clave, titulo_col, ancho, alin in (
-            ("placa", "Placa", 110, "center"),
-            ("tipo", "Tipo", 80, "center"),
-            ("marca", "Marca / modelo", 300, "w"),
-            ("pedidos", "Pedidos asignados", 130, "center"),
+            ("salida", "Salida", 70, "center"),
+            ("movil", "Móvil", 125, "center"),
+            ("ruta", "Ruta", 110, "center"),
+            ("numero", "Nro Pedido", 95, "center"),
+            ("cliente", "Cliente", 280, "w"),
+            ("bultos", "Bultos", 80, "center"),
         ):
             tabla.heading(clave, text=titulo_col)
             tabla.column(clave, width=ancho, anchor=alin, stretch=False)
+        col_bultos = "#%d" % (list(tabla["columns"]).index("bultos") + 1)
         sy = ttk.Scrollbar(marco, orient="vertical", command=tabla.yview)
         tabla.configure(yscrollcommand=sy.set)
         tabla.pack(side="left", fill="both", expand=True)
         sy.pack(side="right", fill="y")
-        total = 0
-        for u in datos.get("unidades") or []:
-            total += int(u.get("pedidos") or 0)
-            marca = " ".join(x for x in (u.get("marca"), u.get("modelo")) if x)
-            tabla.insert("", "end", values=(
-                u.get("placa") or "",
-                "Moto" if u.get("tipo_unidad") == "moto" else "Auto",
-                marca,
-                u.get("pedidos") or 0,
-            ))
-        tabla.insert("", "end", values=(
-            "SIN ASIGNAR", "—", "Pedidos pendientes de móvil",
-            datos.get("sin_asignar") or 0))
-        ctk.CTkLabel(
-            win,
-            text="Asignados a móviles de despacho: %d   ·   Sin asignar: %d"
-                 % (total, datos.get("sin_asignar") or 0),
-            font=("Arial", 10, "bold"), text_color="#1f538d"
-        ).pack(pady=(0, 8))
-        ctk.CTkButton(win, text="Cerrar", width=100, command=win.destroy,
-                      fg_color="#7f8c8d").pack(pady=(0, 10))
+        colores_grupo = ("#cfe2f3", "#ffe599", "#d9ead3", "#ead1dc")
+        for _indice_color, _color_grupo in enumerate(colores_grupo):
+            tabla.tag_configure(
+                "grupo_%d" % _indice_color, background=_color_grupo)
+
+        por_iid = {str(p.get("id")): p for p in asignados}
+        grupo_por_iid = {}
+        grupo_anterior = object()
+        grupo_indice = -1
+        for p in asignados:
+            id_pedido = str(p.get("id"))
+            if p.get("ruta_id") is not None:
+                grupo = ("ruta", p.get("fecha_entrega"), p.get("ruta_id"))
+            else:
+                grupo = ("sin_ruta", p.get("fecha_entrega"), p.get("id_vehiculo"))
+            if grupo != grupo_anterior:
+                grupo_anterior = grupo
+                grupo_indice += 1
+            grupo_por_iid[id_pedido] = grupo_indice
+
+        lbl_resumen = ctk.CTkLabel(
+            win, text="", font=("Arial", 10, "bold"), text_color="#1f538d"
+        )
+        lbl_resumen.pack(pady=(0, 8))
+
+        import unicodedata
+
+        def _norm_busqueda(valor):
+            texto = unicodedata.normalize("NFKD", str(valor or ""))
+            texto = "".join(ch for ch in texto if not unicodedata.combining(ch))
+            return " ".join(texto.casefold().split())
+
+        def valores_fila_local(p):
+            movil = str(p.get("placa") or "")
+            if p.get("tipo_unidad"):
+                movil = (movil + " · " +
+                         str(p.get("tipo_unidad")).capitalize()).strip(" ·")
+            return {
+                "Salida": _hora_visible(p.get("ruta_salida")) or "—",
+                "Móvil": movil,
+                "Nro Pedido": str(p.get("numero_pedido") or ""),
+                "Cliente": str(
+                    p.get("cliente_nombre") or p.get("contacto_nombre") or ""),
+                "Ruta": self._texto_ruta_tabla(p),
+                "Bultos": str(int(p.get("bultos") or 0)),
+            }
+
+        def actualizar_resumen(mostrados=None):
+            total_bultos = sum(int(p.get("bultos") or 0) for p in asignados)
+            if mostrados is None:
+                mostrados = len(asignados)
+            lbl_resumen.configure(
+                text="Mostrando: %d de %d pedidos   ·   Bultos: %d   ·   Sin asignar: %d"
+                % (mostrados, len(asignados), total_bultos,
+                   datos.get("sin_asignar") or 0))
+
+        combo_abierto = {"w": None}
+
+        def cerrar_combo_local():
+            w = combo_abierto.get("w")
+            combo_abierto["w"] = None
+            try:
+                if w is not None and w.winfo_exists():
+                    w.destroy()
+            except Exception:
+                pass
+
+        def pintar():
+            cerrar_combo_local()
+            consulta = _norm_busqueda(ent_buscar_local.get())
+            tabla.delete(*tabla.get_children())
+            mostrados = 0
+            for p in asignados:
+                iid = str(p.get("id"))
+                valores = valores_fila_local(p)
+                if consulta:
+                    texto = _norm_busqueda(" ".join(valores.values()))
+                    if consulta not in texto:
+                        continue
+                tabla.insert(
+                    "", "end", iid=iid,
+                    tags=("grupo_%d" % (
+                        grupo_por_iid.get(iid, 0) % len(colores_grupo)),),
+                    values=(
+                        valores["Salida"], valores["Móvil"], valores["Ruta"],
+                        valores["Nro Pedido"], valores["Cliente"],
+                        valores["Bultos"],
+                    ))
+                mostrados += 1
+            try:
+                tabla.yview_moveto(0.0)
+            except Exception:
+                pass
+            actualizar_resumen(mostrados)
+
+        def limpiar_filtro_local():
+            ent_buscar_local.delete(0, "end")
+            pintar()
+
+        def guardar_bulto_local(iid):
+            w = combo_abierto.get("w")
+            if w is None:
+                return
+            texto = w.get()
+            cerrar_combo_local()
+            p = por_iid.get(iid)
+            if not p:
+                return
+            try:
+                n = int(str(texto).strip())
+            except Exception:
+                return
+            if int(p.get("bultos") or 0) == n:
+                return
+            try:
+                db.actualizar_bultos_pedido(
+                    int(p.get("id")), n, usuario=self.usuario_activo)
+            except Exception as e:
+                messagebox.showerror(
+                    "No se pudo guardar los bultos", str(e), parent=win)
+                return
+            p["bultos"] = n
+            try:
+                tabla.set(iid, "bultos", str(n))
+            except Exception:
+                pass
+            principal = self._filas_por_iid.get(str(p.get("id")))
+            if principal is not None:
+                principal["bultos"] = n
+                try:
+                    self.tabla.set(str(p.get("id")), "bultos", str(n))
+                except Exception:
+                    pass
+            if ent_buscar_local.get().strip():
+                pintar()
+            else:
+                actualizar_resumen()
+            try:
+                self.lbl_estado.configure(
+                    text="Bultos del pedido %s: %d" % (
+                        p.get("numero_pedido") or "", n),
+                    text_color="#1e7c2b")
+            except Exception:
+                pass
+
+        def abrir_combo_local(iid):
+            cerrar_combo_local()
+            p = por_iid.get(iid)
+            if not p:
+                return
+            try:
+                bbox = tabla.bbox(iid, col_bultos)
+            except Exception:
+                bbox = None
+            if not bbox:
+                return
+            actual = int(p.get("bultos") or 0)
+            valores = [str(i) for i in range(0, 100)]
+            if actual > 99:
+                valores.append(str(actual))
+            combo = ttk.Combobox(
+                tabla, values=valores, state="readonly",
+                font=("Arial", 10, "bold"), height=12)
+            combo.place(
+                x=bbox[0], y=bbox[1], width=max(bbox[2], 70), height=bbox[3])
+            combo.set(str(actual))
+            combo_abierto["w"] = combo
+            combo.bind(
+                "<<ComboboxSelected>>",
+                lambda _e, i=iid: guardar_bulto_local(i))
+            combo.bind("<Escape>", lambda _e: cerrar_combo_local())
+            combo.bind("<Return>", lambda _e, i=iid: guardar_bulto_local(i))
+            try:
+                combo.focus_set()
+            except Exception:
+                pass
+
+        def click_tabla(evento):
+            try:
+                iid = tabla.identify_row(evento.y)
+                columa = tabla.identify_column(evento.x)
+            except Exception:
+                return
+            if iid and columa == col_bultos:
+                tabla.selection_set(iid)
+                tabla.after(50, lambda i=iid: abrir_combo_local(i))
+            else:
+                cerrar_combo_local()
+
+        def imprimir_chofer():
+            cerrar_combo_local()
+            sel = tabla.selection()
+            if not sel:
+                messagebox.showinfo(
+                    "PDF para chofer",
+                    "Selecciona un pedido de la unidad que deseas imprimir.",
+                    parent=win)
+                return
+            p = por_iid.get(sel[0]) or {}
+            idv = p.get("id_vehiculo")
+            if idv is None:
+                messagebox.showwarning(
+                    "PDF para chofer",
+                    "El pedido seleccionado no tiene una unidad asignada.",
+                    parent=win)
+                return
+            fecha = str(p.get("fecha_entrega") or "")[:10]
+            if not fecha:
+                messagebox.showwarning(
+                    "PDF para chofer",
+                    "El pedido seleccionado no tiene fecha de entrega.",
+                    parent=win)
+                return
+            try:
+                rutas_actuales = db.listar_rutas_activas_para_recorrido()
+                config_unidades = db.listar_unidades_config()
+            except Exception as e:
+                messagebox.showerror(
+                    "PDF para chofer", str(e), parent=win)
+                return
+            rutas_u = [
+                r for r in rutas_actuales
+                if str(r.get("fecha_entrega") or "")[:10] == fecha
+                and int(r.get("id_vehiculo") or 0) == int(idv)
+                and (r.get("paradas") or [])
+            ]
+            if not rutas_u:
+                messagebox.showwarning(
+                    "PDF para chofer",
+                    "La unidad seleccionada no tiene viajes activos con "
+                    "paradas para esa fecha.", parent=win)
+                return
+            info_u = next((
+                u for u in config_unidades
+                if int(u.get("id") or 0) == int(idv)
+            ), {})
+            placa = str(p.get("placa") or info_u.get("placa") or
+                        ("Vehículo %s" % idv))
+            conductor = str(info_u.get("conductor") or "")
+            tipo_unidad = str(info_u.get("tipo_unidad") or "")
+            if not messagebox.askyesno(
+                    "PDF para chofer",
+                    "Se generará la hoja de ruta del chofer para la unidad "
+                    "%s del %s.\n\nIncluye %d viaje(s) activo(s) y todos "
+                    "sus pedidos.\n\n¿Continuar?" % (
+                        placa, _fecha_visible(fecha), len(rutas_u)),
+                    parent=win):
+                return
+            from tkinter import filedialog
+            from pathlib import Path
+            sello = datetime.now().strftime("%H-%M-%S")
+            nombre = "Hoja_chofer_%s_%s_%s.pdf" % (
+                placa.replace(" ", "_"), fecha.replace("-", ""), sello)
+            carpeta = Path.home() / "Downloads"
+            directorio = str(carpeta) if carpeta.is_dir() else str(Path.home())
+            ruta = filedialog.asksaveasfilename(
+                parent=win, title="Guardar hoja de ruta del chofer",
+                initialdir=directorio, initialfile=nombre,
+                defaultextension=".pdf", filetypes=[("Archivo PDF", "*.pdf")])
+            if not ruta:
+                return
+            aviso_version = ""
+            try:
+                destino = Path(ruta)
+                if destino.exists():
+                    sufijo = datetime.now().strftime("%H-%M-%S")
+                    base = destino.with_suffix("")
+                    candidato = Path("%s_%s%s" % (
+                        base, sufijo, destino.suffix or ".pdf"))
+                    contador = 2
+                    while candidato.exists():
+                        candidato = Path("%s_%s_%d%s" % (
+                            base, sufijo, contador, destino.suffix or ".pdf"))
+                        contador += 1
+                    ruta = str(candidato)
+                    aviso_version = (
+                        "El archivo elegido ya existía. Se guardó esta versión "
+                        "nueva para que el visor no muestre la copia anterior:\n%s"
+                        % ruta)
+            except Exception:
+                aviso_version = ""
+            try:
+                import despacho_pdf_chofer as pdf_chofer
+                resultado = pdf_chofer.generar_pdf_chofer(
+                    ruta, fecha, idv, rutas_actuales,
+                    conductor=conductor, tipo_unidad=tipo_unidad)
+            except Exception as e:
+                messagebox.showerror(
+                    "PDF para chofer",
+                    "No se pudo generar el PDF:\n%s" % e, parent=win)
+                return
+            abrir = messagebox.askyesno(
+                "PDF para chofer guardado",
+                "Se generó la hoja del chofer para %s con %d viaje(s) y "
+                "%d pedido(s):\n\n%s\n\n%s\n\n¿Deseas abrirla ahora?" % (
+                    resultado.get("placa") or placa,
+                    resultado.get("viajes", 0), resultado.get("pedidos", 0),
+                    resultado.get("ruta", ruta), aviso_version),
+                parent=win)
+            if abrir:
+                try:
+                    import webbrowser
+                    webbrowser.open(
+                        Path(resultado["ruta"]).resolve().as_uri(), new=2)
+                except Exception:
+                    pass
+
+        tabla.bind("<Button-1>", click_tabla)
+        ent_buscar_local.bind("<KeyRelease>", lambda _e: pintar())
+        ent_buscar_local.bind("<Return>", lambda _e: pintar())
+        win.protocol("WM_DELETE_WINDOW", lambda: (cerrar_combo_local(), win.destroy()))
+        pintar()
+        pie = ctk.CTkFrame(win, fg_color="transparent")
+        pie.pack(fill="x", padx=16, pady=(0, 10))
+        ctk.CTkButton(
+            pie, text="🖨️ PDF para chofer", width=190, height=34,
+            font=("Arial", 11, "bold"), fg_color="#1f6f8b",
+            hover_color="#17576d", command=imprimir_chofer
+        ).pack(side="left")
+        ctk.CTkButton(pie, text="Cerrar", width=100, height=34,
+                      fg_color="#7f8c8d", hover_color="#5d6d7e",
+                      command=win.destroy).pack(side="right")
         try:
             win.focus_force()
         except Exception:
@@ -965,7 +3033,8 @@ class PlanificacionDespachoApp:
         ).pack(anchor="w", padx=16, pady=(14, 2))
         ctk.CTkLabel(
             win,
-            text="La clave se guarda en el llavero del sistema, no en el código. "
+            text="La clave se guarda en el llavero del sistema y en la "
+                 "configuración local como respaldo, no en el código. "
                  "Habilite Geocoding API, Routes API y Maps JavaScript API, "
                  "con restricciones y facturación controlada.",
             font=("Arial", 10), text_color="#6c757d",
@@ -981,7 +3050,8 @@ class PlanificacionDespachoApp:
             ok, fuente = google_maps.clave_configurada()
             if ok:
                 lbl_estado.configure(
-                    text="Clave configurada (" + (fuente or "llavero") + ").",
+                    text="Clave configurada (" + (fuente or "llavero") +
+                         "). No hace falta escribirla de nuevo.",
                     text_color="#1e7c2b")
             else:
                 lbl_estado.configure(
@@ -989,11 +3059,17 @@ class PlanificacionDespachoApp:
                     text_color="#c0392b")
 
         reflejar_estado()
-        ctk.CTkLabel(win, text="Nueva API Key:",
-                     font=("Arial", 10, "bold")).pack(anchor="w", padx=16, pady=(8, 2))
+        lbl_clave = ctk.CTkLabel(
+            win, text="API Key (escribe una nueva solo si deseas cambiarla):",
+            font=("Arial", 10, "bold"))
+        lbl_clave.pack(anchor="w", padx=16, pady=(8, 2))
         ent_clave = ctk.CTkEntry(win, width=620, show="•",
-                                 placeholder_text="Pegue aquí la clave de Google Maps")
+                                 placeholder_text="Déjala vacía si ya está guardada")
         ent_clave.pack(anchor="w", padx=16, pady=(0, 6))
+        if configurada:
+            # Si ya hay clave, no mostramos el campo hasta que se pida cambiarla.
+            lbl_clave.pack_forget()
+            ent_clave.pack_forget()
         lbl_prueba = ctk.CTkLabel(
             win, text="", font=("Arial", 10), text_color="#34495e",
             justify="left", wraplength=620
@@ -1003,8 +3079,16 @@ class PlanificacionDespachoApp:
         def guardar():
             clave = ent_clave.get().strip()
             if not clave:
-                messagebox.showwarning(
-                    "Falta la clave", "Pegue la API Key de Google Maps.", parent=win)
+                if google_maps.obtener_clave()[0]:
+                    messagebox.showinfo(
+                        "Clave ya guardada",
+                        "Ya hay una clave de Google Maps guardada. No hace falta "
+                        "guardarla de nuevo; puedes usar Probar.",
+                        parent=win)
+                else:
+                    messagebox.showwarning(
+                        "Falta la clave", "Pegue la API Key de Google Maps.",
+                        parent=win)
                 return
             try:
                 google_maps.guardar_clave(clave)
@@ -1012,7 +3096,7 @@ class PlanificacionDespachoApp:
                 reflejar_estado()
                 messagebox.showinfo(
                     "Clave guardada",
-                    "La clave quedó guardada en el llavero del sistema.",
+                    "La clave quedó guardada. No hace falta volver a escribirla.",
                     parent=win)
             except Exception as e:
                 messagebox.showerror("No se pudo guardar", str(e), parent=win)
@@ -1059,9 +3143,30 @@ class PlanificacionDespachoApp:
                 return
             google_maps.eliminar_clave()
             reflejar_estado()
+            try:
+                mostrar_clave()
+            except Exception:
+                pass
 
         pie = ctk.CTkFrame(win, fg_color="transparent")
         pie.pack(fill="x", padx=16, pady=(8, 12))
+
+        def mostrar_clave():
+            lbl_clave.pack(anchor="w", padx=16, pady=(8, 2), before=pie)
+            ent_clave.pack(anchor="w", padx=16, pady=(0, 6), before=pie)
+            btn_cambiar.pack_forget()
+            try:
+                ent_clave.focus_set()
+            except Exception:
+                pass
+
+        btn_cambiar = ctk.CTkButton(
+            pie, text="Cambiar API Key", width=140, height=30,
+            fg_color="#5d6d7e", hover_color="#4d5d6e",
+            command=mostrar_clave)
+        if configurada:
+            btn_cambiar.pack(side="left", padx=(6, 0))
+
         ctk.CTkButton(pie, text="💾 Guardar", width=110, height=30,
                       fg_color="#27ae60", hover_color="#1e8449",
                       command=guardar).pack(side="left")
@@ -1086,9 +3191,9 @@ class PlanificacionDespachoApp:
         if not clave:
             messagebox.showwarning(
                 "Google Maps no configurado",
-                "Primero cargue la API Key en «🗺 Google Maps».",
+                "Configure la API Key de Google Maps en Configuración "
+                "General del programa Flota, sección «Google Maps».",
                 parent=self.winfo_toplevel())
-            self._abrir_config_maps()
             return
         pendientes = db.listar_pedidos_para_geocodificar()
         puntos = [p for p in db.listar_puntos_partida()
@@ -1122,6 +3227,7 @@ class PlanificacionDespachoApp:
             estado["progreso"] = 0
             conteo = {"validada": 0, "revisar": 0,
                       "sin_resultado": 0, "error": 0}
+            corregidas = 0
             base_ok = 0
             for i, p in enumerate(pendientes, start=1):
                 try:
@@ -1129,11 +3235,16 @@ class PlanificacionDespachoApp:
                         p.get("direccion"), p.get("distrito"))
                     h = google_maps.hash_consulta(consulta)
                     res = db.obtener_cache_geocodificacion(h)
-                    if not res:
-                        res = google_maps.geocodificar(
+                    if (not res or (
+                            str(res.get("estado") or "") == "revisar"
+                            and res.get("version_correccion")
+                            != geoia.VERSION_CORRECCION)):
+                        res = geoia.geocodificar_con_correccion(
                             p.get("direccion"), p.get("distrito"), clave)
                         db.guardar_cache_geocodificacion(h, consulta, res)
                     db.guardar_geocodificacion_pedido(p["id"], res)
+                    if res.get("correccion_aplicada"):
+                        corregidas += 1
                     conteo[str(res.get("estado") or "error")] = (
                         conteo.get(str(res.get("estado") or "error"), 0) + 1)
                 except Exception:
@@ -1151,8 +3262,11 @@ class PlanificacionDespachoApp:
                         p.get("direccion"), p.get("distrito"))
                     h = google_maps.hash_consulta(consulta)
                     res = db.obtener_cache_geocodificacion(h)
-                    if not res:
-                        res = google_maps.geocodificar(
+                    if (not res or (
+                            str(res.get("estado") or "") == "revisar"
+                            and res.get("version_correccion")
+                            != geoia.VERSION_CORRECCION)):
+                        res = geoia.geocodificar_con_correccion(
                             p.get("direccion"), p.get("distrito"), clave)
                         db.guardar_cache_geocodificacion(h, consulta, res)
                     if res.get("estado") == "validada":
@@ -1162,6 +3276,7 @@ class PlanificacionDespachoApp:
                 except Exception:
                     estado["progreso"] = estado.get("progreso", 0) + 1
             estado["conteo"] = conteo
+            estado["corregidas"] = corregidas
             estado["base_ok"] = base_ok
             estado["base_total"] = len(puntos)
 
@@ -1181,6 +3296,13 @@ class PlanificacionDespachoApp:
                 self.btn_geocodificar.configure(state="normal")
             except Exception:
                 pass
+            # Los estados de ubicación cambiaron durante el proceso; recargar
+            # la tabla para que las filas en revisar se vean en rojo y el
+            # resumen muestre el conteo actualizado sin esperar a F5.
+            try:
+                self.cargar_datos()
+            except Exception:
+                pass
             if estado.get("error"):
                 self.lbl_estado.configure(
                     text="Error geocodificando: " + str(estado["error"]),
@@ -1194,9 +3316,11 @@ class PlanificacionDespachoApp:
             base_total = estado.get("base_total") or 0
             texto = (
                 "Validadas: %d\nPor revisar: %d\nSin resultado: %d\nErrores: %d\n"
+                "Correcciones automáticas aplicadas: %d\n"
                 "Punto de partida validado: %d de %d"
                 % (c.get("validada", 0), c.get("revisar", 0),
                    c.get("sin_resultado", 0), c.get("error", 0),
+                   estado.get("corregidas", 0),
                    base_ok, base_total))
             self.lbl_estado.configure(
                 text="Geocodificación terminada: %d validadas, %d por revisar."
@@ -1208,6 +3332,1104 @@ class PlanificacionDespachoApp:
 
         ejecutar_en_hilo(
             self.winfo_toplevel(), tarea, aplicar=aplicar, al_terminar=terminar)
+
+    def _abrir_recorrido_google_maps(self):
+        """Abre Google Maps con el recorrido planificado de la unidad elegida."""
+        existente = getattr(self, "_recorrido_win", None)
+        if existente is not None:
+            try:
+                if existente.winfo_exists():
+                    existente.deiconify()
+                    existente.lift()
+                    existente.focus_force()
+                    return
+            except Exception:
+                pass
+        try:
+            rutas_activas = db.listar_rutas_activas_para_recorrido()
+        except Exception as e:
+            messagebox.showerror(
+                "Recorrido en Google Maps", str(e),
+                parent=self.winfo_toplevel())
+            return
+        if not rutas_activas:
+            messagebox.showinfo(
+                "Recorrido en Google Maps",
+                "No hay rutas activas para mostrar.\n\n"
+                "Primero genera o aplica una asignación.",
+                parent=self.winfo_toplevel())
+            return
+        base = None
+        try:
+            for punto in db.listar_puntos_partida():
+                if punto.get("latitud") is None or punto.get("longitud") is None:
+                    continue
+                if base is None or punto.get("es_principal"):
+                    base = punto
+        except Exception:
+            base = None
+        if base is None:
+            messagebox.showwarning(
+                "Recorrido en Google Maps",
+                "No hay punto de partida con coordenadas configurado.",
+                parent=self.winfo_toplevel())
+            return
+        base_tramos = {
+            "nombre": str(base.get("nombre") or "Tienda"),
+            "latitud": base.get("latitud"),
+            "longitud": base.get("longitud"),
+        }
+        elementos = []
+        errores = []
+        for r in rutas_activas:
+            try:
+                tramos = recorrido_maps.dividir_tramos(
+                    base_tramos, r.get("paradas") or [], base_tramos)
+            except Exception as e:
+                errores.append("%s: %s" % (
+                    r.get("placa") or ("Vehículo %s" % r.get("id_vehiculo")),
+                    e))
+                continue
+            for t in tramos:
+                elementos.append({
+                    "ruta": r, "tramo": t,
+                    "url": recorrido_maps.url_google_maps(t),
+                })
+        if not elementos:
+            messagebox.showwarning(
+                "Recorrido en Google Maps",
+                "No se pudieron preparar rutas con coordenadas válidas."
+                + ("\n\n" + "\n".join(errores[:8]) if errores else ""),
+                parent=self.winfo_toplevel())
+            return
+
+        fechas_map = {}
+        unidades_map = {"Todas": None}
+        for r in rutas_activas:
+            fecha = str(r.get("fecha_entrega") or "")
+            if fecha:
+                try:
+                    etiqueta_fecha = _fecha_visible(
+                        datetime.strptime(fecha, "%Y-%m-%d").date())
+                except Exception:
+                    etiqueta_fecha = fecha
+                fechas_map[etiqueta_fecha] = fecha
+            etiqueta_unidad = str(
+                r.get("placa") or ("Vehículo %s" % r.get("id_vehiculo")))
+            unidades_map[etiqueta_unidad] = r.get("id_vehiculo")
+
+        win = ctk.CTkToplevel(self.winfo_toplevel())
+        self._recorrido_win = win
+        win.title("Recorrido planificado en Google Maps")
+        self._ajustar_ventana(win, 1240, 660, minimo_ancho=1020, minimo_alto=540)
+        try:
+            win.transient(self.winfo_toplevel())
+        except Exception:
+            pass
+
+        def cerrar():
+            self._recorrido_win = None
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", cerrar)
+        ctk.CTkLabel(
+            win, text="🗺 RECORRIDO PLANIFICADO EN GOOGLE MAPS",
+            font=("Arial", 17, "bold"), text_color="#6c3483"
+        ).pack(anchor="w", padx=16, pady=(12, 3))
+        ctk.CTkLabel(
+            win,
+            text="Elige la fecha y la unidad que desees. Cada fila es un tramo "
+                 "que se abrirá en Google Maps con la salida, las paradas en "
+                 "orden y el regreso a tienda. Google Maps admite hasta 9 "
+                 "puntos intermedios; si un viaje tiene más paradas, se divide "
+                 "automáticamente en tramos consecutivos. Haz clic en un "
+                 "encabezado para ordenar la tabla como desees.",
+            font=("Arial", 10), text_color="#4d5656", justify="left",
+            wraplength=1180
+        ).pack(anchor="w", padx=16, pady=(0, 8))
+
+        barra = ctk.CTkFrame(win, fg_color="transparent")
+        barra.pack(fill="x", padx=16, pady=(0, 6))
+        ctk.CTkLabel(barra, text="Fecha:", font=("Arial", 10, "bold")
+                     ).pack(side="left")
+        cmb_fecha = ctk.CTkOptionMenu(
+            barra, values=["Todas"] + list(fechas_map), width=130, height=30)
+        cmb_fecha.pack(side="left", padx=(6, 16))
+        cmb_fecha.set(list(fechas_map)[0] if len(fechas_map) == 1 else "Todas")
+        ctk.CTkLabel(barra, text="Unidad:", font=("Arial", 10, "bold")
+                     ).pack(side="left")
+        cmb_unidad = ctk.CTkOptionMenu(
+            barra, values=list(unidades_map), width=190, height=30)
+        cmb_unidad.pack(side="left", padx=(6, 16))
+        cmb_unidad.set("Todas")
+        lbl_conteo = ctk.CTkLabel(
+            barra, text="", font=("Arial", 10, "bold"), text_color="#6c3483")
+        lbl_conteo.pack(side="left")
+
+        marco = ctk.CTkFrame(win, fg_color="transparent")
+        marco.pack(fill="both", expand=True, padx=14, pady=(2, 4))
+        columnas = (
+            ("fecha", "Fecha", 85, "center"),
+            ("unidad", "Unidad", 100, "center"),
+            ("viaje", "Viaje", 75, "center"),
+            ("tramo", "Tramo", 55, "center"),
+            ("salida", "Salida", 55, "center"),
+            ("regreso", "Regreso", 60, "center"),
+            ("paradas", "Paradas", 62, "center"),
+            ("trayecto", "Trayecto", 390, "w"),
+            ("aviso", "Ubicación", 150, "w"),
+        )
+        tree = ttk.Treeview(
+            marco, columns=tuple(c[0] for c in columnas), show="headings",
+            height=12, selectmode="browse", style="Despacho.Treeview")
+        titulos_columnas = {c[0]: c[1] for c in columnas}
+        for clave, titulo, ancho, alineacion in columnas:
+            tree.heading(
+                clave, text=titulo,
+                command=lambda c=clave: ordenar_por(c))
+            tree.column(clave, width=ancho, anchor=alineacion, stretch=False)
+        sy = ttk.Scrollbar(marco, orient="vertical", command=tree.yview)
+        sx = ttk.Scrollbar(marco, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=sy.set, xscrollcommand=sx.set)
+        sx.pack(side="bottom", fill="x")
+        sy.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+
+        lbl_estado = ctk.CTkLabel(
+            win, text="", font=("Arial", 10), text_color="#4d5656",
+            justify="left", wraplength=1180, anchor="w")
+        lbl_estado.pack(fill="x", padx=16, pady=(2, 2))
+
+        orden_columna = None
+        orden_desc = False
+
+        def _clave_orden(el, columna):
+            r = el["ruta"]
+            t = el["tramo"]
+            if columna == "fecha":
+                return str(r.get("fecha_entrega") or "")
+            if columna == "unidad":
+                return str(r.get("placa") or "")
+            if columna == "viaje":
+                return (str(r.get("bloque") or ""), int(r.get("viaje_num") or 0))
+            if columna == "tramo":
+                return int(t.get("numero") or 0)
+            if columna == "salida" or columna == "regreso":
+                return str(r.get(columna) or "")
+            if columna == "paradas":
+                return int(t.get("paradas_nuevas") or 0)
+            if columna == "trayecto":
+                return str(t.get("resumen") or "").lower()
+            if columna == "aviso":
+                return sum(
+                    1 for p in (r.get("paradas") or [])
+                    if str(p.get("ubicacion_estado") or "").strip().lower()
+                    == "revisar")
+            return ""
+
+        def pintar():
+            tree.delete(*tree.get_children())
+            fecha_sel = cmb_fecha.get()
+            fecha_filtro = fechas_map.get(fecha_sel)
+            idv = unidades_map.get(cmb_unidad.get())
+            visibles = []
+            for indice, el in enumerate(elementos):
+                r = el["ruta"]
+                if fecha_sel != "Todas" and str(r.get("fecha_entrega") or "") != fecha_filtro:
+                    continue
+                if idv is not None and r.get("id_vehiculo") != idv:
+                    continue
+                bloque = str(r.get("bloque") or "").strip()
+                viaje = "V%s" % (r.get("viaje_num") or 1)
+                viaje = (bloque + " · " + viaje).strip(" ·")
+                revisar = sum(
+                    1 for p in (r.get("paradas") or [])
+                    if str(p.get("ubicacion_estado") or "").strip().lower()
+                    == "revisar")
+                aviso = ("⚠ %d por revisar" % revisar) if revisar else "OK"
+                visibles.append((indice, viaje, aviso))
+            if orden_columna:
+                visibles.sort(
+                    key=lambda item: _clave_orden(elementos[item[0]], orden_columna),
+                    reverse=orden_desc)
+            for indice, viaje, aviso in visibles:
+                r = elementos[indice]["ruta"]
+                t = elementos[indice]["tramo"]
+                tree.insert(
+                    "", "end", iid=str(indice),
+                    values=(
+                        _fecha_visible(r.get("fecha_entrega")),
+                        r.get("placa") or ("Vehículo %s" % r.get("id_vehiculo")),
+                        viaje,
+                        "%s/%s" % (t.get("numero"), t.get("total")),
+                        _hora_visible(r.get("salida")),
+                        _hora_visible(r.get("regreso")),
+                        str(t.get("paradas_nuevas") or "—"),
+                        t.get("resumen") or "",
+                        aviso,
+                    ))
+            filas = tree.get_children()
+            lbl_conteo.configure(text="%d tramo(s) para abrir" % len(filas))
+            if filas:
+                tree.selection_set(filas[0])
+                tree.focus(filas[0])
+
+        def ordenar_por(columna):
+            nonlocal orden_columna, orden_desc
+            if orden_columna == columna:
+                orden_desc = not orden_desc
+            else:
+                orden_columna = columna
+                orden_desc = False
+            for clave, titulo in titulos_columnas.items():
+                marca = ""
+                if clave == orden_columna:
+                    marca = " ▼" if orden_desc else " ▲"
+                tree.heading(clave, text=titulo + marca)
+            pintar()
+
+        def abrir():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo(
+                    "Recorrido en Google Maps",
+                    "Selecciona una fila de la lista.", parent=win)
+                return
+            el = elementos[int(sel[0])]
+            import webbrowser
+            try:
+                webbrowser.open(el["url"], new=2)
+                lbl_estado.configure(
+                    text="Se abrió el tramo %s/%s de %s en Google Maps." % (
+                        el["tramo"].get("numero"), el["tramo"].get("total"),
+                        el["ruta"].get("placa") or "la unidad"),
+                    text_color="#1e7c2b")
+            except Exception as e:
+                messagebox.showerror(
+                    "Recorrido en Google Maps",
+                    "No se pudo abrir el navegador:\n%s" % e, parent=win)
+
+        def recalcular_trafico():
+            if getattr(self, "_calculando_ruta", False):
+                messagebox.showwarning(
+                    "Operación en curso",
+                    "Espera a que termine el cálculo actual.", parent=win)
+                return
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo(
+                    "Recalcular ruta",
+                    "Selecciona una fila de la ruta que deseas recalcular.",
+                    parent=win)
+                return
+            el = elementos[int(sel[0])]
+            ruta = el["ruta"]
+            try:
+                id_ruta = int(ruta.get("id"))
+            except Exception:
+                messagebox.showerror(
+                    "Recalcular ruta", "La ruta seleccionada no es válida.",
+                    parent=win)
+                return
+            bloque = str(ruta.get("bloque") or "").strip()
+            viaje_txt = " · ".join(x for x in (
+                bloque, "V%s" % (ruta.get("viaje_num") or 1)) if x)
+            etiqueta = "%s · %s" % (
+                ruta.get("placa") or "Unidad", viaje_txt)
+            if not messagebox.askyesno(
+                    "Recalcular ruta con el tráfico actual",
+                    "¿Recalcular la ruta %s con el tráfico de este momento?\n\n"
+                    "Se mantiene la hora de salida programada (%s) y se "
+                    "reoptimiza el orden de las mismas paradas.\n\n"
+                    "Se mostrará la comparación antes de aplicar."
+                    % (etiqueta, _hora_visible(ruta.get("salida")) or "—"),
+                    parent=win):
+                return
+            self._calculando_ruta = True
+            lbl_estado.configure(
+                text="⏳ Consultando Google Routes API con el tráfico actual...",
+                text_color="#1f538d")
+
+            def tarea(estado):
+                estado["res"] = recalcular_ruta.recalcular_ruta_por_trafico(
+                    id_ruta, usuario=self.usuario_activo)
+
+            def terminar(estado):
+                self._calculando_ruta = False
+                try:
+                    if not win.winfo_exists():
+                        return
+                except Exception:
+                    return
+                if estado.get("error"):
+                    messagebox.showerror(
+                        "No se pudo recalcular la ruta",
+                        str(estado["error"]), parent=win)
+                    return
+                mostrar_comparacion(estado.get("res") or {})
+
+            ejecutar_en_hilo(win, tarea, al_terminar=terminar)
+
+        def mostrar_comparacion(resultado):
+            antes = resultado.get("antes") or {}
+            despues = resultado.get("despues") or {}
+            bloque = str(antes.get("bloque") or "").strip()
+            viaje_txt = " · ".join(x for x in (
+                bloque, "V%s" % (antes.get("viaje_num") or 1)) if x)
+            etiqueta = "%s · %s" % (antes.get("placa") or "Unidad", viaje_txt)
+            if antes == despues:
+                messagebox.showinfo(
+                    "Recalcular ruta",
+                    "La ruta %s ya está en el mejor orden con el tráfico "
+                    "de este momento; no hay cambios para aplicar." % etiqueta,
+                    parent=win)
+                return
+            lineas = [
+                "Ruta: %s" % etiqueta,
+                "",
+                "ANTES",
+                "Regreso: %s   ·   Duración: %d min   ·   Carga: %d min"
+                % (antes.get("regreso") or "—",
+                   int(antes.get("duracion_min") or 0),
+                   int(antes.get("carga_min") or 0)),
+                "Distancia: %.2f km" % float(antes.get("distancia_km") or 0),
+                "Orden: " + " → ".join(antes.get("orden") or []),
+                "",
+                "CON EL TRÁFICO ACTUAL",
+                "Regreso: %s   ·   Duración: %d min   ·   Carga: %d min"
+                % (despues.get("regreso") or "—",
+                   int(despues.get("duracion_min") or 0),
+                   int(despues.get("carga_min") or 0)),
+                "Distancia: %.2f km" % float(despues.get("distancia_km") or 0),
+                "Nuevo orden: " + " → ".join(despues.get("orden") or []),
+            ]
+            carga = int(despues.get("carga_min") or 0)
+            if carga > 120:
+                lineas.append("")
+                lineas.append(
+                    "AVISO: la nueva ruta supera el objetivo de 120 min "
+                    "con carga%s." %
+                    (" y el máximo de 150 min" if carga > 150 else ""))
+            lineas.extend(["", "¿Aplicar la ruta recalculada?",
+                           "Se mantiene la hora de salida programada."])
+            if not messagebox.askyesno(
+                    "Aplicar ruta recalculada", "\n".join(lineas), parent=win):
+                return
+            try:
+                recalcular_ruta.aplicar_recalculo(
+                    resultado.get("id_ruta"), resultado.get("plan"),
+                    usuario=self.usuario_activo)
+            except Exception as e:
+                messagebox.showerror(
+                    "No se pudo aplicar la ruta recalculada", str(e),
+                    parent=win)
+                return
+            self.cargar_datos()
+            try:
+                registrar_auditoria(
+                    self.usuario_activo, "Planificación de Despacho",
+                    "Recalculó con tráfico actual la ruta %s: %s → %s"
+                    % (etiqueta, antes.get("regreso") or "—",
+                       despues.get("regreso") or "—"))
+            except Exception:
+                pass
+            messagebox.showinfo(
+                "Ruta recalculada",
+                "La ruta %s fue actualizada. La APP la recibirá en el "
+                "siguiente refresco." % etiqueta, parent=win)
+            self._recorrido_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            self._abrir_recorrido_google_maps()
+
+        cmb_fecha.configure(command=lambda _v=None: pintar())
+        cmb_unidad.configure(command=lambda _v=None: pintar())
+        tree.bind("<Double-1>", lambda _e: abrir())
+
+        pie = ctk.CTkFrame(win, fg_color="transparent")
+        pie.pack(fill="x", padx=16, pady=(4, 12))
+        ctk.CTkButton(
+            pie, text="🌐 Abrir en Google Maps", width=210, height=34,
+            font=("Arial", 11, "bold"), fg_color="#1a73e8",
+            hover_color="#1558b0", command=abrir
+        ).pack(side="left")
+        ctk.CTkButton(
+            pie, text="🔄 Recalcular ruta", width=190, height=34,
+            font=("Arial", 11, "bold"), fg_color="#b9770e",
+            hover_color="#935e0b", command=recalcular_trafico
+        ).pack(side="left", padx=(8, 0))
+        ctk.CTkButton(
+            pie, text="Cerrar", width=95, height=34,
+            fg_color="#7f8c8d", hover_color="#5d6d7e",
+            command=cerrar
+        ).pack(side="right")
+        if errores:
+            lbl_estado.configure(
+                text="No se pudieron incluir algunas rutas: " + "; ".join(errores[:4]))
+        pintar()
+        try:
+            win.lift()
+            win.focus_force()
+        except Exception:
+            pass
+
+    def _abrir_pdf_pedidos(self):
+        """Genera el PDF de preparación para el departamento de Pedidos."""
+        try:
+            rutas = db.listar_rutas_activas_para_recorrido()
+        except Exception as e:
+            messagebox.showerror(
+                "PDF de Pedidos", str(e), parent=self.winfo_toplevel())
+            return
+        if not rutas:
+            messagebox.showinfo(
+                "PDF de Pedidos",
+                "No hay rutas activas para generar el PDF.\n\n"
+                "Primero genera o aplica una asignación.",
+                parent=self.winfo_toplevel())
+            return
+        fechas_map = {}
+        for r in rutas:
+            fecha = str(r.get("fecha_entrega") or "")[:10]
+            if not fecha:
+                continue
+            try:
+                etiqueta = datetime.strptime(fecha, "%Y-%m-%d").strftime("%d/%m/%Y")
+            except Exception:
+                etiqueta = fecha
+            fechas_map[etiqueta] = fecha
+        if not fechas_map:
+            messagebox.showinfo(
+                "PDF de Pedidos", "Las rutas activas no tienen fecha.",
+                parent=self.winfo_toplevel())
+            return
+
+        win = ctk.CTkToplevel(self.winfo_toplevel())
+        win.title("PDF para el departamento de Pedidos")
+        self._ajustar_ventana(win, 700, 380, minimo_ancho=620, minimo_alto=340)
+        try:
+            win.transient(self.winfo_toplevel())
+            win.grab_set()
+        except Exception:
+            pass
+        ctk.CTkLabel(
+            win, text="📄 PDF PARA EL DEPARTAMENTO DE PEDIDOS",
+            font=("Arial", 16, "bold"), text_color="#117a65"
+        ).pack(anchor="w", padx=16, pady=(14, 4))
+        ctk.CTkLabel(
+            win,
+            text="Genera un PDF por fecha, ordenado por hora de salida. Incluye un "
+                 "resumen de viajes y una hoja por unidad/viaje con la hora límite "
+                 "de preparación, los pedidos en el orden de entrega, sus productos "
+                 "y cantidades.",
+            font=("Arial", 10), text_color="#4d5656", justify="left",
+            wraplength=660
+        ).pack(anchor="w", padx=16, pady=(0, 12))
+        barra = ctk.CTkFrame(win, fg_color="transparent")
+        barra.pack(fill="x", padx=16, pady=(0, 6))
+        ctk.CTkLabel(barra, text="Fecha:", font=("Arial", 11, "bold")
+                     ).pack(side="left")
+        cmb_fecha = ctk.CTkOptionMenu(
+            barra, values=list(fechas_map), width=150, height=32)
+        cmb_fecha.pack(side="left", padx=(8, 0))
+        cmb_fecha.set(list(fechas_map)[0])
+        lbl_info = ctk.CTkLabel(
+            win, text="", font=("Arial", 10, "bold"), text_color="#117a65",
+            justify="left", wraplength=660, anchor="w")
+        lbl_info.pack(fill="x", padx=16, pady=(6, 8))
+
+        def filtrar():
+            fecha_iso = fechas_map.get(cmb_fecha.get(), "")
+            return [
+                r for r in rutas
+                if str(r.get("fecha_entrega") or "")[:10] == fecha_iso
+            ]
+
+        def actualizar_info():
+            rr = filtrar()
+            pedidos = sum(len(r.get("paradas") or []) for r in rr)
+            productos = sum(
+                len(p.get("detalles") or [])
+                for r in rr for p in (r.get("paradas") or []))
+            unidades = 0.0
+            for r in rr:
+                for p in r.get("paradas") or []:
+                    for d in p.get("detalles") or []:
+                        try:
+                            unidades += float(d.get("cantidad") or 0)
+                        except Exception:
+                            pass
+            lbl_info.configure(
+                text="%d viaje(s) · %d pedido(s) · %d producto(s) · %s unidad(es).\n"
+                     "La hora límite de preparación será la hora de salida de cada unidad."
+                     % (len(rr), pedidos, productos, ("%g" % unidades)))
+
+        def cerrar():
+            try:
+                win.grab_release()
+            except Exception:
+                pass
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+
+        def guardar_pdf():
+            fecha_iso = fechas_map.get(cmb_fecha.get(), "")
+            try:
+                datos_frescos = db.listar_rutas_activas_para_recorrido()
+            except Exception as e:
+                messagebox.showerror(
+                    "PDF de Pedidos", "No se pudieron leer las rutas actuales:\n%s" % e,
+                    parent=win)
+                return
+            rr = [
+                r for r in datos_frescos
+                if str(r.get("fecha_entrega") or "")[:10] == fecha_iso
+            ]
+            if not rr:
+                messagebox.showinfo(
+                    "PDF de Pedidos", "No hay rutas para la fecha seleccionada.",
+                    parent=win)
+                return
+            from tkinter import filedialog
+            from pathlib import Path
+            etiqueta = cmb_fecha.get()
+            sello = datetime.now().strftime("%H-%M-%S")
+            nombre = "Preparacion_pedidos_%s_%s.pdf" % (
+                etiqueta.replace("/", "-"), sello)
+            carpeta = Path.home() / "Downloads"
+            directorio = str(carpeta) if carpeta.is_dir() else str(Path.home())
+            ruta = filedialog.asksaveasfilename(
+                parent=win, title="Guardar PDF para el departamento de Pedidos",
+                initialdir=directorio, initialfile=nombre,
+                defaultextension=".pdf", filetypes=[("Archivo PDF", "*.pdf")])
+            if not ruta:
+                return
+            ruta_original = ruta
+            try:
+                destino = Path(ruta)
+                if destino.exists():
+                    sufijo = datetime.now().strftime("%H-%M-%S")
+                    base = destino.with_suffix("")
+                    candidato = Path("%s_%s%s" % (base, sufijo, destino.suffix or ".pdf"))
+                    contador = 2
+                    while candidato.exists():
+                        candidato = Path("%s_%s_%d%s" % (
+                            base, sufijo, contador, destino.suffix or ".pdf"))
+                        contador += 1
+                    ruta = str(candidato)
+                    aviso_version = (
+                        "El archivo elegido ya existía. Para que el visor no "
+                        "muestre la copia anterior, esta versión se guardó como:\n%s"
+                        % ruta)
+                else:
+                    aviso_version = ""
+            except Exception:
+                ruta = ruta_original
+                aviso_version = ""
+            try:
+                import despacho_pdf_pedidos as pdf_pedidos
+                resultado = pdf_pedidos.generar_pdf_pedidos(
+                    ruta, fecha_iso, rr)
+            except Exception as e:
+                messagebox.showerror(
+                    "PDF de Pedidos",
+                    "No se pudo generar el PDF:\n%s" % e, parent=win)
+                return
+            abrir = messagebox.askyesno(
+                "PDF guardado",
+                "Se generó el PDF con %d viaje(s) y %d pedido(s):\n\n%s\n\n"
+                "%s\n\n¿Deseas abrirlo ahora?" % (
+                    resultado.get("rutas", 0), resultado.get("pedidos", 0),
+                    resultado.get("ruta", ruta), aviso_version),
+                parent=win)
+            if abrir:
+                try:
+                    import webbrowser
+                    webbrowser.open(
+                        Path(resultado["ruta"]).resolve().as_uri(), new=2)
+                except Exception:
+                    pass
+            cerrar()
+
+        cmb_fecha.configure(command=lambda _v=None: actualizar_info())
+        pie = ctk.CTkFrame(win, fg_color="transparent")
+        pie.pack(fill="x", padx=16, pady=(8, 12))
+        ctk.CTkButton(
+            pie, text="📄 Guardar PDF", width=170, height=34,
+            font=("Arial", 11, "bold"), fg_color="#117a65",
+            hover_color="#0e5f50", command=guardar_pdf
+        ).pack(side="left")
+        ctk.CTkButton(
+            pie, text="Cerrar", width=95, height=34,
+            fg_color="#7f8c8d", hover_color="#5d6d7e",
+            command=cerrar
+        ).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", cerrar)
+        actualizar_info()
+        try:
+            win.focus_force()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # Planificación de rutas con Google Routes API (tiempo con tráfico)
+    # ------------------------------------------------------------------
+    def _cerrar_planificador_rutas(self):
+        if self._calculando_ruta:
+            try:
+                if not messagebox.askyesno(
+                        "Cálculo en curso",
+                        "Se está calculando una ruta. ¿Cerrar la ventana de todos modos?",
+                        parent=self._ruta_win or self.winfo_toplevel()):
+                    return
+            except Exception:
+                return
+            self._calculando_ruta = False
+        win = self._ruta_win
+        self._ruta_win = None
+        self._ruta_resultados = None
+        self._ruta_btn_calcular = None
+        self._ruta_lbl_estado = None
+        try:
+            if win is not None and win.winfo_exists():
+                win.destroy()
+        except Exception:
+            pass
+
+    def _abrir_planificador_rutas(self):
+        """Ventana para ordenar las paradas de cada móvil y fecha."""
+        if self._ruta_win is not None:
+            try:
+                if self._ruta_win.winfo_exists():
+                    self._ruta_win.deiconify()
+                    self._ruta_win.lift()
+                    self._ruta_win.focus_force()
+                    return
+            except Exception:
+                pass
+        clave, _origen = google_maps.obtener_clave()
+        if not clave:
+            messagebox.showwarning(
+                "Google Maps no configurado",
+                "Configure la API Key de Google Maps en Configuración "
+                "General del programa Flota, sección «Google Maps».",
+                parent=self.winfo_toplevel())
+            return
+        pedidos = db.listar_pedidos_para_ruta()
+        if not pedidos:
+            messagebox.showinfo(
+                "Planificar rutas",
+                "No hay pedidos pendientes asignados a móviles. "
+                "Asigne primero los pedidos a una unidad.",
+                parent=self.winfo_toplevel())
+            return
+
+        def iso_fecha(valor):
+            try:
+                return valor.isoformat()[:10]
+            except Exception:
+                return str(valor or "")[:10]
+
+        fechas = sorted({iso_fecha(p.get("fecha_entrega")) for p in pedidos
+                         if p.get("fecha_entrega")})
+        unidades = sorted({str(p.get("placa") or "") for p in pedidos
+                           if p.get("placa")})
+        if not fechas or not unidades:
+            messagebox.showinfo(
+                "Planificar rutas",
+                "No hay pedidos con fecha y móvil para planificar.",
+                parent=self.winfo_toplevel())
+            return
+        etiqueta_fecha = {}
+        for f in fechas:
+            try:
+                etiqueta_fecha[f] = _fecha_visible(datetime.strptime(f, "%Y-%m-%d").date())
+            except Exception:
+                etiqueta_fecha[f] = f
+
+        win = ctk.CTkToplevel(self.winfo_toplevel())
+        self._ruta_win = win
+        win.title("Planificación de rutas con tráfico")
+        self._ajustar_ventana(win, 1280, 760, minimo_ancho=1040, minimo_alto=620)
+        try:
+            win.transient(self.winfo_toplevel())
+        except Exception:
+            pass
+        win.protocol("WM_DELETE_WINDOW", self._cerrar_planificador_rutas)
+
+        ctk.CTkLabel(
+            win, text="🗺 PLANIFICACIÓN DE RUTAS CON TRÁFICO",
+            font=("Arial", 17, "bold"), text_color="#d35400"
+        ).pack(anchor="w", padx=16, pady=(12, 2))
+        ctk.CTkLabel(
+            win,
+            text="Routes API calcula los tiempos de viaje. La salida se calcula "
+                 "hacia atrás para ubicar las entregas dentro de la jornada "
+                 "flexible. Las horas del archivo son solo referencia, no una "
+                 "obligación. Para llegar a la primera entrega, el móvil puede "
+                 "salir antes del inicio de la jornada. "
+                 "Cada viaje dura como máximo 2 horas desde la salida hasta "
+                 "terminar la última entrega; si hace falta, el móvil regresa "
+                 "a la tienda a cargar y sale en otro viaje.",
+            font=("Arial", 10), text_color="#4d5656", justify="left",
+            wraplength=1200
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        filtros = ctk.CTkFrame(win, fg_color="transparent")
+        filtros.pack(fill="x", padx=16, pady=(0, 6))
+        ctk.CTkLabel(filtros, text="Fecha:", font=("Arial", 10, "bold")
+                     ).pack(side="left")
+        cmb_fecha = ctk.CTkOptionMenu(
+            filtros, values=[etiqueta_fecha[f] for f in fechas],
+            width=125, height=30)
+        hoy_iso = datetime.now().date().isoformat()
+        fecha_inicial = hoy_iso if hoy_iso in fechas else fechas[0]
+        cmb_fecha.set(etiqueta_fecha[fecha_inicial])
+        cmb_fecha.pack(side="left", padx=(6, 16))
+        ctk.CTkLabel(filtros, text="Móvil:", font=("Arial", 10, "bold")
+                     ).pack(side="left")
+        cmb_unidad = ctk.CTkOptionMenu(
+            filtros, values=["Todos"] + unidades, width=145, height=30)
+        cmb_unidad.set("Todos")
+        cmb_unidad.pack(side="left", padx=(6, 16))
+        ctk.CTkLabel(filtros, text="Jornada flexible:", font=("Arial", 10, "bold")
+                     ).pack(side="left")
+        cmb_jornada = ctk.CTkOptionMenu(
+            filtros, values=["08:00 a 20:00", "07:00 a 21:00",
+                             "06:00 a 22:00", "00:00 a 23:59"],
+            width=132, height=30)
+        cmb_jornada.set("08:00 a 20:00")
+        cmb_jornada.pack(side="left", padx=(6, 10))
+        ctk.CTkLabel(filtros, text="Servicio:",
+                     font=("Arial", 10)).pack(side="left")
+        cmb_serv = ctk.CTkOptionMenu(
+            filtros, values=["5", "10", "15"], width=68, height=30)
+        cmb_serv.set("5")
+        cmb_serv.pack(side="left", padx=(6, 4))
+        ctk.CTkLabel(filtros, text="min por parada",
+                     font=("Arial", 10)).pack(side="left")
+        btn_calc = ctk.CTkButton(
+            filtros, text="🧭 Calcular rutas", width=150, height=32,
+            font=("Arial", 10, "bold"), fg_color="#d35400",
+            hover_color="#a04000")
+        btn_calc.pack(side="right")
+        self._ruta_btn_calcular = btn_calc
+
+        self._ruta_lbl_estado = ctk.CTkLabel(
+            win, text="", font=("Arial", 10, "bold"), text_color="#1f538d"
+        )
+        self._ruta_lbl_estado.pack(anchor="w", padx=16, pady=(2, 6))
+        self._ruta_resultados = ctk.CTkScrollableFrame(
+            win, fg_color="#eef2f5", corner_radius=8)
+        self._ruta_resultados.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+
+        pie = ctk.CTkFrame(win, fg_color="transparent")
+        pie.pack(fill="x", padx=16, pady=(0, 10))
+        ctk.CTkLabel(
+            pie,
+            text="Hora ref. = hora del archivo, solo referencia en jornada flexible · "
+                 "Llega = ETA de Routes API · Entrega = inicio de descarga. "
+                 "La ruta es una propuesta; no guarda ni modifica pedidos.",
+            font=("Arial", 9, "italic"), text_color="#6c757d"
+        ).pack(side="left")
+        ctk.CTkButton(
+            pie, text="Cerrar", width=95, height=28,
+            fg_color="#7f8c8d", hover_color="#5d6d7e",
+            command=self._cerrar_planificador_rutas
+        ).pack(side="right")
+
+        self._ruta_datos_pedidos = pedidos
+
+        def pintar_ayuda():
+            cont = self._ruta_resultados
+            if cont is None:
+                return
+            for w in cont.winfo_children():
+                w.destroy()
+            ctk.CTkLabel(
+                cont,
+                text="Seleccione la fecha y el móvil y pulse «🧭 Calcular rutas».\n\n"
+                     "· La ruta empieza y termina en la tienda central.\n"
+                     "· Solo se incluyen pedidos asignados y todavía no entregados.\n"
+                     "· Las ubicaciones marcadas «revisar» se incluyen, pero se avisan.\n"
+                     "· Se consume cuota de Routes API por la matriz de tiempos.",
+                font=("Arial", 11), justify="left", text_color="#34495e"
+            ).pack(anchor="w", padx=18, pady=18)
+
+        def calcular():
+            if self._calculando_ruta:
+                return
+            etiqueta = cmb_fecha.get()
+            fecha_iso = next((f for f in fechas if etiqueta_fecha[f] == etiqueta), "")
+            if not fecha_iso:
+                messagebox.showwarning("Fecha", "Seleccione una fecha válida.", parent=win)
+                return
+            placa_sel = cmb_unidad.get()
+            sel = [p for p in self._ruta_datos_pedidos
+                   if iso_fecha(p.get("fecha_entrega")) == fecha_iso
+                   and (placa_sel == "Todos" or p.get("placa") == placa_sel)]
+            if not sel:
+                messagebox.showinfo(
+                    "Sin pedidos",
+                    "No hay pedidos pendientes asignados para esa fecha y móvil.",
+                    parent=win)
+                return
+            grupos_dict = {}
+            for p in sel:
+                grupos_dict.setdefault(str(p.get("placa") or ""), []).append(p)
+            grupos = []
+            try:
+                fecha_obj = datetime.strptime(fecha_iso, "%Y-%m-%d").date()
+            except Exception:
+                fecha_obj = None
+            for placa, lista in sorted(grupos_dict.items()):
+                grupos.append({
+                    "placa": placa, "paradas": lista, "fecha": fecha_obj,
+                    "departure_time": rutas.hora_para_trafico(fecha_obj, lista)
+                    if fecha_obj else None,
+                })
+            base = None
+            for punto in db.listar_puntos_partida():
+                if punto.get("latitud") is None or punto.get("longitud") is None:
+                    continue
+                if base is None or punto.get("es_principal"):
+                    base = punto
+            if base is None:
+                messagebox.showwarning(
+                    "Punto de partida",
+                    "No hay un punto de partida con coordenadas. "
+                    "Configúrelo en «Unidades de despacho».",
+                    parent=win)
+                return
+            serv = int(cmb_serv.get())
+            try:
+                ji, jf = [x.strip() for x in cmb_jornada.get().split(" a ", 1)]
+            except Exception:
+                messagebox.showwarning("Jornada", "Seleccione una jornada válida.",
+                                       parent=win)
+                return
+            elementos = sum((len(g["paradas"]) + 1) ** 2 for g in grupos)
+            texto = (
+                "Se consultará Google Routes API para %d ruta(s) y %d parada(s).\n"
+                "Matriz aproximada: %d elementos.\n\n"
+                "Puede consumir cuota o facturación de Google Maps."
+                % (len(grupos), len(sel), elementos))
+            if fecha_obj is not None and fecha_obj < datetime.now().date():
+                texto += (
+                    "\n\n⚠ La fecha ya pasó: Routes API usará el tráfico actual "
+                    "como referencia, no el tráfico de esa fecha.")
+            if not messagebox.askyesno(
+                    "Calcular rutas con Routes API", texto, parent=win):
+                return
+
+            self._calculando_ruta = True
+            try:
+                btn_calc.configure(state="disabled")
+            except Exception:
+                pass
+            self._ruta_lbl_estado.configure(
+                text="⏳ Calculando ruta(s) con Routes API...",
+                text_color="#1f538d")
+            for w in self._ruta_resultados.winfo_children():
+                w.destroy()
+            ctk.CTkLabel(
+                self._ruta_resultados,
+                text="Consultando tiempos con tráfico y optimizando la secuencia...",
+                font=("Arial", 11), text_color="#1f538d"
+            ).pack(anchor="w", padx=18, pady=18)
+
+            def tarea(estado):
+                resultados = []
+                for i, g in enumerate(grupos):
+                    estado["actual"] = g["placa"]
+                    estado["progreso"] = i + 1
+                    estado["total"] = len(grupos)
+                    try:
+                        jornada = rutas.planificar_jornada(
+                            base, g["paradas"], fecha=g["fecha"],
+                            servicio_min=serv, jornada_inicio=ji,
+                            jornada_fin=jf,
+                            departure_time=g.get("departure_time"))
+                        for viaje in jornada.get("viajes") or []:
+                            viaje["placa"] = g["placa"]
+                            viaje["trafico_previsto"] = bool(g.get("departure_time"))
+                            viaje["servicio"] = serv
+                            resultados.append({"ok": True, "resultado": viaje,
+                                               "placa": g["placa"]})
+                    except Exception as e:
+                        resultados.append({
+                            "ok": False, "placa": g["placa"],
+                            "error": str(e), "fecha": g["fecha"]})
+                estado["resultados"] = resultados
+
+            def aplicar(estado):
+                try:
+                    self._ruta_lbl_estado.configure(
+                        text="⏳ Calculando ruta %d de %d: %s..." % (
+                            estado.get("progreso") or 0,
+                            estado.get("total") or len(grupos),
+                            estado.get("actual") or ""),
+                        text_color="#1f538d")
+                except Exception:
+                    pass
+
+            def terminar(estado):
+                self._calculando_ruta = False
+                try:
+                    if win.winfo_exists():
+                        btn_calc.configure(state="normal")
+                except Exception:
+                    pass
+                if not win.winfo_exists():
+                    return
+                if estado.get("error"):
+                    self._ruta_lbl_estado.configure(
+                        text="Error calculando rutas: " + str(estado["error"]),
+                        text_color="#c0392b")
+                    messagebox.showerror(
+                        "Error de rutas", str(estado["error"]), parent=win)
+                    return
+                resultados = estado.get("resultados") or []
+                self._pintar_resultados_rutas(resultados, win)
+
+            ejecutar_en_hilo(win, tarea, aplicar=aplicar, al_terminar=terminar)
+
+        btn_calc.configure(command=calcular)
+        pintar_ayuda()
+        try:
+            win.lift()
+            win.focus_force()
+        except Exception:
+            pass
+
+    def _pintar_resultados_rutas(self, resultados, win):
+        """Dibuja las tarjetas de rutas devueltas por el hilo de cálculo."""
+        cont = self._ruta_resultados
+        if cont is None or not win.winfo_exists():
+            return
+        for w in cont.winfo_children():
+            w.destroy()
+        if not resultados:
+            ctk.CTkLabel(cont, text="No se obtuvieron resultados.",
+                         font=("Arial", 11), text_color="#c0392b"
+                         ).pack(anchor="w", padx=18, pady=18)
+            return
+        exitos = sum(1 for x in resultados if x.get("ok"))
+        moviles = sorted({str(x.get("placa") or "") for x in resultados
+                          if x.get("ok")})
+        self._ruta_lbl_estado.configure(
+            text="Cálculo terminado: %d viaje(s) en %d móvil(es), %d resultado(s)."
+                 % (exitos, len(moviles), len(resultados)),
+            text_color="#1e7c2b" if exitos == len(resultados) else "#a04000")
+
+        for item in resultados:
+            if not item.get("ok"):
+                card = ctk.CTkFrame(cont, fg_color="#fff4f0", corner_radius=8)
+                card.pack(fill="x", padx=6, pady=(4, 8))
+                ctk.CTkLabel(
+                    card, text="❌ %s — no se pudo calcular la ruta" %
+                               (item.get("placa") or ""),
+                    font=("Arial", 13, "bold"), text_color="#c0392b"
+                ).pack(anchor="w", padx=14, pady=(12, 3))
+                ctk.CTkLabel(
+                    card, text=str(item.get("error") or "Error desconocido"),
+                    font=("Arial", 10), justify="left", wraplength=1120,
+                    text_color="#7b241c"
+                ).pack(anchor="w", padx=14, pady=(0, 12))
+                continue
+
+            r = item.get("resultado") or {}
+            card = ctk.CTkFrame(cont, fg_color="#ffffff", corner_radius=8)
+            card.pack(fill="x", padx=6, pady=(4, 10))
+            encabezado = ctk.CTkFrame(card, fg_color="transparent")
+            encabezado.pack(fill="x", padx=14, pady=(10, 0))
+            ctk.CTkLabel(
+                encabezado,
+                text="🚚 %s · Viaje %s/%s · %s · %d paradas" % (
+                    r.get("placa") or "", r.get("viaje_num") or 1,
+                    r.get("total_viajes") or 1, _fecha_visible(r.get("fecha")),
+                    len(r.get("paradas") or [])),
+                font=("Arial", 14, "bold"), text_color="#1f538d"
+            ).pack(side="left")
+            ctk.CTkLabel(
+                encabezado,
+                text="Salida recomendada: %s  →  Regreso aprox.: %s" % (
+                    r.get("salida") or "", r.get("regreso") or ""),
+                font=("Arial", 12, "bold"), text_color="#d35400"
+            ).pack(side="right")
+
+            resumen = (
+                "Tiempo con carga: %s min (máx. %s min)  ·  "
+                "Duración con regreso: %d min  ·  Distancia: %.1f km  ·  "
+                "Tráfico: %s  ·  Jornada: %s a %s  ·  Servicio: %s min"
+                % (r.get("carga_min", 0),
+                   r.get("limite_carga_min") or 120,
+                   int(r.get("duracion_min") or 0),
+                   float(r.get("distancia_km") or 0),
+                   "previsto con Routes API" if r.get("trafico_previsto")
+                   else "actual de referencia",
+                   r.get("jornada_inicio") or "08:00",
+                   r.get("jornada_fin") or "20:00",
+                   r.get("servicio")))
+            ctk.CTkLabel(
+                card, text=resumen, font=("Arial", 10),
+                text_color="#4d5656", justify="left", wraplength=1150
+            ).pack(anchor="w", padx=14, pady=(3, 2))
+            if (r.get("revisar") or 0) > 0:
+                ctk.CTkLabel(
+                    card,
+                    text="⚠ %d dirección(es) marcada(s) «revisar»: los tiempos "
+                         "de esas paradas son referenciales. Corríjalas antes de salir."
+                         % int(r.get("revisar") or 0),
+                    font=("Arial", 10, "bold"), text_color="#9a6700"
+                ).pack(anchor="w", padx=14, pady=(0, 3))
+
+            contenedor = tk.Frame(card, background="#ffffff")
+            contenedor.pack(fill="x", padx=12, pady=(3, 10))
+            columnas = ("n", "pedido", "cliente", "distrito", "cita",
+                        "llega", "entrega", "viaje", "espera", "geo")
+            encabezados = ("#", "Pedido", "Cliente", "Distrito", "Hora ref.",
+                           "Llega", "Entrega", "Viaje", "Espera", "Ubicación")
+            anchos = (36, 100, 220, 125, 72, 58, 68, 58, 58, 80)
+            tree = ttk.Treeview(contenedor, columns=columnas, show="headings",
+                                height=min(len(r.get("paradas") or []), 14),
+                                style="Despacho.Treeview")
+            for col, titulo, ancho in zip(columnas, encabezados, anchos):
+                tree.heading(col, text=titulo)
+                tree.column(col, width=ancho, anchor="w",
+                            stretch=(col in ("cliente", "distrito")))
+            tree.tag_configure("revisar", background="#fff3cd", foreground="#7a4b00")
+            sb = ttk.Scrollbar(contenedor, orient="vertical", command=tree.yview)
+            tree.configure(yscrollcommand=sb.set)
+            tree.pack(side="left", fill="x", expand=True)
+            sb.pack(side="right", fill="y")
+            for x in r.get("paradas") or []:
+                tree.insert("", tk.END, values=(
+                    x.get("orden"), x.get("numero_pedido"),
+                    str(x.get("cliente_nombre") or "")[:32],
+                    str(x.get("distrito") or "")[:20], x.get("hora_cita"),
+                    x.get("llegada"), x.get("inicio_entrega"),
+                    "%s min" % x.get("viaje_min"),
+                    "%s min" % x.get("espera_min"),
+                    "Revisar" if x.get("revisar") else "OK",
+                ), tags=("revisar",) if x.get("revisar") else ())
+        ctk.CTkLabel(
+            cont,
+            text="El orden mostrado es la secuencia calculada. La salida es la más "
+                 "tardía que todavía permite llegar a todas las citas. Cada viaje "
+                 "empieza y termina en la tienda; el regreso no cuenta dentro del "
+                 "límite de 2 h de comida.",
+            font=("Arial", 9, "italic"), text_color="#6c757d"
+        ).pack(anchor="w", padx=8, pady=(0, 10))
 
     # ------------------------------------------------------------------
     # Seguimiento de eventos y fotos enviadas por la app
@@ -1560,7 +4782,6 @@ class PlanificacionDespachoApp:
         self._ajustar_ventana(visor, 980, 760, minimo_ancho=800, minimo_alto=620)
         try:
             visor.transient(self._seg_win or self.winfo_toplevel())
-            visor.grab_set()
         except Exception:
             pass
         ctk.CTkLabel(
@@ -1729,6 +4950,16 @@ class PlanificacionDespachoApp:
         cabeza = ctk.CTkFrame(win, fg_color="#f8f9fa", corner_radius=8,
                               border_width=1, border_color="#e0e0e0")
         cabeza.pack(fill="x", padx=15, pady=(15, 8))
+        ub = pedido.get("ubicacion") or {}
+        estado_ub = {
+            "validada": "Validada", "revisar": "Por revisar",
+            "sin_resultado": "Sin resultado", "pendiente": "Pendiente",
+            "error": "Error de geocodificación",
+        }.get(str(ub.get("estado") or "pendiente"), str(ub.get("estado") or "pendiente"))
+        if ub.get("pin_manual"):
+            estado_ub += " (pin manual)"
+        if ub.get("precision"):
+            estado_ub += " · " + str(ub.get("precision"))
         campos = [
             ("Nro Pedido", pedido.get("numero_pedido")),
             ("Fecha de entrega", _fecha_visible(pedido.get("fecha_entrega"))),
@@ -1736,12 +4967,13 @@ class PlanificacionDespachoApp:
             ("Cliente", pedido.get("cliente_nombre")),
             ("RUC", pedido.get("cliente_ruc")),
             ("Código cliente", pedido.get("cliente_codigo")),
-            ("Contacto", pedido.get("contacto_nombre")),
+            ("Nombre de contacto", pedido.get("contacto_nombre")),
             ("Teléfono", pedido.get("contacto_telefono")),
             ("Dirección", pedido.get("direccion")),
             ("Distrito", pedido.get("distrito")),
             ("Referencia", pedido.get("referencia")),
             ("Estado", pedido.get("estado")),
+            ("Ubicación", estado_ub),
         ]
         for idx, (nombre, valor) in enumerate(campos):
             ctk.CTkLabel(cabeza, text=str(nombre) + ":", font=("Arial", 10, "bold"),
@@ -1752,6 +4984,19 @@ class PlanificacionDespachoApp:
                          ).grid(row=idx // 2, column=(idx % 2) * 2 + 1,
                                 sticky="nw", padx=(0, 10), pady=3)
 
+        pie_detalle = ctk.CTkFrame(win, fg_color="transparent")
+        pie_detalle.pack(side="bottom", fill="x", padx=15, pady=(0, 12))
+        ctk.CTkButton(
+            pie_detalle, text="📍 Validar / corregir ubicación", width=250,
+            height=32, font=("Arial", 10, "bold"), fg_color="#1f7a8c",
+            hover_color="#145e6d",
+            command=lambda: self._abrir_validacion_manual_ubicacion(pedido, win)
+        ).pack(side="left")
+        ctk.CTkButton(
+            pie_detalle, text="Cerrar", width=100, command=win.destroy,
+            fg_color="#7f8c8d"
+        ).pack(side="right")
+
         ctk.CTkLabel(win, text="Productos", font=("Arial", 12, "bold"),
                      text_color="#1f538d").pack(anchor="w", padx=20, pady=(8, 3))
         marco = ctk.CTkFrame(win, fg_color="transparent")
@@ -1759,7 +5004,7 @@ class PlanificacionDespachoApp:
         tabla = ttk.Treeview(
             marco, style="Despacho.Treeview",
             columns=("linea", "descripcion", "categoria", "cantidad"),
-            show="headings", height=12
+            show="headings", height=6
         )
         for clave, titulo_col, ancho, alin in (
             ("linea", "Línea", 60, "center"),
@@ -1780,8 +5025,272 @@ class PlanificacionDespachoApp:
                 d.get("categoria") or "",
                 "%g" % float(d.get("cantidad") or 0),
             ))
-        ctk.CTkButton(win, text="Cerrar", width=100, command=win.destroy,
-                      fg_color="#7f8c8d").pack(pady=(0, 12))
+    def _abrir_en_google_maps(self, direccion="", distrito="",
+                              lat=None, lng=None, usar_coords=True):
+        import webbrowser
+        from urllib.parse import quote
+        if usar_coords and lat is not None and lng is not None:
+            consulta = "%s,%s" % (lat, lng)
+        else:
+            consulta = ", ".join(
+                x for x in (str(direccion or "").strip(),
+                            str(distrito or "").strip(), "Lima", "Perú") if x)
+        try:
+            webbrowser.open(
+                "https://www.google.com/maps/search/?api=1&query="
+                + quote(consulta))
+        except Exception as e:
+            messagebox.showerror(
+                "Google Maps", str(e), parent=self.winfo_toplevel())
+
+    def _abrir_validacion_manual_ubicacion(self, pedido, ventana_detalle=None):
+        """Diálogo para validar un pin o corregir dirección/coordenadas."""
+        ub = pedido.get("ubicacion") or {}
+        dir_orig = str(pedido.get("direccion") or "").strip()
+        dist_orig = str(pedido.get("distrito") or "").strip()
+        lat_orig = ub.get("latitud")
+        lng_orig = ub.get("longitud")
+
+        def _coord(v):
+            if v is None or str(v).strip() == "":
+                return ""
+            try:
+                return ("%.8f" % float(v)).rstrip("0").rstrip(".")
+            except Exception:
+                return str(v)
+
+        dlg = ctk.CTkToplevel(self.winfo_toplevel())
+        dlg.title("Validar / corregir ubicación")
+        self._ajustar_ventana(dlg, 790, 540, minimo_ancho=680, minimo_alto=480)
+        master_dlg = self.winfo_toplevel()
+        if ventana_detalle is not None:
+            try:
+                if ventana_detalle.winfo_exists():
+                    master_dlg = ventana_detalle
+            except Exception:
+                pass
+        try:
+            dlg.transient(master_dlg)
+        except Exception:
+            pass
+        ctk.CTkLabel(
+            dlg, text="📍 VALIDAR / CORREGIR UBICACIÓN",
+            font=("Arial", 16, "bold"), text_color="#1f7a8c"
+        ).pack(anchor="w", padx=16, pady=(12, 2))
+        ctk.CTkLabel(
+            dlg, text="Pedido %s · %s" % (
+                pedido.get("numero_pedido") or "", pedido.get("cliente_nombre") or ""),
+            font=("Arial", 10), text_color="#4d5656"
+        ).pack(anchor="w", padx=16, pady=(0, 8))
+        if ub:
+            ctk.CTkLabel(
+                dlg,
+                text="Estado actual: %s · precisión: %s%s" % (
+                    ub.get("estado") or "pendiente",
+                    ub.get("precision") or "—",
+                    " · pin manual" if ub.get("pin_manual") else ""),
+                font=("Arial", 10, "bold"), text_color="#34495e"
+            ).pack(anchor="w", padx=16, pady=(0, 8))
+
+        form = ctk.CTkFrame(dlg, fg_color="#f8f9fa", corner_radius=8)
+        form.pack(fill="x", padx=16, pady=(0, 8))
+        ctk.CTkLabel(form, text="Dirección:", font=("Arial", 10, "bold")
+                     ).grid(row=0, column=0, sticky="w", padx=(12, 6), pady=(10, 4))
+        ent_dir = ctk.CTkEntry(form, height=32, width=575)
+        ent_dir.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(0, 12),
+                     pady=(10, 4))
+        ent_dir.insert(0, dir_orig)
+        ctk.CTkLabel(form, text="Distrito:", font=("Arial", 10, "bold")
+                     ).grid(row=1, column=0, sticky="w", padx=(12, 6), pady=4)
+        ent_dist = ctk.CTkEntry(form, height=32, width=220)
+        ent_dist.grid(row=1, column=1, sticky="w", padx=(0, 12), pady=4)
+        ent_dist.insert(0, dist_orig)
+        ctk.CTkLabel(form, text="Latitud:", font=("Arial", 10, "bold")
+                     ).grid(row=1, column=2, sticky="e", padx=(0, 4), pady=4)
+        ent_lat = ctk.CTkEntry(form, height=32, width=145)
+        ent_lat.grid(row=1, column=3, sticky="w", padx=(0, 12), pady=4)
+        ent_lat.insert(0, _coord(lat_orig))
+        ctk.CTkLabel(form, text="Longitud:", font=("Arial", 10, "bold")
+                     ).grid(row=2, column=0, sticky="w", padx=(12, 6), pady=(4, 10))
+        ent_lng = ctk.CTkEntry(form, height=32, width=220)
+        ent_lng.grid(row=2, column=1, sticky="w", padx=(0, 12), pady=(4, 10))
+        ent_lng.insert(0, _coord(lng_orig))
+        form.grid_columnconfigure(3, weight=1)
+        ctk.CTkLabel(
+            dlg,
+            text="Si el pin está bien, guarda tal cual. Si la dirección está mal, "
+                 "corrígela y pulsa «Buscar dirección» para recalcular el pin. "
+                 "También puedes pegar las coordenadas de Google Maps. El pin "
+                 "guardado aquí no será sobrescrito por el geocodificador.",
+            font=("Arial", 9), text_color="#6c757d", justify="left",
+            wraplength=750
+        ).pack(anchor="w", padx=16, pady=(0, 6))
+        lbl_geo = ctk.CTkLabel(
+            dlg, text="", font=("Arial", 10, "bold"), text_color="#1f538d",
+            wraplength=750, justify="left"
+        )
+        lbl_geo.pack(anchor="w", padx=16, pady=(0, 6))
+
+        def leer_coords():
+            try:
+                lat = float(ent_lat.get().strip().replace(",", "."))
+                lng = float(ent_lng.get().strip().replace(",", "."))
+            except Exception:
+                raise ValueError(
+                    "Escribe latitud y longitud válidas; puedes copiarlas de Google Maps.")
+            if not (-90 <= lat <= 90) or not (-180 <= lng <= 180):
+                raise ValueError("Las coordenadas están fuera de rango.")
+            return lat, lng
+
+        def abrir_maps_direccion():
+            self._abrir_en_google_maps(
+                direccion=ent_dir.get(), distrito=ent_dist.get(), usar_coords=False)
+
+        def abrir_maps_pin():
+            try:
+                lat, lng = leer_coords()
+            except Exception as e:
+                messagebox.showwarning("Coordenadas", str(e), parent=dlg)
+                return
+            self._abrir_en_google_maps(lat=lat, lng=lng, usar_coords=True)
+
+        def buscar_direccion():
+            direccion = ent_dir.get().strip()
+            distrito = ent_dist.get().strip()
+            if not direccion or not distrito:
+                messagebox.showwarning(
+                    "Faltan datos", "Escribe la dirección y el distrito.",
+                    parent=dlg)
+                return
+            try:
+                r = google_maps.geocodificar(direccion, distrito)
+            except Exception as e:
+                messagebox.showerror(
+                    "No se pudo buscar la dirección", str(e), parent=dlg)
+                return
+            candidato = r.get("elegido") or ((r.get("candidatos") or [None])[0])
+            if not candidato:
+                lbl_geo.configure(
+                    text="Google no encontró la dirección. Intenta escribirla más completa.",
+                    text_color="#c0392b")
+                return
+            ent_lat.delete(0, "end")
+            ent_lat.insert(0, _coord(candidato.get("lat")))
+            ent_lng.delete(0, "end")
+            ent_lng.insert(0, _coord(candidato.get("lng")))
+            if r.get("estado") == "validada":
+                lbl_geo.configure(
+                    text="✅ Encontrada: %s · precisión %s. Revisa el pin y guarda."
+                         % (candidato.get("direccion_normalizada") or "",
+                            candidato.get("precision") or ""),
+                    text_color="#1e7c2b")
+            else:
+                lbl_geo.configure(
+                    text="⚠ Google devolvió una ubicación no confirmada: %s · %s. "
+                         "Revísala en Google Maps antes de guardar."
+                         % (candidato.get("direccion_normalizada") or "",
+                            candidato.get("precision") or ""),
+                    text_color="#a04000")
+
+        fila_geo = ctk.CTkFrame(dlg, fg_color="transparent")
+        fila_geo.pack(fill="x", padx=16, pady=(0, 4))
+        ctk.CTkButton(
+            fila_geo, text="🔎 Buscar dirección", width=160, height=30,
+            fg_color="#2980b9", hover_color="#1f618d", command=buscar_direccion
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            fila_geo, text="🌐 Abrir dirección en Maps", width=205, height=30,
+            fg_color="#34495e", hover_color="#2c3e50", command=abrir_maps_direccion
+        ).pack(side="left", padx=(0, 6))
+        ctk.CTkButton(
+            fila_geo, text="🌐 Ver pin en Maps", width=150, height=30,
+            fg_color="#34495e", hover_color="#2c3e50", command=abrir_maps_pin
+        ).pack(side="left")
+
+        def guardar():
+            direccion = ent_dir.get().strip()
+            distrito = ent_dist.get().strip()
+            if not direccion or not distrito:
+                messagebox.showwarning(
+                    "Faltan datos", "Escribe la dirección y el distrito.",
+                    parent=dlg)
+                return
+            try:
+                lat, lng = leer_coords()
+            except Exception as e:
+                messagebox.showwarning("Coordenadas", str(e), parent=dlg)
+                return
+            cambio_dir = (direccion != dir_orig or distrito != dist_orig)
+            if not messagebox.askyesno(
+                    "Validar ubicación manualmente",
+                    "¿Guardar y validar esta ubicación?\n\n"
+                    "Dirección: %s\nDistrito: %s\nPin: %.7f, %.7f\n\n"
+                    "El pin quedará marcado como manual y la ruta lo usará "
+                    "como ubicación validada."
+                    % (direccion, distrito, lat, lng),
+                    parent=dlg if not cambio_dir else dlg):
+                return
+            try:
+                res = db.guardar_validacion_manual_ubicacion(
+                    int(pedido["id"]), direccion, distrito, lat, lng,
+                    usuario=self.usuario_activo)
+            except Exception as e:
+                messagebox.showerror(
+                    "No se pudo guardar la ubicación", str(e), parent=dlg)
+                return
+            try:
+                dlg.destroy()
+            except Exception:
+                pass
+            try:
+                if ventana_detalle is not None and ventana_detalle.winfo_exists():
+                    ventana_detalle.destroy()
+            except Exception:
+                pass
+            self.cargar_datos()
+            try:
+                self.lbl_estado.configure(
+                    text="Ubicación del pedido %s validada manualmente."
+                         % (pedido.get("numero_pedido") or ""),
+                    text_color="#1e7c2b")
+            except Exception:
+                pass
+            try:
+                registrar_auditoria(
+                    self.usuario_activo, "Planificación de Despacho",
+                    "Validó manualmente la ubicación del pedido %s. "
+                    "Dirección: %s. Pin: %.7f, %.7f."
+                    % (pedido.get("numero_pedido") or "", direccion, lat, lng))
+            except Exception:
+                pass
+            messagebox.showinfo(
+                "Ubicación validada",
+                "El pedido %s quedó con ubicación validada manualmente."
+                % (pedido.get("numero_pedido") or ""),
+                parent=self.winfo_toplevel())
+
+        pie = ctk.CTkFrame(dlg, fg_color="transparent")
+        pie.pack(fill="x", padx=16, pady=(8, 12))
+        ctk.CTkButton(
+            pie, text="✅ Guardar y validar", width=180, height=34,
+            font=("Arial", 11, "bold"), fg_color="#27ae60",
+            hover_color="#1e8449", command=guardar
+        ).pack(side="right")
+        ctk.CTkButton(
+            pie, text="Cancelar", width=95, height=34,
+            fg_color="#7f8c8d", hover_color="#5d6d7e",
+            command=dlg.destroy
+        ).pack(side="right", padx=(0, 6))
+        try:
+            dlg.update_idletasks()
+            dlg.lift()
+            dlg.focus_force()
+            dlg.grab_set()
+            dlg.attributes("-topmost", True)
+            dlg.after(350, lambda: dlg.winfo_exists() and dlg.attributes(
+                "-topmost", False))
+        except Exception:
+            pass
 
     def mostrar_historial(self):
         imports = db.listar_importaciones(100)
@@ -2022,7 +5531,7 @@ class PlanificacionDespachoApp:
             metricas.grid_columnconfigure(col, weight=1)
         self._crear_metrica(metricas, "filas", "Filas detectadas", 0, 0)
         self._crear_metrica(metricas, "pedidos", "Pedidos únicos", 1, 0)
-        self._crear_metrica(metricas, "lineas", "Líneas de producto", 2, 0)
+        self._crear_metrica(metricas, "lineas", "Cantidad de productos", 2, 0)
         self._crear_metrica(metricas, "unidades", "Unidades", 3, 0)
         self._crear_metrica(metricas, "errores", "Pedidos con errores", 0, 1)
         self._crear_metrica(metricas, "incompletos", "Información incompleta", 1, 1)
@@ -2035,7 +5544,22 @@ class PlanificacionDespachoApp:
         )
         self.lbl_aviso_preview.pack(anchor="w", padx=15, pady=(2, 4))
 
+        # Bloque visible solo mientras se guarda la importación.
+        self._progreso_import_frame = ctk.CTkFrame(
+            win, fg_color="#e8f3fb", border_width=1,
+            border_color="#a9cce3", corner_radius=6)
+        self._progreso_import_lbl = ctk.CTkLabel(
+            self._progreso_import_frame, text="",
+            font=("Arial", 10, "bold"), text_color="#1f538d",
+            anchor="w")
+        self._progreso_import_lbl.pack(fill="x", padx=10, pady=(5, 2))
+        self._progreso_import_bar = ctk.CTkProgressBar(
+            self._progreso_import_frame, height=12)
+        self._progreso_import_bar.pack(fill="x", padx=10, pady=(0, 6))
+        self._progreso_import_bar.set(0)
+
         marco = ctk.CTkFrame(win, fg_color="transparent")
+        self._preview_marco = marco
         marco.pack(fill="both", expand=True, padx=15, pady=(0, 4))
         self._preview_tree = ttk.Treeview(
             marco, style="Despacho.Treeview",
@@ -2055,7 +5579,7 @@ class PlanificacionDespachoApp:
             ("productos", "Productos", 300, "w"),
             ("grupo", "Grupo", 170, "w"),
             ("distrito", "Distrito", 135, "w"),
-            ("lineas", "Líneas", 55, "center"),
+            ("lineas", "Cantidad de productos", 138, "center"),
             ("unidades", "Unidades", 70, "center"),
             ("existente", "Ya existe", 75, "center"),
             ("cambios", "Cambios", 145, "w"),
@@ -2153,6 +5677,18 @@ class PlanificacionDespachoApp:
                     text="⏳ Importando..." if activo else "✅ Confirmar importación")
             except Exception:
                 pass
+        try:
+            if activo:
+                self._progreso_import_bar.set(0)
+                self._progreso_import_lbl.configure(
+                    text="⏳ Importando pedidos... no cierres esta ventana.")
+                self._progreso_import_frame.pack(
+                    fill="x", padx=15, pady=(0, 4),
+                    before=self._preview_marco)
+            else:
+                self._progreso_import_frame.pack_forget()
+        except Exception:
+            pass
 
     def _cerrar_preview(self):
         if getattr(self, "_importando", False):
@@ -2169,6 +5705,10 @@ class PlanificacionDespachoApp:
         self._preview_win = None
         self._preview_tree = None
         self._analisis_preview = None
+        self._preview_marco = None
+        self._progreso_import_frame = None
+        self._progreso_import_lbl = None
+        self._progreso_import_bar = None
 
     def _resumen_productos(self, pedido, max_items=2, max_len=110):
         """Resumen corto para la columna Productos de la vista previa."""
@@ -2625,17 +6165,6 @@ class PlanificacionDespachoApp:
                                    parent=self._preview_win)
             return
         actualizar = bool(self._var_actualizar.get()) if self._var_actualizar else True
-        existentes = r.get("pedidos_existentes", 0)
-        mensaje = "¿Importar %d pedido(s)?" % len(analisis.get("pedidos") or [])
-        if existentes:
-            if actualizar:
-                mensaje += ("\n%d ya existen: se actualizarán los datos modificados." % existentes)
-            else:
-                mensaje += ("\n%d ya existen: se omitirán." % existentes)
-        mensaje += ("\nNo se modifican asignaciones de móviles, estados de entrega "
-                    "ni planificaciones.")
-        if not messagebox.askyesno("Confirmar importación", mensaje, parent=self._preview_win):
-            return
 
         self._set_importando(True)
         self._aviso_previo = self.lbl_aviso_preview.cget("text")
@@ -2650,9 +6179,37 @@ class PlanificacionDespachoApp:
             return
 
         def tarea(estado):
+            total = len(analisis.get("pedidos") or [])
+            estado["import_total"] = total
+            estado["import_progreso"] = 0
+
+            def avance(hechos, total_avance, numero=None):
+                estado["import_progreso"] = hechos
+                estado["import_total"] = total_avance
+                estado["import_actual"] = numero or ""
+
             estado["resultado"] = db.importar_analisis(
                 copy.deepcopy(analisis), self.usuario_activo,
-                actualizar_existentes=actualizar, commit=True)
+                actualizar_existentes=actualizar, commit=True,
+                progreso=avance)
+
+        def aplicar_progreso(estado):
+            try:
+                total = int(estado.get("import_total") or 0)
+                hechos = int(estado.get("import_progreso") or 0)
+                if total <= 0:
+                    return
+                self._progreso_import_bar.set(min(1.0, hechos / float(total)))
+                if hechos >= total:
+                    self._progreso_import_lbl.configure(
+                        text="⏳ Importando: %d de %d · guardando cambios "
+                             "finales..." % (hechos, total))
+                else:
+                    self._progreso_import_lbl.configure(
+                        text="⏳ Importando pedido %d de %d... espere, "
+                             "no cierres la ventana." % (hechos, total))
+            except Exception:
+                pass
 
         def terminar(estado):
             try:
@@ -2692,7 +6249,9 @@ class PlanificacionDespachoApp:
                 messagebox.showerror(
                     "Error de importación", str(e), parent=self.winfo_toplevel())
 
-        ejecutar_en_hilo(self._preview_win, tarea, al_terminar=terminar)
+        ejecutar_en_hilo(
+            self._preview_win, tarea, aplicar=aplicar_progreso,
+            al_terminar=terminar)
 
 
 if __name__ == "__main__":

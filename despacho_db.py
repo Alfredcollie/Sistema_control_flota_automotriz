@@ -27,6 +27,10 @@ TABLAS_NUEVAS = (
     "despacho_ubicaciones",
     "despacho_geocache",
     "despacho_cambios",
+    "despacho_rutas",
+    "despacho_ruta_paradas",
+    "despacho_correcciones_direccion",
+    "despacho_exclusiones_autoasignacion",
 )
 
 
@@ -65,6 +69,7 @@ DDL = (
         hora_inicio TIME,
         hora_fin TIME,
         disponible_despacho BOOLEAN NOT NULL DEFAULT TRUE,
+        max_pedidos_viaje INTEGER NOT NULL DEFAULT 0,
         consumo_combustible NUMERIC(12, 4),
         unidad_consumo TEXT,
         costo_por_km NUMERIC(12, 4),
@@ -113,6 +118,7 @@ DDL = (
         estado TEXT NOT NULL DEFAULT 'Importado',
         id_vehiculo INTEGER REFERENCES flota_vehiculos(id)
             ON DELETE SET NULL,
+        bultos INTEGER NOT NULL DEFAULT 0,
         bloqueado BOOLEAN NOT NULL DEFAULT FALSE,
         prioridad INTEGER NOT NULL DEFAULT 0,
         observaciones TEXT,
@@ -182,6 +188,81 @@ DDL = (
         fecha TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
     """,
+    "ALTER TABLE despacho_pedidos ADD COLUMN IF NOT EXISTS bultos INTEGER NOT NULL DEFAULT 0",
+    """
+    CREATE TABLE IF NOT EXISTS despacho_rutas (
+        id BIGSERIAL PRIMARY KEY,
+        id_vehiculo INTEGER NOT NULL REFERENCES flota_vehiculos(id)
+            ON DELETE CASCADE,
+        fecha_entrega DATE,
+        salida TEXT,
+        regreso TEXT,
+        duracion_min INTEGER,
+        distancia_km NUMERIC(12, 2),
+        carga_min INTEGER,
+        excede_2h BOOLEAN NOT NULL DEFAULT FALSE,
+        bloque TEXT,
+        viaje_num INTEGER,
+        modo_horario TEXT,
+        jornada_inicio TEXT,
+        jornada_fin TEXT,
+        estado TEXT NOT NULL DEFAULT 'Activa',
+        creado_en TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        creado_por TEXT
+    )
+    """,
+    "ALTER TABLE despacho_rutas ADD COLUMN IF NOT EXISTS bloque TEXT",
+    "ALTER TABLE despacho_rutas ADD COLUMN IF NOT EXISTS viaje_num INTEGER",
+    "ALTER TABLE despacho_vehiculo_perfil ADD COLUMN IF NOT EXISTS "
+    "max_pedidos_viaje INTEGER NOT NULL DEFAULT 0",
+    """
+    CREATE TABLE IF NOT EXISTS despacho_ruta_paradas (
+        id BIGSERIAL PRIMARY KEY,
+        id_ruta BIGINT NOT NULL REFERENCES despacho_rutas(id)
+            ON DELETE CASCADE,
+        id_pedido BIGINT NOT NULL REFERENCES despacho_pedidos(id)
+            ON DELETE CASCADE,
+        orden INTEGER NOT NULL,
+        hora_cita TEXT,
+        llegada TEXT,
+        inicio_entrega TEXT,
+        fin_entrega TEXT,
+        viaje_min INTEGER,
+        espera_min INTEGER,
+        distancia_km NUMERIC(12, 2),
+        UNIQUE (id_ruta, id_pedido),
+        UNIQUE (id_ruta, orden)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS despacho_correcciones_direccion (
+        id BIGSERIAL PRIMARY KEY,
+        clave_original TEXT NOT NULL UNIQUE,
+        direccion_original TEXT NOT NULL,
+        distrito TEXT NOT NULL,
+        direccion_corregida TEXT NOT NULL,
+        origen TEXT NOT NULL DEFAULT 'IA',
+        latitud NUMERIC(12, 8),
+        longitud NUMERIC(12, 8),
+        place_id TEXT,
+        precision TEXT,
+        direccion_normalizada TEXT,
+        usos INTEGER NOT NULL DEFAULT 1,
+        creado_en TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        actualizado_en TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS despacho_exclusiones_autoasignacion (
+        fecha_entrega DATE NOT NULL,
+        id_vehiculo INTEGER NOT NULL
+            REFERENCES flota_vehiculos(id) ON DELETE CASCADE,
+        creado_por TEXT,
+        creado_en TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        actualizado_en TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (fecha_entrega, id_vehiculo)
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_despacho_pedidos_fecha ON despacho_pedidos (fecha_entrega, hora_comprometida)",
     "CREATE INDEX IF NOT EXISTS idx_despacho_pedidos_estado ON despacho_pedidos (estado)",
     "CREATE INDEX IF NOT EXISTS idx_despacho_pedidos_vehiculo ON despacho_pedidos (id_vehiculo)",
@@ -191,6 +272,10 @@ DDL = (
     "CREATE INDEX IF NOT EXISTS idx_despacho_importaciones_fecha ON despacho_importaciones (fecha_carga DESC)",
     "CREATE INDEX IF NOT EXISTS idx_despacho_cambios_fecha ON despacho_cambios (fecha DESC)",
     "CREATE INDEX IF NOT EXISTS idx_despacho_geocache_expira ON despacho_geocache (expira_en)",
+    "CREATE INDEX IF NOT EXISTS idx_despacho_rutas_vehiculo ON despacho_rutas (id_vehiculo, creado_en DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_despacho_rutas_estado ON despacho_rutas (estado)",
+    "CREATE INDEX IF NOT EXISTS idx_despacho_ruta_paradas_ruta ON despacho_ruta_paradas (id_ruta, orden)",
+    "CREATE INDEX IF NOT EXISTS idx_despacho_ruta_paradas_pedido ON despacho_ruta_paradas (id_pedido)",
 )
 
 
@@ -497,7 +582,7 @@ def _guardar_detalles(conn, id_pedido, detalles):
 
 
 def importar_analisis(analisis, usuario, actualizar_existentes=True,
-                      conn=None, commit=True):
+                      conn=None, commit=True, progreso=None):
     """Importa/actualiza los pedidos del análisis de forma transaccional.
 
     No toca asignaciones de móvil, estados de entrega, bloqueos ni
@@ -550,8 +635,13 @@ def importar_analisis(analisis, usuario, actualizar_existentes=True,
         nuevos = actualizados = omitidos = sin_cambios = 0
         detalle_cambios = {}
 
-        for pedido in pedidos:
+        for i_pedido, pedido in enumerate(pedidos, start=1):
             numero = pedido["numero_pedido"]
+            if progreso is not None:
+                try:
+                    progreso(i_pedido, len(pedidos), numero)
+                except Exception:
+                    pass
             actual = _pedido_actual_db(conn, numero)
 
             if actual:
@@ -756,7 +846,10 @@ def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
                    p.distrito, p.direccion, p.estado,
                    COALESCE(d.lineas, 0), COALESCE(d.unidades, 0),
                    f.placa, f.marca, f.modelo, p.id_vehiculo,
-                   vp.tipo_unidad
+                   vp.tipo_unidad, COALESCE(p.bultos, 0),
+                   u.latitud, u.longitud,
+                   rt.ruta_id, rt.ruta_bloque, rt.ruta_viaje, rt.ruta_orden,
+                   u.estado, rt.ruta_salida
             FROM despacho_pedidos p
             LEFT JOIN (
                 SELECT id_pedido, COUNT(*) AS lineas, SUM(cantidad) AS unidades
@@ -765,6 +858,17 @@ def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
             ) d ON d.id_pedido = p.id
             LEFT JOIN flota_vehiculos f ON f.id = p.id_vehiculo
             LEFT JOIN despacho_vehiculo_perfil vp ON vp.id_vehiculo = p.id_vehiculo
+            LEFT JOIN despacho_ubicaciones u ON u.id_pedido = p.id
+            LEFT JOIN LATERAL (
+                SELECT r.id AS ruta_id, r.bloque AS ruta_bloque,
+                       r.viaje_num AS ruta_viaje, s.orden AS ruta_orden,
+                       r.salida AS ruta_salida
+                FROM despacho_ruta_paradas s
+                JOIN despacho_rutas r ON r.id = s.id_ruta
+                WHERE s.id_pedido = p.id AND r.estado = 'Activa'
+                ORDER BY r.id DESC
+                LIMIT 1
+            ) rt ON TRUE
             WHERE 1=1
         """
         params = []
@@ -812,6 +916,12 @@ def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
                 "lineas": r[10], "unidades": r[11],
                 "placa": r[12], "marca": r[13], "modelo": r[14],
                 "id_vehiculo": r[15], "tipo_unidad": r[16],
+                "bultos": int(r[17] or 0),
+                "latitud": r[18], "longitud": r[19],
+                "ruta_id": r[20], "ruta_bloque": r[21] or "",
+                "ruta_viaje": r[22], "ruta_orden": r[23],
+                "ubicacion_estado": r[24] or "pendiente",
+                "ruta_salida": r[25] or "",
             }
             for r in filas
         ]
@@ -872,9 +982,214 @@ def cargar_pedido(id_pedido, conn=None):
             }
             for x in cur.fetchall()
         ]
+        cur.execute(
+            """
+            SELECT latitud, longitud, direccion_normalizada, distrito_detectado,
+                   precision, estado, COALESCE(pin_manual, FALSE),
+                   validado_por, validado_en
+            FROM despacho_ubicaciones
+            WHERE id_pedido = %s
+            """,
+            (int(id_pedido),),
+        )
+        u = cur.fetchone()
+        if u:
+            pedido["ubicacion"] = {
+                "latitud": u[0], "longitud": u[1],
+                "direccion_normalizada": u[2] or "",
+                "distrito_detectado": u[3] or "",
+                "precision": u[4] or "",
+                "estado": u[5] or "pendiente",
+                "pin_manual": bool(u[6]),
+                "validado_por": u[7] or "",
+                "validado_en": u[8],
+            }
+        else:
+            pedido["ubicacion"] = {}
         return pedido
     except Exception:
         return None
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def listar_pedidos_para_ruta(conn=None, ids_pedido=None):
+    """Pedidos pendientes con su coordenada para planificar rutas.
+
+    No modifica datos. Incluye las ubicaciones en estado 'revisar' (con sus
+    coordenadas) para que la ventana de rutas pueda advertir que son
+    aproximadas. Los pedidos entregados no se incluyen en la planificación.
+    Sin ``ids_pedido`` devuelve los asignados; con ids permite planificar la
+    selección antes de guardar la asignación (incluidos los sin móvil).
+    """
+    from conexion import conectar_db, liberar_conexion
+
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return []
+    try:
+        cur = conn.cursor()
+        sql = """
+            SELECT p.id, p.numero_pedido, p.fecha_entrega, p.hora_comprometida,
+                   COALESCE(p.modalidad_horario, 'exacta'), p.cliente_nombre,
+                   p.distrito, p.direccion, p.estado, p.id_vehiculo,
+                   f.placa, u.estado, u.latitud, u.longitud,
+                   u.direccion_normalizada, u.precision,
+                   COALESCE(u.pin_manual, FALSE), COALESCE(p.bultos, 0)
+            FROM despacho_pedidos p
+            LEFT JOIN flota_vehiculos f ON f.id = p.id_vehiculo
+            LEFT JOIN despacho_ubicaciones u ON u.id_pedido = p.id
+            WHERE COALESCE(p.estado, '') <> 'Entregado'
+        """
+        params = []
+        if ids_pedido:
+            ids_limpios = []
+            for x in ids_pedido:
+                try:
+                    ids_limpios.append(int(x))
+                except Exception:
+                    pass
+            if ids_limpios:
+                sql += " AND p.id = ANY(%s)"
+                params.append(ids_limpios)
+            else:
+                return []
+        else:
+            sql += " AND p.id_vehiculo IS NOT NULL"
+        sql += """
+            ORDER BY p.fecha_entrega NULLS LAST, p.hora_comprometida NULLS LAST,
+                     f.placa, p.numero_pedido
+        """
+        cur.execute(sql, params)
+        return [
+            {
+                "id": r[0], "numero_pedido": r[1], "fecha_entrega": r[2],
+                "hora_comprometida": r[3], "modalidad_horario": r[4],
+                "cliente_nombre": r[5], "distrito": r[6], "direccion": r[7],
+                "estado": r[8], "id_vehiculo": r[9], "placa": r[10],
+                "ubicacion_estado": r[11] or "pendiente",
+                "latitud": r[12], "longitud": r[13],
+                "direccion_normalizada": r[14], "precision": r[15],
+                "pin_manual": bool(r[16]),
+                "bultos": int(r[17] or 0),
+            }
+            for r in cur.fetchall()
+        ]
+    except Exception:
+        return []
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def listar_rutas_activas_para_recorrido(conn=None):
+    """Devuelve las rutas activas con sus paradas en orden para Google Maps."""
+    from conexion import conectar_db, liberar_conexion
+
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return []
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT r.id, r.fecha_entrega, r.id_vehiculo, f.placa, r.bloque,
+                   r.viaje_num, r.salida, r.regreso, r.carga_min,
+                   r.distancia_km
+            FROM despacho_rutas r
+            LEFT JOIN flota_vehiculos f ON f.id = r.id_vehiculo
+            WHERE r.estado = 'Activa'
+            ORDER BY r.fecha_entrega, COALESCE(f.placa, ''),
+                     r.bloque, r.viaje_num, r.id
+            """
+        )
+        filas = cur.fetchall()
+        if not filas:
+            return []
+        rutas = []
+        por_id = {}
+        for r in filas:
+            viaje_num = r[5]
+            ruta = {
+                "id": int(r[0]), "fecha_entrega": r[1],
+                "id_vehiculo": r[2], "placa": r[3] or "",
+                "bloque": r[4] or "",
+                "viaje_num": viaje_num if viaje_num is not None else 1,
+                "salida": r[6], "regreso": r[7],
+                "carga_min": r[8], "distancia_km": r[9],
+                "paradas": [],
+            }
+            rutas.append(ruta)
+            por_id[ruta["id"]] = ruta
+        cur.execute(
+            """
+            SELECT s.id_ruta, s.orden, p.id, p.numero_pedido, p.direccion,
+                   u.latitud, u.longitud,
+                   COALESCE(u.estado, 'pendiente'),
+                   p.cliente_nombre, p.contacto_nombre, p.contacto_telefono,
+                   p.hora_comprometida, p.referencia, COALESCE(p.bultos, 0),
+                   p.distrito, s.llegada, s.fin_entrega, p.observaciones
+            FROM despacho_ruta_paradas s
+            JOIN despacho_pedidos p ON p.id = s.id_pedido
+            LEFT JOIN despacho_ubicaciones u ON u.id_pedido = s.id_pedido
+            WHERE s.id_ruta = ANY(%s)
+            ORDER BY s.id_ruta, s.orden
+            """,
+            (list(por_id.keys()),),
+        )
+        for s in cur.fetchall():
+            ruta = por_id.get(int(s[0]))
+            if ruta is None:
+                continue
+            ruta["paradas"].append({
+                "orden": s[1], "id_pedido": int(s[2]),
+                "numero_pedido": s[3], "direccion": s[4] or "",
+                "latitud": s[5], "longitud": s[6],
+                "ubicacion_estado": s[7] or "pendiente",
+                "cliente_nombre": s[8] or "",
+                "contacto_nombre": s[9] or "",
+                "contacto_telefono": s[10] or "",
+                "hora_comprometida": s[11],
+                "referencia": s[12] or "",
+                "bultos": int(s[13] or 0),
+                "distrito": s[14] or "",
+                "llegada": s[15],
+                "fin_entrega": s[16],
+                "observaciones": s[17] or "",
+                "detalles": [],
+            })
+        ids_pedidos = sorted({
+            p["id_pedido"] for r in rutas for p in r["paradas"]
+        })
+        detalles_por_pedido = {}
+        if ids_pedidos:
+            cur.execute(
+                """
+                SELECT id_pedido, descripcion_producto, categoria, cantidad
+                FROM despacho_pedido_detalle
+                WHERE id_pedido = ANY(%s)
+                ORDER BY id_pedido, linea_origen NULLS LAST, id
+                """,
+                (ids_pedidos,),
+            )
+            for d in cur.fetchall():
+                detalles_por_pedido.setdefault(int(d[0]), []).append({
+                    "descripcion_producto": d[1] or "",
+                    "categoria": d[2] or "",
+                    "cantidad": d[3],
+                })
+        for ruta in rutas:
+            for parada in ruta["paradas"]:
+                parada["detalles"] = detalles_por_pedido.get(
+                    parada["id_pedido"], [])
+        return rutas
+    except Exception:
+        return []
     finally:
         if propia:
             liberar_conexion(conn)
@@ -997,6 +1312,7 @@ def listar_unidades_config(conn=None):
                    COALESCE(p.disponible_despacho, FALSE) AS disponible_despacho,
                    COALESCE(p.capacidad_kg, 0) AS capacidad_kg,
                    COALESCE(p.capacidad_m3, 0) AS capacidad_m3,
+                   COALESCE(p.max_pedidos_viaje, 0) AS max_pedidos_viaje,
             """
             + _conductor_subconsulta()
             + """
@@ -1015,7 +1331,8 @@ def listar_unidades_config(conn=None):
                 "disponible_despacho": bool(r[7]),
                 "capacidad_kg": float(r[8] or 0),
                 "capacidad_m3": float(r[9] or 0),
-                "conductor": r[10] or "",
+                "max_pedidos_viaje": int(r[10] or 0),
+                "conductor": r[11] or "",
             }
             for r in filas
         ]
@@ -1084,17 +1401,26 @@ def guardar_config_unidades(unidades, conn=None):
                 raise ValueError("La unidad %s no está operativa." % activas[id_v][0])
             tipo = "moto" if str(u.get("tipo_unidad") or "").strip().lower() == "moto" else "auto"
             disponible = bool(u.get("disponible_despacho"))
+            try:
+                max_pedidos = int(u.get("max_pedidos_viaje") or 0)
+            except Exception:
+                max_pedidos = 0
+            if max_pedidos < 0 or max_pedidos > 100:
+                raise ValueError(
+                    "El máximo de pedidos por viaje debe estar entre 0 y 100.")
             cur.execute(
                 """
                 INSERT INTO despacho_vehiculo_perfil
-                    (id_vehiculo, tipo_unidad, disponible_despacho, actualizado_en)
-                VALUES (%s, %s, %s, NOW())
+                    (id_vehiculo, tipo_unidad, disponible_despacho,
+                     max_pedidos_viaje, actualizado_en)
+                VALUES (%s, %s, %s, %s, NOW())
                 ON CONFLICT (id_vehiculo) DO UPDATE SET
                     tipo_unidad = EXCLUDED.tipo_unidad,
                     disponible_despacho = EXCLUDED.disponible_despacho,
+                    max_pedidos_viaje = EXCLUDED.max_pedidos_viaje,
                     actualizado_en = NOW()
                 """,
-                (id_v, tipo, disponible),
+                (id_v, tipo, disponible, max_pedidos),
             )
         if propia:
             conn.commit()
@@ -1111,7 +1437,95 @@ def guardar_config_unidades(unidades, conn=None):
             liberar_conexion(conn)
 
 
-def listar_moviles_despacho(conn=None):
+def listar_exclusiones_autoasignacion(fecha, conn=None):
+    """Unidades excluidas de Autoasignar para una fecha de entrega."""
+    from conexion import conectar_db, liberar_conexion
+
+    try:
+        fecha_txt = str(fecha or "")[:10]
+        datetime.strptime(fecha_txt, "%Y-%m-%d")
+    except Exception:
+        return []
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return []
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT id_vehiculo
+            FROM despacho_exclusiones_autoasignacion
+            WHERE fecha_entrega = %s
+            ORDER BY id_vehiculo
+            """,
+            (fecha_txt,),
+        )
+        return [int(r[0]) for r in cur.fetchall()]
+    except Exception:
+        return []
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def guardar_exclusiones_autoasignacion(fecha, ids_vehiculos, usuario=None, conn=None):
+    """Reemplaza las unidades excluidas de Autoasignar para una fecha."""
+    from conexion import conectar_db, liberar_conexion
+
+    try:
+        fecha_txt = str(fecha or "")[:10]
+        fecha_obj = datetime.strptime(fecha_txt, "%Y-%m-%d").date()
+    except Exception:
+        raise ValueError("La fecha de exclusión no es válida.")
+    ids = []
+    for x in ids_vehiculos or []:
+        try:
+            valor = int(x)
+        except Exception:
+            continue
+        if valor not in ids:
+            ids.append(valor)
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "DELETE FROM despacho_exclusiones_autoasignacion "
+            "WHERE fecha_entrega = %s",
+            (fecha_obj,),
+        )
+        for id_v in ids:
+            cur.execute(
+                """
+                INSERT INTO despacho_exclusiones_autoasignacion
+                    (fecha_entrega, id_vehiculo, creado_por, actualizado_en)
+                VALUES (%s, %s, %s, NOW())
+                ON CONFLICT (fecha_entrega, id_vehiculo) DO UPDATE SET
+                    actualizado_en = NOW()
+                """,
+                (fecha_obj, id_v, usuario or ""),
+            )
+        if propia:
+            conn.commit()
+        return len(ids)
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def listar_moviles_despacho(conn=None, fecha=None):
     """Unidades activas y seleccionadas para despacho, para los desplegables."""
     from conexion import conectar_db, liberar_conexion
 
@@ -1122,7 +1536,8 @@ def listar_moviles_despacho(conn=None):
         return []
     try:
         cur = conn.cursor()
-        cur.execute(
+        fecha_txt = str(fecha or "")[:10] if fecha is not None else ""
+        sql = (
             """
             SELECT f.id, f.placa, f.marca, f.modelo,
                    COALESCE(
@@ -1133,18 +1548,32 @@ def listar_moviles_despacho(conn=None):
             """
             + _conductor_subconsulta()
             + """
+                   , COALESCE(p.max_pedidos_viaje, 0) AS max_pedidos_viaje
             FROM flota_vehiculos f
             JOIN despacho_vehiculo_perfil p ON p.id_vehiculo = f.id
             WHERE f.estado = 'Operativo'
               AND p.disponible_despacho = TRUE
-            ORDER BY tipo_unidad, f.placa
             """
         )
+        params = []
+        if fecha_txt:
+            sql += """
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM despacho_exclusiones_autoasignacion e
+                  WHERE e.fecha_entrega = %s
+                    AND e.id_vehiculo = f.id
+              )
+            """
+            params.append(fecha_txt)
+        sql += " ORDER BY tipo_unidad, f.placa"
+        cur.execute(sql, params)
         return [
             {
                 "id": r[0], "placa": r[1], "marca": r[2], "modelo": r[3],
                 "tipo_unidad": "moto" if str(r[4]).lower() == "moto" else "auto",
                 "conductor": r[5] or "",
+                "max_pedidos_viaje": int(r[6] or 0),
             }
             for r in cur.fetchall()
         ]
@@ -1208,6 +1637,10 @@ def asignar_vehiculo_a_pedidos(ids_pedido, id_vehiculo, usuario=None, conn=None)
             (id_v, usuario or "", ids),
         )
         afectados = cur.rowcount or 0
+        # Si un pedido cambia de móvil (o se desasigna), ya no puede seguir
+        # apareciendo en la ruta anterior. La ruta se volverá a generar al
+        # asignar desde la ventana de rutas.
+        _quitar_pedidos_de_rutas(cur, ids)
         if propia:
             conn.commit()
         return afectados
@@ -1217,6 +1650,743 @@ def asignar_vehiculo_a_pedidos(ids_pedido, id_vehiculo, usuario=None, conn=None)
                 conn.rollback()
             except Exception:
                 pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def _quitar_pedidos_de_rutas(cursor, ids):
+    """Saca los pedidos de rutas activas y borra rutas que queden vacías."""
+    ids = [int(x) for x in ids]
+    if not ids:
+        return
+    cursor.execute(
+        "DELETE FROM despacho_ruta_paradas WHERE id_pedido = ANY(%s)", (ids,))
+    cursor.execute(
+        """
+        DELETE FROM despacho_rutas r
+        WHERE NOT EXISTS (
+            SELECT 1 FROM despacho_ruta_paradas p WHERE p.id_ruta = r.id
+        )
+        """
+    )
+
+
+def guardar_asignacion_con_ruta(ids_pedido, id_vehiculo, bultos_por_pedido,
+                                ruta, usuario=None, conn=None):
+    """Asigna móvil y bultos y guarda, en una sola transacción, la ruta nueva.
+
+    La ruta debe haber sido calculada solo para estos pedidos. Si algo falla
+    no queda ni asignación ni bultos ni ruta. No envía notificaciones: la API
+    de la app lee estas tablas en el siguiente refresco.
+    """
+    from conexion import conectar_db, liberar_conexion
+
+    ids = []
+    for x in ids_pedido or []:
+        try:
+            ids.append(int(x))
+        except Exception:
+            pass
+    if not ids:
+        raise ValueError("No hay pedidos seleccionados.")
+    if id_vehiculo is None:
+        raise ValueError("Seleccione una móvil para asignar.")
+    if not ruta or not (ruta.get("paradas") or []):
+        raise ValueError("La ruta calculada está vacía.")
+    bultos = {}
+    for k, v in (bultos_por_pedido or {}).items():
+        n = int(v)
+        if n < 0:
+            raise ValueError("La cantidad de bultos no puede ser negativa.")
+        bultos[int(k)] = n
+
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        id_v = int(id_vehiculo)
+        cur.execute(
+            """
+            SELECT f.placa
+            FROM flota_vehiculos f
+            JOIN despacho_vehiculo_perfil p ON p.id_vehiculo = f.id
+            WHERE f.id = %s AND f.estado = 'Operativo'
+              AND p.disponible_despacho = TRUE
+            """,
+            (id_v,),
+        )
+        if not cur.fetchone():
+            raise ValueError(
+                "La móvil seleccionada no está activa o no está habilitada para despacho.")
+        cur.execute(
+            """
+            SELECT id, numero_pedido, estado, fecha_entrega, COALESCE(bultos, 0)
+            FROM despacho_pedidos WHERE id = ANY(%s)
+            """,
+            (ids,),
+        )
+        filas = cur.fetchall()
+        if len(filas) != len(ids):
+            raise ValueError("No se encontraron todos los pedidos seleccionados.")
+        numero_a_id = {}
+        fechas = set()
+        for r in filas:
+            estado = str(r[2] or "")
+            if estado in ("Entregado", "Cancelado", "Reprogramado", "Entrega fallida"):
+                raise ValueError(
+                    "El pedido %s está en estado %s y no se puede planificar."
+                    % (r[1], estado))
+            if r[3] is not None:
+                fechas.add(r[3])
+            numero_a_id[str(r[1])] = int(r[0])
+        if len(fechas) > 1:
+            raise ValueError(
+                "Los pedidos seleccionados tienen fechas de entrega distintas. "
+                "Seleccione pedidos de una misma fecha.")
+        for i in ids:
+            if i not in bultos:
+                raise ValueError(
+                    "Falta la cantidad de bultos de uno de los pedidos seleccionados.")
+
+        paradas = list(ruta.get("paradas") or [])
+        vistos = set()
+        for p in paradas:
+            clave = str(p.get("numero_pedido"))
+            if clave not in numero_a_id:
+                raise ValueError(
+                    "La ruta incluye el pedido %s, que no está entre los seleccionados."
+                    % clave)
+            if numero_a_id[clave] in vistos:
+                raise ValueError("La ruta repite un pedido.")
+            vistos.add(numero_a_id[clave])
+        if vistos != set(ids):
+            raise ValueError(
+                "La ruta no contiene exactamente los pedidos seleccionados.")
+
+        _quitar_pedidos_de_rutas(cur, ids)
+        for i in ids:
+            cur.execute(
+                """
+                UPDATE despacho_pedidos
+                SET id_vehiculo = %s, bultos = %s,
+                    actualizado_en = NOW(), actualizado_por = %s
+                WHERE id = %s
+                """,
+                (id_v, int(bultos[i]), usuario or "", i),
+            )
+        carga_seg = int(ruta.get("carga_seg") or
+                        int(ruta.get("carga_min") or 0) * 60)
+        excede = carga_seg > 120 * 60
+        cur.execute(
+            """
+            INSERT INTO despacho_rutas
+                (id_vehiculo, fecha_entrega, salida, regreso, duracion_min,
+                 distancia_km, carga_min, excede_2h, bloque, viaje_num, modo_horario,
+                 jornada_inicio, jornada_fin, creado_por)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (
+                id_v,
+                ruta.get("fecha") or (next(iter(fechas)) if fechas else None),
+                ruta.get("salida") or None,
+                ruta.get("regreso") or None,
+                int(ruta.get("duracion_min") or 0),
+                float(ruta.get("distancia_km") or 0),
+                int(ruta.get("carga_min") or 0),
+                excede,
+                ruta.get("bloque") or None,
+                (int(ruta.get("viaje_num"))
+                 if ruta.get("viaje_num") is not None else None),
+                ruta.get("modo_horario") or "flexible",
+                ruta.get("jornada_inicio") or None,
+                ruta.get("jornada_fin") or None,
+                usuario or "",
+            ),
+        )
+        id_ruta = int(cur.fetchone()[0])
+        for p in paradas:
+            id_pedido = numero_a_id[str(p.get("numero_pedido"))]
+            cur.execute(
+                """
+                INSERT INTO despacho_ruta_paradas
+                    (id_ruta, id_pedido, orden, hora_cita, llegada,
+                     inicio_entrega, fin_entrega, viaje_min, espera_min,
+                     distancia_km)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    id_ruta, id_pedido, int(p.get("orden") or 0),
+                    p.get("hora_cita") or None,
+                    p.get("llegada") or None,
+                    p.get("inicio_entrega") or None,
+                    p.get("fin_entrega") or None,
+                    int(p.get("viaje_min") or 0),
+                    int(p.get("espera_min") or 0),
+                    float(p.get("distancia_km") or 0),
+                ),
+            )
+        if propia:
+            conn.commit()
+        return {
+            "id_ruta": id_ruta,
+            "asignados": len(ids),
+            "excede_2h": excede,
+            "carga_min": int(ruta.get("carga_min") or 0),
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def reemplazar_ruta_por_pedido_quitado(id_pedido_quitado, ids_restantes,
+                                        id_vehiculo, bultos_por_pedido,
+                                        ruta_nueva, usuario=None, conn=None):
+    """Saca un pedido de una ruta activa y guarda la ruta recalculada restante.
+
+    El pedido quitado no se cancela: queda sin móvil asignado. La operación
+    usa una sola transacción para que no queden rutas viejas o asignaciones a
+    medias si falla el guardado.
+    """
+    from conexion import conectar_db, liberar_conexion
+
+    try:
+        quitado = int(id_pedido_quitado)
+    except Exception:
+        raise ValueError("Pedido a quitar inválido.")
+    restantes = []
+    for x in ids_restantes or []:
+        try:
+            valor = int(x)
+        except Exception:
+            continue
+        if valor != quitado and valor not in restantes:
+            restantes.append(valor)
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        _quitar_pedidos_de_rutas(cur, [quitado])
+        cur.execute(
+            """
+            UPDATE despacho_pedidos
+            SET id_vehiculo = NULL, actualizado_en = NOW(),
+                actualizado_por = %s
+            WHERE id = %s
+            """,
+            (usuario or "", quitado),
+        )
+        if restantes:
+            guardar_asignacion_con_ruta(
+                restantes, int(id_vehiculo), bultos_por_pedido or {},
+                ruta_nueva, usuario=usuario or "", conn=conn)
+        if propia:
+            conn.commit()
+        return {
+            "pedido_quitado": quitado,
+            "paradas_restantes": len(restantes),
+            "ruta_eliminada": not restantes,
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def actualizar_ruta_con_plan(id_ruta, plan, usuario=None, conn=None):
+    """Reemplaza horarios/paradas de una ruta activa sin cambiar su ID."""
+    from conexion import conectar_db, liberar_conexion
+
+    try:
+        ruta_id = int(id_ruta)
+    except Exception:
+        raise ValueError("La ruta a recalcular no es válida.")
+    paradas = list((plan or {}).get("paradas") or [])
+    if not paradas:
+        raise ValueError("El plan recalculado no tiene paradas.")
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT estado, id_vehiculo, bloque, viaje_num "
+            "FROM despacho_rutas WHERE id = %s",
+            (ruta_id,),
+        )
+        fila = cur.fetchone()
+        if not fila:
+            raise ValueError("La ruta ya no existe.")
+        if str(fila[0] or "") != "Activa":
+            raise ValueError("La ruta ya no está activa.")
+        cur.execute(
+            """
+            SELECT s.id_pedido, p.numero_pedido
+            FROM despacho_ruta_paradas s
+            JOIN despacho_pedidos p ON p.id = s.id_pedido
+            WHERE s.id_ruta = %s
+            """,
+            (ruta_id,),
+        )
+        numero_a_id = {}
+        for id_pedido, numero in cur.fetchall():
+            numero_a_id[str(numero)] = int(id_pedido)
+        numeros_plan = [str(p.get("numero_pedido")) for p in paradas]
+        if len(set(numeros_plan)) != len(numeros_plan):
+            raise ValueError("El plan recalculado repite un pedido.")
+        if set(numeros_plan) != set(numero_a_id):
+            raise ValueError(
+                "La ruta cambió mientras se recalculaba. "
+                "Actualiza y vuelve a intentarlo.")
+        carga_seg = int(plan.get("carga_seg") or
+                        int(plan.get("carga_min") or 0) * 60)
+        cur.execute(
+            """
+            UPDATE despacho_rutas
+            SET salida = %s, regreso = %s, duracion_min = %s,
+                distancia_km = %s, carga_min = %s, excede_2h = %s,
+                modo_horario = %s, jornada_inicio = %s, jornada_fin = %s
+            WHERE id = %s
+            """,
+            (
+                plan.get("salida") or None,
+                plan.get("regreso") or None,
+                int(plan.get("duracion_min") or 0),
+                float(plan.get("distancia_km") or 0),
+                int(plan.get("carga_min") or 0),
+                carga_seg > 120 * 60,
+                plan.get("modo_horario") or "flexible",
+                plan.get("jornada_inicio") or None,
+                plan.get("jornada_fin") or None,
+                ruta_id,
+            ),
+        )
+        cur.execute(
+            "DELETE FROM despacho_ruta_paradas WHERE id_ruta = %s", (ruta_id,))
+        for p in paradas:
+            id_pedido = numero_a_id[str(p.get("numero_pedido"))]
+            cur.execute(
+                """
+                INSERT INTO despacho_ruta_paradas
+                    (id_ruta, id_pedido, orden, hora_cita, llegada,
+                     inicio_entrega, fin_entrega, viaje_min, espera_min,
+                     distancia_km)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    ruta_id, id_pedido, int(p.get("orden") or 0),
+                    p.get("hora_cita") or None, p.get("llegada") or None,
+                    p.get("inicio_entrega") or None,
+                    p.get("fin_entrega") or None,
+                    int(p.get("viaje_min") or 0),
+                    int(p.get("espera_min") or 0),
+                    float(p.get("distancia_km") or 0),
+                ),
+            )
+        if propia:
+            conn.commit()
+        return {
+            "id_ruta": ruta_id, "paradas": len(paradas),
+            "salida": plan.get("salida") or "",
+            "regreso": plan.get("regreso") or "",
+            "carga_min": int(plan.get("carga_min") or 0),
+            "distancia_km": float(plan.get("distancia_km") or 0),
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def actualizar_bultos_pedido(id_pedido, bultos, usuario=None, conn=None):
+    """Guarda la cantidad de bultos de un pedido desde la tabla principal."""
+    from conexion import conectar_db, liberar_conexion
+
+    try:
+        n = int(bultos)
+    except Exception:
+        raise ValueError("La cantidad de bultos debe ser un número entero.")
+    if n < 0:
+        raise ValueError("La cantidad de bultos no puede ser negativa.")
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return 0
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            UPDATE despacho_pedidos
+            SET bultos = %s, actualizado_en = NOW(), actualizado_por = %s
+            WHERE id = %s
+            """,
+            (n, usuario or "", int(id_pedido)),
+        )
+        afectados = cur.rowcount or 0
+        if propia:
+            conn.commit()
+        return afectados
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def actualizar_bultos_varios(bultos_por_id, usuario=None, conn=None):
+    """Guarda en una sola transacción los bultos cargados después de autoasignar."""
+    from conexion import conectar_db, liberar_conexion
+
+    if not bultos_por_id:
+        return 0
+    datos = []
+    for idp, cant in bultos_por_id.items():
+        try:
+            n = int(cant)
+            clave = int(idp)
+        except Exception:
+            raise ValueError("Cantidad o pedido inválido en los bultos.")
+        if n < 0:
+            raise ValueError("La cantidad de bultos no puede ser negativa.")
+        datos.append((n, usuario or "", clave))
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return 0
+    try:
+        cur = conn.cursor()
+        cur.executemany(
+            """
+            UPDATE despacho_pedidos
+            SET bultos = %s, actualizado_en = NOW(), actualizado_por = %s
+            WHERE id = %s
+            """,
+            datos,
+        )
+        afectados = cur.rowcount or 0
+        if propia:
+            conn.commit()
+        return afectados
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def guardar_asignacion_automatica(fecha, viajes, usuario=None, conn=None):
+    """Reemplaza la asignación pendiente de una fecha por una propuesta automática.
+
+    ``viajes`` es la lista que devuelve el planificador automático. Cada viaje
+    trae id_vehiculo, paradas, salida/regreso y tiempos. Se ejecuta todo en una
+    sola transacción: o queda completa la nueva distribución o no cambia nada.
+    """
+    from conexion import conectar_db, liberar_conexion
+
+    if not viajes:
+        raise ValueError("La asignación automática no generó viajes.")
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT id, numero_pedido, COALESCE(bultos, 0), estado
+            FROM despacho_pedidos
+            WHERE fecha_entrega = %s
+              AND COALESCE(estado, '') NOT IN
+                  ('Entregado', 'Cancelado', 'Reprogramado',
+                   'Entrega fallida', 'En ruta')
+            FOR UPDATE
+            """,
+            (fecha,),
+        )
+        filas = cur.fetchall()
+        if not filas:
+            raise ValueError("No hay pedidos pendientes para esa fecha.")
+        pendientes = {int(r[0]): r for r in filas}
+        numero_a_id = {str(r[1]): int(r[0]) for r in filas}
+        # Validar que la propuesta use solo pedidos de esta fecha y no repita.
+        vistos = set()
+        for v in viajes:
+            if not v.get("id_vehiculo"):
+                raise ValueError("Un viaje no tiene móvil asignado.")
+            for p in v.get("paradas") or []:
+                clave = str(p.get("numero_pedido"))
+                if clave not in numero_a_id:
+                    raise ValueError(
+                        "La propuesta incluye un pedido que no pertenece a la fecha: %s"
+                        % clave)
+                idp = numero_a_id[clave]
+                if idp in vistos:
+                    raise ValueError("La propuesta repite el pedido %s." % clave)
+                vistos.add(idp)
+
+        _quitar_pedidos_de_rutas(cur, list(pendientes.keys()))
+        cur.execute(
+            """
+            UPDATE despacho_pedidos
+            SET id_vehiculo = NULL, actualizado_en = NOW(), actualizado_por = %s
+            WHERE id = ANY(%s)
+            """,
+            (usuario or "", list(pendientes.keys())),
+        )
+
+        for v in viajes:
+            ids = []
+            for p in v.get("paradas") or []:
+                ids.append(numero_a_id[str(p.get("numero_pedido"))])
+            bultos_por_pedido = {
+                i: int(pendientes[i][2] or 0) for i in ids
+            }
+            guardar_asignacion_con_ruta(
+                ids, int(v["id_vehiculo"]), bultos_por_pedido, v,
+                usuario=usuario or "", conn=conn)
+        activar_orden_ruta_auto(
+            fecha, usuario=usuario, conn=conn)
+        if propia:
+            conn.commit()
+        return {
+            "pedidos_pendientes": len(pendientes),
+            "asignados": len(vistos),
+            "viajes": len(viajes),
+            "pendientes_sin_ruta": len(pendientes) - len(vistos),
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def _config_despacho_actual(cur):
+    cur.execute("SELECT datos FROM despacho_configuracion WHERE id = 1 FOR UPDATE")
+    fila = cur.fetchone()
+    datos = fila[0] if fila else {}
+    if isinstance(datos, dict):
+        return dict(datos)
+    try:
+        return dict(json.loads(datos or "{}"))
+    except Exception:
+        return {}
+
+
+def activar_orden_ruta_auto(fecha, usuario=None, conn=None):
+    """Mantiene la tabla ordenada por ruta hasta terminar la fecha asignada."""
+    from conexion import conectar_db, liberar_conexion
+
+    if isinstance(fecha, datetime):
+        fdia = fecha.date()
+    elif isinstance(fecha, date):
+        fdia = fecha
+    else:
+        try:
+            fdia = datetime.strptime(str(fecha)[:10], "%Y-%m-%d").date()
+        except Exception:
+            raise ValueError("Fecha inválida para el orden por autoasignación.")
+    expira = datetime.combine(
+        fdia + timedelta(days=1), time.min) - timedelta(seconds=1)
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return
+    try:
+        cur = conn.cursor()
+        cfg = _config_despacho_actual(cur)
+        fechas = cfg.get("orden_ruta_auto")
+        if not isinstance(fechas, dict):
+            fechas = {}
+        fechas[fdia.isoformat()] = expira.isoformat(timespec="seconds")
+        cfg["orden_ruta_auto"] = fechas
+        cur.execute(
+            """
+            INSERT INTO despacho_configuracion
+                (id, datos, actualizado_en, actualizado_por)
+            VALUES (1, %s::jsonb, NOW(), %s)
+            ON CONFLICT (id) DO UPDATE SET
+                datos = EXCLUDED.datos,
+                actualizado_en = NOW(),
+                actualizado_por = EXCLUDED.actualizado_por
+            """,
+            (json.dumps(cfg, ensure_ascii=False, default=str), usuario or ""),
+        )
+        if propia:
+            conn.commit()
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def obtener_fechas_orden_ruta_auto(ahora=None, conn=None):
+    """Devuelve las fechas cuya vista por autoasignación sigue vigente."""
+    from conexion import conectar_db, liberar_conexion
+
+    if ahora is None:
+        ahora = datetime.now()
+    if isinstance(ahora, datetime) and ahora.tzinfo is not None:
+        ahora = ahora.replace(tzinfo=None)
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return set()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT datos FROM despacho_configuracion WHERE id = 1")
+        fila = cur.fetchone()
+        cfg = fila[0] if fila else {}
+        if not isinstance(cfg, dict):
+            cfg = json.loads(cfg or "{}")
+        fechas = cfg.get("orden_ruta_auto") or {}
+        activas = set()
+        for f, hasta in fechas.items():
+            try:
+                if datetime.fromisoformat(str(hasta).replace("Z", "")) >= ahora:
+                    activas.add(str(f))
+            except Exception:
+                pass
+        return activas
+    except Exception:
+        return set()
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def limpiar_datos_despacho(usuario=None, conn=None):
+    """Respalda y borra los datos operativos del módulo, sin tocar configuración.
+
+    Conserva tienda/puntos de partida, perfiles de unidades y configuración.
+    """
+    from pathlib import Path
+    from conexion import conectar_db, liberar_conexion
+
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    tablas_operativas = (
+        "despacho_ruta_paradas", "despacho_rutas", "despacho_eventos",
+        "despacho_posiciones", "despacho_pedido_detalle", "despacho_pedidos",
+        "despacho_ubicaciones", "despacho_importaciones", "despacho_cambios",
+        "despacho_geocache",
+    )
+    try:
+        cur = conn.cursor()
+        respaldo = {}
+        conteos = {}
+        for tabla in TABLAS_NUEVAS:
+            try:
+                cur.execute("SELECT * FROM %s" % tabla)
+                filas = cur.fetchall()
+                columnas = [d[0] for d in (cur.description or [])]
+                respaldo[tabla] = [dict(zip(columnas, f)) for f in filas]
+                conteos[tabla] = len(filas)
+            except Exception:
+                conn.rollback()
+                cur = conn.cursor()
+        try:
+            import app_paths
+            base = Path(app_paths.BASE_DIR) / "respaldos"
+            if not base.exists():
+                base = Path(app_paths.DATA_DIR) / "respaldos"
+        except Exception:
+            base = Path.cwd() / "respaldos"
+        base.mkdir(parents=True, exist_ok=True)
+        nombre = "despacho_operativo_%s.json" % datetime.now().strftime(
+            "%Y%m%d_%H%M%S")
+        ruta = base / nombre
+        with open(ruta, "w", encoding="utf-8") as fh:
+            json.dump({
+                "generado_en": datetime.now().isoformat(timespec="seconds"),
+                "usuario": usuario or "",
+                "tablas": respaldo,
+            }, fh, ensure_ascii=False, default=str, indent=1)
+        for tabla in tablas_operativas:
+            cur.execute("DELETE FROM %s" % tabla)
+        cfg_actual = _config_despacho_actual(cur)
+        if isinstance(cfg_actual.get("orden_ruta_auto"), dict):
+            cfg_actual.pop("orden_ruta_auto", None)
+            cur.execute(
+                """
+                UPDATE despacho_configuracion
+                SET datos = %s::jsonb, actualizado_en = NOW(),
+                    actualizado_por = %s
+                WHERE id = 1
+                """,
+                (json.dumps(cfg_actual, ensure_ascii=False, default=str),
+                 usuario or ""),
+            )
+        if propia:
+            conn.commit()
+        return {
+            "respaldo": str(ruta),
+            "eliminados": {t: conteos.get(t, 0) for t in tablas_operativas},
+            "conservados": [
+                "despacho_puntos_partida", "despacho_vehiculo_perfil",
+                "despacho_configuracion", "despacho_exclusiones_autoasignacion",
+            ],
+        }
+    except Exception:
+        conn.rollback()
         raise
     finally:
         if propia:
@@ -1389,6 +2559,94 @@ def _resultado_geocode_para_guardar(resultado):
     return elegido or {}
 
 
+def guardar_validacion_manual_ubicacion(id_pedido, direccion, distrito,
+                                         latitud, longitud, usuario=None,
+                                         conn=None):
+    """Valida una ubicación manualmente y permite corregir dirección o pin.
+
+    El pin queda marcado como manual para que el geocodificador automático no
+    lo sobrescriba. Actualiza la dirección y el distrito del pedido.
+    """
+    from conexion import conectar_db, liberar_conexion
+
+    direccion = str(direccion or "").strip()
+    distrito = str(distrito or "").strip()
+    if not direccion:
+        raise ValueError("La dirección no puede estar vacía.")
+    if not distrito:
+        raise ValueError("El distrito no puede estar vacío.")
+    try:
+        lat = float(str(latitud).strip().replace(",", "."))
+        lng = float(str(longitud).strip().replace(",", "."))
+    except Exception:
+        raise ValueError("La latitud y la longitud deben ser coordenadas válidas.")
+    if not (-90 <= lat <= 90) or not (-180 <= lng <= 180):
+        raise ValueError("Las coordenadas están fuera de rango.")
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, direccion, distrito FROM despacho_pedidos WHERE id = %s",
+            (int(id_pedido),))
+        anterior = cur.fetchone()
+        if not anterior:
+            raise ValueError("El pedido ya no existe.")
+        cur.execute(
+            """
+            UPDATE despacho_pedidos
+            SET direccion = %s, distrito = %s, actualizado_en = NOW(),
+                actualizado_por = %s
+            WHERE id = %s
+            """,
+            (direccion, distrito, usuario or "", int(id_pedido)))
+        cur.execute(
+            """
+            INSERT INTO despacho_ubicaciones
+                (id_pedido, direccion_normalizada, latitud, longitud,
+                 distrito_detectado, precision, estado, componentes, pin_manual,
+                 validado_por, validado_en, actualizado_en)
+            VALUES (%s, %s, %s, %s, %s, 'MANUAL', 'validada', '{}'::jsonb, TRUE,
+                    %s, NOW(), NOW())
+            ON CONFLICT (id_pedido) DO UPDATE SET
+                direccion_normalizada = EXCLUDED.direccion_normalizada,
+                latitud = EXCLUDED.latitud,
+                longitud = EXCLUDED.longitud,
+                distrito_detectado = EXCLUDED.distrito_detectado,
+                precision = 'MANUAL',
+                estado = 'validada',
+                componentes = '{}'::jsonb,
+                place_id = NULL,
+                pin_manual = TRUE,
+                validado_por = EXCLUDED.validado_por,
+                validado_en = NOW(),
+                actualizado_en = NOW()
+            """,
+            (int(id_pedido), direccion, lat, lng, distrito, usuario or ""))
+        if propia:
+            conn.commit()
+        return {
+            "id": int(id_pedido),
+            "direccion_anterior": anterior[1] or "",
+            "distrito_anterior": anterior[2] or "",
+            "direccion": direccion, "distrito": distrito,
+            "latitud": lat, "longitud": lng,
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
 def obtener_cache_geocodificacion(hash_consulta, conn=None):
     """Devuelve el resultado guardado si sigue vigente; si no, None."""
     from conexion import conectar_db, liberar_conexion
@@ -1457,6 +2715,121 @@ def guardar_cache_geocodificacion(hash_consulta, consulta, resultado, conn=None)
                 elegido.get("direccion_normalizada") or None,
                 elegido.get("lat"), elegido.get("lng"),
                 _json(resultado),
+            ),
+        )
+        if propia:
+            conn.commit()
+        return True
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return False
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def _clave_correccion_direccion(direccion, distrito):
+    from despacho_maps import normalizar_texto
+    return normalizar_texto(direccion) + "|" + normalizar_texto(distrito)
+
+
+def obtener_correccion_direccion(direccion, distrito, conn=None):
+    """Devuelve una corrección aprendida para esa dirección y distrito."""
+    from conexion import conectar_db, liberar_conexion
+
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return None
+    try:
+        clave = _clave_correccion_direccion(direccion, distrito)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT direccion_corregida, origen, latitud, longitud, precision
+            FROM despacho_correcciones_direccion
+            WHERE clave_original = %s
+            """,
+            (clave,),
+        )
+        r = cur.fetchone()
+        if not r:
+            return None
+        cur.execute(
+            """
+            UPDATE despacho_correcciones_direccion
+            SET usos = usos + 1, actualizado_en = NOW()
+            WHERE clave_original = %s
+            """,
+            (clave,),
+        )
+        if propia:
+            conn.commit()
+        return {
+            "direccion_corregida": r[0], "origen": r[1],
+            "latitud": r[2], "longitud": r[3], "precision": r[4],
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return None
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def guardar_correccion_direccion(direccion_original, distrito,
+                                  direccion_corregida, resultado,
+                                  origen="IA", conn=None):
+    """Aprende una corrección solo después de que Google la validó."""
+    from conexion import conectar_db, liberar_conexion
+
+    elegido = (resultado or {}).get("elegido") or {}
+    if str((resultado or {}).get("estado") or "") != "validada" or not elegido:
+        return False
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return False
+    try:
+        clave = _clave_correccion_direccion(direccion_original, distrito)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO despacho_correcciones_direccion
+                (clave_original, direccion_original, distrito,
+                 direccion_corregida, origen, latitud, longitud, place_id,
+                 precision, direccion_normalizada, usos, creado_en,
+                 actualizado_en)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, NOW(), NOW())
+            ON CONFLICT (clave_original) DO UPDATE SET
+                direccion_corregida = EXCLUDED.direccion_corregida,
+                origen = EXCLUDED.origen,
+                latitud = EXCLUDED.latitud,
+                longitud = EXCLUDED.longitud,
+                place_id = EXCLUDED.place_id,
+                precision = EXCLUDED.precision,
+                direccion_normalizada = EXCLUDED.direccion_normalizada,
+                usos = despacho_correcciones_direccion.usos + 1,
+                actualizado_en = NOW()
+            """,
+            (
+                clave, str(direccion_original or "").strip(),
+                str(distrito or "").strip(), str(direccion_corregida or "").strip(),
+                str(origen or "IA"),
+                elegido.get("lat"), elegido.get("lng"),
+                elegido.get("place_id") or None,
+                elegido.get("precision") or None,
+                elegido.get("direccion_normalizada") or None,
             ),
         )
         if propia:

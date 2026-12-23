@@ -538,9 +538,6 @@ def _evaluar_pedido(pedido):
     if not texto(pedido.get("cliente_nombre")):
         advertencias.append("Sin nombre de cliente.")
         incompleto = True
-    if not (texto(pedido.get("cliente_ruc")) or texto(pedido.get("cliente_codigo"))):
-        advertencias.append("Sin RUC o código de cliente.")
-        incompleto = True
     if not texto(pedido.get("contacto_telefono")):
         advertencias.append("Sin número de contacto.")
         incompleto = True

@@ -31,6 +31,9 @@ SERVICIO_LLAVERO = "ControlFlota"
 CLAVE_LLAVERO = "GOOGLE_MAPS_API_KEY"
 URL_GEOCODING = "https://maps.googleapis.com/maps/api/geocode/json"
 TIMEOUT_GEOCODING = 15
+URL_RUTAS_MATRIZ = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
+TIMEOUT_RUTAS = 45
+MATRIZ_LADO_MAX = 20
 
 
 class ErrorMaps(Exception):
@@ -53,7 +56,11 @@ def _leer_config():
 
 
 def obtener_clave(config=None):
-    """Devuelve (clave, origen) o ('', '')."""
+    """Devuelve (clave, origen) o ('', '').
+
+    La clave de Google Maps no se guarda en config_local.json: solo se lee del
+    entorno o del llavero protegido del sistema operativo.
+    """
     clave = str(os.environ.get("GOOGLE_MAPS_API_KEY", "") or "").strip()
     if clave:
         return clave, "variable de entorno GOOGLE_MAPS_API_KEY"
@@ -64,11 +71,6 @@ def obtener_clave(config=None):
                 return str(valor).strip(), "llavero del sistema"
         except Exception:
             pass
-    cfg = config if isinstance(config, dict) else _leer_config()
-    for nombre in ("google_maps_api_key", "maps_api_key", "GOOGLE_MAPS_API_KEY"):
-        valor = str(cfg.get(nombre) or "").strip()
-        if valor:
-            return valor, "config_local.json"
     return "", ""
 
 
@@ -79,11 +81,12 @@ def guardar_clave(clave):
     if keyring is None:
         raise ErrorMaps(
             "No está disponible el llavero del sistema (keyring). "
-            "Puede usar la variable de entorno GOOGLE_MAPS_API_KEY.")
+            "No se guardará la clave en texto plano.")
     try:
         keyring.set_password(SERVICIO_LLAVERO, CLAVE_LLAVERO, clave)
     except Exception as e:
-        raise ErrorMaps("No se pudo guardar la clave en el llavero: %s" % e)
+        raise ErrorMaps(
+            "No se pudo guardar la clave en el llavero del sistema: %s" % e)
     return True
 
 
@@ -131,6 +134,34 @@ def construir_consulta(direccion, distrito):
 def hash_consulta(consulta):
     return hashlib.sha256(
         normalizar_texto(consulta).encode("utf-8")).hexdigest()
+
+
+_MARCAS_FIN_DIRECCION = re.compile(
+    r"\b(?:A\s+LA\s+ESPALDA|URBANIZACI[OÓ]N|URB|DEPARTAMENTO|DEPARTMENT|"
+    r"DEPT|DEPTO|DPTO|DEPA|APARTAMENTO|APTO|INTERIOR|INT|PISO|OFICINA|REFERENCIA|REF|FRENTE|"
+    r"ALTURA|ESQUINA|ESQ|CRUCE|CUADRA|CDRA)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def direccion_para_reintento(direccion):
+    """Dirección más simple para un segundo intento cuando el primero falla.
+
+    Quita urbanización, departamento, torre/interior y referencias que suelen
+    confundir al geocodificador, y expande abreviaturas comunes. No se usa
+    para reemplazar el primer resultado: solo se prueba si el primero no
+    resultó confiable.
+    """
+    s = str(direccion or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"(?i)\bAVDA\.?\b", "Avenida", s)
+    s = re.sub(r"(?i)\bAV\.?\b", "Avenida", s)
+    s = re.sub(r"(?i)\bJR\.?\b", "Jirón", s)
+    s = re.sub(r"(?i)\bPJE\.?\b", "Pasaje", s)
+    s = _MARCAS_FIN_DIRECCION.split(s, maxsplit=1)[0]
+    s = s.strip(" ,.;-/")
+    return re.sub(r"\s+", " ", s)
 
 
 def _distrito_coincide(esperado, detectado, direccion_formateada=""):
@@ -188,7 +219,213 @@ def _get_json(url, params, timeout=TIMEOUT_GEOCODING):
         raise ErrorMaps("Respuesta no válida de Google Maps.")
 
 
-def geocodificar(direccion, distrito, clave=None):
+def _distrito_en_reversa(esperado, lat, lng, clave=None):
+    """Confirma el distrito del pedido con geocodificación inversa.
+
+    En Lima, la búsqueda directa a veces devuelve solo la localidad «Lima» y
+    omite el distrito. Se consulta la coordenada encontrada: primero la
+    geocodificación inversa normal y, si no basta, el área administrativa
+    de nivel 3 (el distrito político).
+    """
+    if lat is None or lng is None:
+        return None
+    clave = str(clave or "").strip() or obtener_clave()[0]
+    if not clave:
+        return None
+    for result_type in (None, "administrative_area_level_3"):
+        params = {
+            "latlng": "%s,%s" % (lat, lng),
+            "language": "es",
+            "region": "pe",
+            "key": clave,
+        }
+        if result_type:
+            params["result_type"] = result_type
+        try:
+            datos = _get_json(URL_GEOCODING, params)
+        except Exception:
+            continue
+        if str(datos.get("status") or "") != "OK":
+            continue
+        for r in (datos.get("results") or [])[:5]:
+            # Primero los nombres de componentes (distrito/localidad), luego
+            # la dirección formateada como respaldo.
+            textos = []
+            for comp in r.get("address_components") or []:
+                tipos = set(comp.get("types") or [])
+                if tipos & {
+                    "locality", "sublocality_level_1",
+                    "administrative_area_level_3",
+                    "administrative_area_level_2",
+                }:
+                    nombre = comp.get("long_name") or ""
+                    if nombre:
+                        textos.append(nombre)
+            formateada = r.get("formatted_address") or ""
+            if formateada:
+                textos.append(formateada)
+            for texto in textos:
+                if _distrito_coincide(esperado, "", texto):
+                    return texto
+    return None
+
+
+_PALABRAS_NO_CALLE = set("""
+    a al de del el la las los y en con por para e o un una
+    av avenida avda calle ca c jr jiron pasaje pje alle
+    urbanizacion urb res residencial edificio edif condominio condiminio
+    cond torre dpto depto departamento department depa int interior piso
+    oficina of mz manzana lote lt cuadra cdra esq esquina altura alt ref
+    referencia frente espalda cruce parque plaza alameda via prolongacion pro
+""".split())
+
+
+def _tokens_calle(texto):
+    return {
+        t for t in normalizar_texto(texto).split()
+        if t not in _PALABRAS_NO_CALLE and not t.isdigit() and len(t) >= 3
+    }
+
+
+def _numeros_calle(texto):
+    return set(re.findall(r"\d+", normalizar_texto(texto)))
+
+
+def _verificar_direccion_por_reversa(esperado, direccion, lat, lng, clave=None):
+    """Confirma distrito y, si hace falta, calle/número usando el punto inverso.
+
+    Algunos resultados de Geocoding traen ``partial_match=True`` o una
+    dirección formateada con la avenida cercana en vez de la calle del
+    condominio. La geocodificación inversa de la coordenada suele devolver la
+    calle real. Se exige que el distrito del pedido aparezca en la respuesta
+    inversa y que, para coincidencias parciales, también coincidan una palabra
+    de la calle y el número de puerta.
+    """
+    if lat is None or lng is None:
+        return {"distrito": False, "calle": False}
+    clave = str(clave or "").strip() or obtener_clave()[0]
+    if not clave:
+        return {"distrito": False, "calle": False}
+    base = {"latlng": "%s,%s" % (lat, lng), "language": "es",
+            "region": "pe", "key": clave}
+    try:
+        datos = _get_json(URL_GEOCODING, base)
+    except Exception:
+        return {"distrito": False, "calle": False}
+    resultados = list(datos.get("results") or [])
+    distrito_ok = False
+    distrito_nombre = ""
+    for r in resultados:
+        textos = []
+        for c in r.get("address_components") or []:
+            tipos = set(c.get("types") or [])
+            if tipos & {
+                "locality", "sublocality_level_1",
+                "administrative_area_level_3",
+                "administrative_area_level_2",
+            }:
+                textos.append(c.get("long_name") or "")
+        # El nombre del componente es el distrito limpio que se guarda;
+        # la dirección formateada queda como respaldo.
+        textos.append(r.get("formatted_address") or "")
+        for texto in textos:
+            if texto and _distrito_coincide(esperado, "", texto):
+                distrito_ok = True
+                distrito_nombre = texto
+                break
+        if distrito_ok:
+            break
+    if not distrito_ok:
+        # En Lima el distrito político puede estar solo como área administrativa
+        # de nivel 3 en una consulta inversa con result_type.
+        try:
+            datos3 = _get_json(URL_GEOCODING, dict(
+                base, result_type="administrative_area_level_3"))
+            for r in (datos3.get("results") or [])[:3]:
+                for c in r.get("address_components") or []:
+                    if "administrative_area_level_3" in (c.get("types") or []):
+                        nombre = c.get("long_name") or ""
+                        if nombre and _distrito_coincide(esperado, "", nombre):
+                            distrito_ok = True
+                            distrito_nombre = nombre
+                            break
+                if distrito_ok:
+                    break
+        except Exception:
+            pass
+    tokens_input = _tokens_calle(direccion)
+    numeros_input = _numeros_calle(direccion)
+    calle_ok = False
+    for r in resultados:
+        comp = _componentes(r)
+        texto_resultado = " ".join(
+            [r.get("formatted_address") or ""] +
+            list(comp.get("route") or []))
+        tokens_resultado = _tokens_calle(texto_resultado)
+        numeros_resultado = set()
+        for n in comp.get("street_number") or []:
+            numeros_resultado |= _numeros_calle(n)
+        if (tokens_input & tokens_resultado) and (
+                numeros_input & numeros_resultado):
+            calle_ok = True
+            break
+    return {
+        "distrito": distrito_ok,
+        "distrito_nombre": distrito_nombre,
+        "calle": calle_ok,
+    }
+
+
+_INICIO_LUGAR = re.compile(
+    r"^(?:edificio|edif|residencial|res|condominio|cond|centro comercial|cc|"
+    r"hospital|colegio|universidad|club)\b", re.IGNORECASE)
+
+
+def _es_nombre_de_lugar(direccion):
+    return bool(_INICIO_LUGAR.match(normalizar_texto(direccion)))
+
+
+def _lugar_coincide_resultado(resultado, direccion_limpia):
+    """Para edificios con nombre: exige que el nombre esencial esté en Google."""
+    elegido = (resultado or {}).get("elegido") or {}
+    comp = elegido.get("componentes") or {}
+    if not isinstance(comp, dict):
+        return False
+    texto = " ".join(
+        [elegido.get("direccion_normalizada") or ""] +
+        list(comp.get("route") or []))
+    tokens_limpios = _tokens_calle(direccion_limpia)
+    return bool(tokens_limpios and tokens_limpios <= _tokens_calle(texto))
+
+
+_TORRE = re.compile(r"\btorre\b", re.IGNORECASE)
+_FIN_IDENTIFICADOR_TORRE = {
+    "int", "interior", "dpto", "depto", "departamento", "department",
+    "dept", "piso", "oficina", "ref", "referencia", "frente", "alt",
+    "altura", "cdra", "cuadra", "urb", "urbanizacion",
+}
+
+
+def _identificador_torre(texto):
+    m = _TORRE.search(normalizar_texto(texto))
+    if not m:
+        return ""
+    tokens = re.findall(r"[a-z0-9]+", normalizar_texto(texto)[m.end():])
+    partes = []
+    for token in tokens:
+        if token in _FIN_IDENTIFICADOR_TORRE or len(partes) == 2:
+            break
+        partes.append(token)
+    return "".join(partes)
+
+
+def _torre_coincide(direccion, direccion_formateada):
+    """Devuelve True si la torre pedida aparece en el resultado de Google."""
+    torre = _identificador_torre(direccion)
+    return bool(torre and torre == _identificador_torre(direccion_formateada))
+
+
+def geocodificar(direccion, distrito, clave=None, _permitir_fallback=True):
     """Geocodifica una dirección y valida el distrito.
 
     Devuelve un dict con estado 'validada', 'revisar' o 'sin_resultado'.
@@ -231,10 +468,21 @@ def geocodificar(direccion, distrito, clave=None):
         parcial = bool(r.get("partial_match"))
         formateada = str(r.get("formatted_address") or "")
         coincide = _distrito_coincide(distrito, distrito_det, formateada)
+        torre_ok = _torre_coincide(direccion, formateada)
         confiable = (
-            not parcial
-            and precision in ("ROOFTOP", "RANGE_INTERPOLATED")
-            and coincide
+            (
+                not parcial
+                and precision in ("ROOFTOP", "RANGE_INTERPOLATED")
+                and coincide
+            )
+            or (
+                # Un edificio con nombre/torre puede devolver el centro de su
+                # propio huella como GEOMETRIC_CENTER. Solo se acepta si
+                # Google conserva el mismo identificador de torre pedido.
+                precision == "GEOMETRIC_CENTER"
+                and coincide
+                and torre_ok
+            )
         )
         candidato = {
             "lat": loc.get("lat"), "lng": loc.get("lng"),
@@ -245,6 +493,7 @@ def geocodificar(direccion, distrito, clave=None):
             "partial_match": parcial,
             "distrito_coincide": coincide,
             "confiable": confiable,
+            "torre_verificada": torre_ok,
             "componentes": comp,
         }
         if candidato["lat"] is None or candidato["lng"] is None:
@@ -252,6 +501,62 @@ def geocodificar(direccion, distrito, clave=None):
         candidatos.append(candidato)
 
     elegido = next((c for c in candidatos if c["confiable"]), None)
+    # Si Google no devolvió el distrito o marcó coincidencia parcial, se
+    # confirma con la coordenada. El distrito ya viene en la tabla y la
+    # geocodificación inversa también permite comprobar la calle real.
+    if not elegido:
+        for candidato in candidatos:
+            if candidato.get("precision") not in (
+                    "ROOFTOP", "RANGE_INTERPOLATED"):
+                continue
+            revisada = _verificar_direccion_por_reversa(
+                distrito, direccion, candidato.get("lat"),
+                candidato.get("lng"), clave)
+            if not revisada.get("distrito"):
+                continue
+            if candidato.get("partial_match") and not revisada.get("calle"):
+                continue
+            if revisada.get("distrito_nombre"):
+                candidato["distrito_detectado"] = revisada["distrito_nombre"]
+            if revisada.get("calle"):
+                candidato["calle_verificada_inversa"] = True
+            candidato["distrito_coincide"] = True
+            candidato["distrito_verificado"] = "geocodificacion_inversa"
+            candidato["confiable"] = True
+            elegido = candidato
+            break
+    # Si la dirección con departamento/referencia/urbanización no se pudo
+    # validar, se prueba una versión limpia. Esto evita, por ejemplo, que
+    # «JR EL BOSQUE 124 URB LAS CASUARINAS» desvíe el pin a otra calle.
+    if not elegido and _permitir_fallback:
+        direccion_limpia = direccion_para_reintento(direccion)
+        if (direccion_limpia
+                and normalizar_texto(direccion_limpia)
+                != normalizar_texto(direccion)):
+            por_reintento = geocodificar(
+                direccion_limpia, distrito, clave,
+                _permitir_fallback=False)
+            if por_reintento.get("estado") == "validada":
+                punto = por_reintento.get("elegido") or {}
+                confirmada = _verificar_direccion_por_reversa(
+                    distrito, direccion, punto.get("lat"), punto.get("lng"), clave)
+                es_lugar = (
+                    _es_nombre_de_lugar(direccion_limpia)
+                    and not punto.get("partial_match")
+                    and punto.get("precision") in ("ROOFTOP", "RANGE_INTERPOLATED")
+                    and _lugar_coincide_resultado(por_reintento, direccion_limpia)
+                )
+                if confirmada.get("distrito") and (
+                        confirmada.get("calle") or es_lugar):
+                    if confirmada.get("calle"):
+                        punto["calle_verificada_inversa"] = True
+                    if es_lugar:
+                        punto["lugar_verificado"] = True
+                    if confirmada.get("distrito_nombre"):
+                        punto["distrito_detectado"] = confirmada["distrito_nombre"]
+                    por_reintento["consulta_principal"] = consulta
+                    por_reintento["consulta_reintento"] = por_reintento.get("consulta")
+                    return por_reintento
     estado = "validada" if elegido else ("revisar" if candidatos else "sin_resultado")
     if not candidatos:
         mensaje = "Google no devolvió coordenadas utilizables."
@@ -267,3 +572,123 @@ def geocodificar(direccion, distrito, clave=None):
         "candidatos": candidatos,
         "mensaje": mensaje,
     }
+
+
+# =========================================================
+# ROUTES API — MATRIZ DE TIEMPOS CON TRÁFICO
+# =========================================================
+def _post_json(url, payload, headers, timeout=TIMEOUT_RUTAS):
+    """Envía JSON a Google y devuelve la respuesta decodificada.
+
+    La clave va en el encabezado X-Goog-Api-Key, nunca en la URL ni en los
+    mensajes de error.
+    """
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as respuesta:
+            cuerpo = respuesta.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        detalle = ""
+        try:
+            detalle = e.read().decode("utf-8", "replace")[:1200]
+        except Exception:
+            pass
+        mensaje = detalle
+        try:
+            error = (json.loads(detalle) or {}).get("error") or {}
+            mensaje = error.get("message") or detalle
+            estado = error.get("status") or str(e.code)
+            raise ErrorMaps("Google Routes API: %s. %s" % (estado, mensaje))
+        except ErrorMaps:
+            raise
+        except Exception:
+            raise ErrorMaps("Google Routes API respondió HTTP %s. %s" % (e.code, mensaje))
+    except Exception as e:
+        raise ErrorMaps("No se pudo conectar con Google Routes API: %s" % e)
+    try:
+        return json.loads(cuerpo)
+    except Exception:
+        raise ErrorMaps("Respuesta no válida de Google Routes API.")
+
+
+def matriz_rutas(origenes, destinos, clave=None, departure_time=None):
+    """Devuelve la matriz de tiempo/distancia de Routes API con tráfico.
+
+    ``origenes`` y ``destinos`` son listas de (latitud, longitud). El
+    resultado es una matriz [origen][destino] con:
+        {"duration_sec": 1234, "distance_m": 5678}
+    o None si Google no devolvió una ruta para ese par.
+
+    Se divide en bloques de 20 x 20 para respetar el límite de la API.
+    ``departure_time`` es un RFC3339 con zona horaria (por ejemplo
+    ``2026-12-23T08:00:00-05:00``); si no se envía, Google usa el tráfico
+    actual. Una fecha pasada no debe enviarse.
+    """
+    clave = str(clave or "").strip() or obtener_clave()[0]
+    if not clave:
+        raise ErrorMaps(
+            "No hay clave de Google Maps configurada. "
+            "Use «🗺 Google Maps» para cargarla.")
+    if not origenes or not destinos:
+        return []
+    origenes = list(origenes)
+    destinos = list(destinos)
+    matriz = [[None for _ in destinos] for _ in origenes]
+
+    def _waypoint(coord):
+        lat, lng = coord
+        return {"waypoint": {"location": {"latLng": {
+            "latitude": float(lat), "longitude": float(lng)}}}}
+
+    for i0 in range(0, len(origenes), MATRIZ_LADO_MAX):
+        for j0 in range(0, len(destinos), MATRIZ_LADO_MAX):
+            bloque_o = origenes[i0:i0 + MATRIZ_LADO_MAX]
+            bloque_d = destinos[j0:j0 + MATRIZ_LADO_MAX]
+            payload = {
+                "origins": [_waypoint(c) for c in bloque_o],
+                "destinations": [_waypoint(c) for c in bloque_d],
+                "travelMode": "DRIVE",
+                "routingPreference": "TRAFFIC_AWARE",
+                "languageCode": "es",
+                "units": "METRIC",
+            }
+            if departure_time:
+                payload["departureTime"] = str(departure_time)
+            datos = _post_json(
+                URL_RUTAS_MATRIZ, payload,
+                {
+                    "Content-Type": "application/json",
+                    "X-Goog-Api-Key": clave,
+                    "X-Goog-FieldMask":
+                        "originIndex,destinationIndex,duration,"
+                        "distanceMeters,status,condition",
+                })
+            if not isinstance(datos, list):
+                detalle = ""
+                try:
+                    detalle = ((datos or {}).get("error") or {}).get("message") or ""
+                except Exception:
+                    detalle = str(datos)[:300]
+                raise ErrorMaps("Google Routes API no devolvió una matriz. " + detalle)
+            for e in datos:
+                try:
+                    oi = int(e.get("originIndex"))
+                    di = int(e.get("destinationIndex"))
+                    dur = str(e.get("duration") or "")
+                    cond = str(e.get("condition") or "")
+                    if dur.endswith("s"):
+                        dur = dur[:-1]
+                    segundos = int(round(float(dur)))
+                    if cond and cond != "ROUTE_EXISTS":
+                        continue
+                    if segundos < 0:
+                        continue
+                    matriz[i0 + oi][j0 + di] = {
+                        "duration_sec": segundos,
+                        "distance_m": int(e.get("distanceMeters") or 0),
+                    }
+                except Exception:
+                    continue
+    return matriz

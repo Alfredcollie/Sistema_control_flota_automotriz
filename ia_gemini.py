@@ -1481,6 +1481,99 @@ def leer_comprobante_pago(ruta, config=None, max_paginas=1, cliente=None,
 # =========================================================
 # 🩺 DIAGNÓSTICO / PRUEBA DE CONEXIÓN
 # =========================================================
+def corregir_direccion_geocodificacion(direccion, distrito, contexto="",
+                                        config=None, timeout_ms=18000):
+    """Pide a Gemini sugerencias para corregir una dirección de despacho.
+
+    Solo sugiere texto; quien llama debe validar cada sugerencia con Google
+    antes de usarla. No recibe nombres, teléfonos ni otros datos del cliente.
+    """
+    global ULTIMO_ERROR, ULTIMO_MODELO
+    direccion = str(direccion or "").strip()
+    distrito = str(distrito or "").strip()
+    if not direccion or not distrito:
+        return {"ok": False, "sugerencias": [],
+                "error": "Falta dirección o distrito."}
+    cfg = _leer_config(config)
+    clave, _origen = obtener_clave(cfg)
+    if not clave:
+        return {"ok": False, "sugerencias": [],
+                "error": "No hay GEMINI_API_KEY configurada."}
+    prompt = """Eres un corrector de direcciones de Lima, Perú. Ayuda a que Google
+Maps encuentre con precisión una dirección de entrega.
+
+Datos del pedido:
+- Dirección original: %s
+- Distrito: %s
+- Ciudad: Lima, Perú
+- Resultado débil que devolvió Google: %s
+
+Reglas:
+- Conserva el nombre de la calle y el número de puerta. No cambies el lugar
+  por otro ni inventes calles, números ni referencias.
+- Puedes expandir abreviaturas (JR → Jirón, AV → Avenida, PJE → Pasaje),
+  corregir tildes u ortografía evidente y añadir el tipo de vía que falte
+  (Jirón, Avenida, Calle, Pasaje).
+- Puedes quitar departamento, interior, urbanización o referencias que
+  confundan la búsqueda.
+- Devuelve máximo 3 sugerencias, de la más probable a la menos probable.
+- Devuelve SOLO este JSON, sin texto adicional:
+{"sugerencias":[{"direccion":"...","motivo":"..."}]}
+""" % (
+        json.dumps(direccion, ensure_ascii=False),
+        json.dumps(distrito, ensure_ascii=False),
+        json.dumps(str(contexto or "sin resultado confiable"), ensure_ascii=False),
+    )
+    try:
+        cliente = crear_cliente(clave, timeout_ms=timeout_ms)
+    except Exception as e:
+        return {"ok": False, "sugerencias": [],
+                "error": "No se pudo crear el cliente Gemini: %s" % e}
+    modelos = []
+    for nombre in (
+            "gemini-flash-lite-latest", "gemini-flash-latest",
+            "gemini-3.1-flash-lite-preview", "gemini-3-flash-preview"):
+        if nombre not in modelos:
+            modelos.append(nombre)
+    for nombre in _modelos(cfg):
+        if nombre not in modelos:
+            modelos.append(nombre)
+    errores = []
+    for modelo in modelos[:4]:
+        try:
+            respuesta = _generar(cliente, modelo, prompt)
+            texto = (getattr(respuesta, "text", "") or "").strip()
+            datos = _json_de_texto(texto)
+            if not isinstance(datos, dict):
+                errores.append("%s: sin JSON" % modelo)
+                continue
+            sugerencias = []
+            vistos = set()
+            for item in (datos.get("sugerencias") or []):
+                if isinstance(item, dict):
+                    d = str(item.get("direccion") or "").strip()
+                    motivo = str(item.get("motivo") or "").strip()
+                else:
+                    d, motivo = str(item or "").strip(), ""
+                clave_d = normalizar_texto(d) if "normalizar_texto" in globals() else d.lower()
+                if d and clave_d not in vistos:
+                    vistos.add(clave_d)
+                    sugerencias.append({"direccion": d, "motivo": motivo})
+                if len(sugerencias) >= 3:
+                    break
+            if sugerencias:
+                ULTIMO_MODELO = modelo
+                ULTIMO_ERROR = ""
+                return {"ok": True, "sugerencias": sugerencias,
+                        "modelo": modelo, "error": ""}
+            errores.append("%s: respuesta sin sugerencias" % modelo)
+        except Exception as e:
+            ULTIMO_ERROR = "%s: %s" % (modelo, e)
+            errores.append(ULTIMO_ERROR)
+    return {"ok": False, "sugerencias": [],
+            "error": "; ".join(errores)[:1000]}
+
+
 def probar_conexion(config=None, cliente=None, timeout_ms=30000):
     """Comprueba que la clave funcione y devuelve (ok, detalle)."""
     cfg = _leer_config(config)
