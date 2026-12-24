@@ -142,7 +142,7 @@ def _agregar_pareto(frente, tiempo, costo, camino):
     frente[:] = nuevos
 
 
-def _resolver_exacto(matriz, paradas, base=0):
+def _resolver_exacto(matriz, paradas, base=0, primera_parada=None):
     """DP de etiquetas para pocas paradas (objetivo: minimizar tiempo de viaje).
 
     El estado (máscara, última) guarda frentes Pareto (hora tras servir,
@@ -154,6 +154,8 @@ def _resolver_exacto(matriz, paradas, base=0):
              for fila in matriz]
     estados = {}
     for j, p in enumerate(paradas):
+        if primera_parada is not None and j != primera_parada:
+            continue
         viaje_b = viaje[base][j + 1]
         if viaje_b is None:
             continue
@@ -232,7 +234,7 @@ def _costo_orden(orden, viaje, paradas, base=0, devolver_tiempos=False):
     return costo
 
 
-def _resolver_heuristico(matriz, paradas, base=0):
+def _resolver_heuristico(matriz, paradas, base=0, primera_parada=None):
     """Inserción por menor costo + mejoras locales para muchas paradas.
 
     No garantiza el óptimo matemático, pero sí una secuencia factible con
@@ -242,12 +244,30 @@ def _resolver_heuristico(matriz, paradas, base=0):
     n = len(paradas)
     viaje = [[None if x is None else x["duration_sec"] for x in fila]
              for fila in matriz]
-    orden = []
-    for j in sorted(range(n), key=lambda k: (paradas[k]["objetivo"],
-                                               paradas[k]["temprano"])):
+    if primera_parada is not None:
+        if _costo_orden([primera_parada], viaje, paradas, base) is None:
+            return None
+        orden = [primera_parada]
+        pendientes = sorted(
+            (j for j in range(n) if j != primera_parada),
+            key=lambda k: (paradas[k]["objetivo"], paradas[k]["temprano"]))
+    else:
+        orden = []
+        pendientes = sorted(
+            range(n),
+            key=lambda k: (paradas[k]["objetivo"], paradas[k]["temprano"]))
+
+    def respeta_primera(candidato):
+        return (primera_parada is None
+                or (candidato and candidato[0] == primera_parada))
+
+    for j in pendientes:
         mejor = None
-        for pos in range(len(orden) + 1):
+        for pos in range(1 if primera_parada is not None else 0,
+                         len(orden) + 1):
             candidato = orden[:pos] + [j] + orden[pos:]
+            if not respeta_primera(candidato):
+                continue
             costo = _costo_orden(candidato, viaje, paradas, base)
             if costo is not None and (mejor is None or costo < mejor[0]):
                 mejor = (costo, candidato)
@@ -269,6 +289,8 @@ def _resolver_heuristico(matriz, paradas, base=0):
                 cand = orden[:]
                 x = cand.pop(i)
                 cand.insert(j, x)
+                if not respeta_primera(cand):
+                    continue
                 c = costo(cand)
                 if c is not None and c < actual and (
                         mejor_cambio is None or c < mejor_cambio[0]):
@@ -278,6 +300,8 @@ def _resolver_heuristico(matriz, paradas, base=0):
             for j in range(i + 1, n):
                 cand = orden[:]
                 cand[i], cand[j] = cand[j], cand[i]
+                if not respeta_primera(cand):
+                    continue
                 c = costo(cand)
                 if c is not None and c < actual and (
                         mejor_cambio is None or c < mejor_cambio[0]):
@@ -286,6 +310,8 @@ def _resolver_heuristico(matriz, paradas, base=0):
         for i in range(n - 1):
             for j in range(i + 1, n):
                 cand = orden[:i] + list(reversed(orden[i:j + 1])) + orden[j + 1:]
+                if not respeta_primera(cand):
+                    continue
                 c = costo(cand)
                 if c is not None and c < actual and (
                         mejor_cambio is None or c < mejor_cambio[0]):
@@ -510,13 +536,21 @@ def _particion_por_tiempo(paradas_originales, paradas, inicio, matriz, viaje,
 def _planificar_con_matriz(matriz, paradas_originales, inicio, *,
                            tolerancia_antes_min=TOLERANCIA_ANTES_MIN,
                            servicio_min=SERVICIO_MIN,
-                           salida_forzada=None, ventana_dia=None):
+                           salida_forzada=None, ventana_dia=None,
+                           primera_parada=None):
     """Parte pura del planificador (la usa también para pruebas)."""
     if not paradas_originales:
         raise ErrorRuta("No hay paradas pendientes para planificar.")
     paradas = _paradas_base(paradas_originales, tolerancia_antes_min,
                             servicio_min, ventana_dia=ventana_dia)
     n = len(paradas)
+    if primera_parada is not None:
+        try:
+            primera_parada = int(primera_parada)
+        except Exception:
+            raise ErrorRuta("La primera parada indicada no es válida.")
+        if primera_parada < 0 or primera_parada >= n:
+            raise ErrorRuta("La primera parada indicada no es válida.")
     if len(matriz) < n + 1:
         raise ErrorRuta("La matriz de viaje no corresponde a las paradas.")
     viaje = [[None if x is None else int(x["duration_sec"]) for x in fila]
@@ -524,9 +558,11 @@ def _planificar_con_matriz(matriz, paradas_originales, inicio, *,
     distancias = [[0 if x is None else int(x.get("distance_m") or 0)
                    for x in fila] for fila in matriz]
     if n <= MAX_PARADAS_EXACTO:
-        orden = _resolver_exacto(matriz, paradas)
+        orden = _resolver_exacto(
+            matriz, paradas, primera_parada=primera_parada)
     else:
-        orden = _resolver_heuristico(matriz, paradas)
+        orden = _resolver_heuristico(
+            matriz, paradas, primera_parada=primera_parada)
     if orden is None:
         raise ErrorRuta(
             "No hay una secuencia que cumpla las ventanas de tiempo "

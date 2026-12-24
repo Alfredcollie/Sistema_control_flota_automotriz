@@ -5,10 +5,17 @@ Reglas confirmadas:
 - AM = pedidos con hora de referencia antes de 12:00; PM = desde 12:00.
   El corte es una clasificación: no es un plazo rígido de entrega.
 - Se reasigna todo lo pendiente de la fecha entre las unidades habilitadas.
-- Se parte de los pedidos más lejanos y se agrupa por distrito (zona).
+- Se agrupa por distrito y se empieza por la dirección más cercana a la
+  central; cada viaje debe iniciar en su parada más cercana a la central.
+- Los pedidos con la misma dirección y distrito son un grupo indivisible:
+  salen juntos en el mismo viaje. Si el grupo mezcla AM y PM, se compara
+  su tiempo total de recorrido en AM y PM y se elige el menor.
 - Cada viaje sale y vuelve a la tienda. El tiempo con carga (salida hasta
   terminar la última entrega) apunta a 120 minutos y nunca supera 150.
 - Una unidad puede hacer varios viajes: al regresar queda libre otra vez.
+- Las salidas se agrupan en tandas cada 30 minutos: en cada tanda pueden
+  salir a la vez todas las unidades disponibles y la que regresa puede
+  salir en otra tanda.
 - Los días y unidades son flexibles; no se usan horas exactas de cita.
 
 El módulo no guarda por sí mismo: devuelve la propuesta. El escritorio la
@@ -16,6 +23,8 @@ muestra y solo la guarda si el usuario la acepta.
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from datetime import datetime, date as _date
 
 import despacho_rutas as rutas
@@ -67,9 +76,26 @@ def _hora_pedido(p):
         return 0
 
 
+def _normalizar_texto(valor):
+    texto = unicodedata.normalize("NFKD", str(valor or ""))
+    texto = "".join(ch for ch in texto if not unicodedata.combining(ch))
+    texto = re.sub(r"[^0-9a-z]+", " ", texto.casefold())
+    return " ".join(texto.split())
+
+
+def _clave_direccion(pedido):
+    """Clave para agrupar una misma dirección dentro de su distrito."""
+    direccion = _normalizar_texto(pedido.get("direccion"))
+    distrito = _normalizar_texto(pedido.get("distrito"))
+    if not direccion:
+        return ("sin_direccion", distrito, str(pedido.get("id")))
+    return (distrito, direccion)
+
+
 def _submatriz(matriz, indices):
     nodos = [0] + [j + 1 for j in indices]
     return [[matriz[a][b] for b in nodos] for a in nodos]
+
 
 
 def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
@@ -77,7 +103,14 @@ def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
                               servicio_min=5, max_optimo_min=MAX_OPTIMO_MIN,
                               max_permitido_min=MAX_PERMITIDO_MIN,
                               separacion_salidas_min=SEPARACION_SALIDAS_MIN):
-    """Devuelve una propuesta de rutas para todos los pedidos de una fecha."""
+    """Devuelve una propuesta de rutas para todos los pedidos de una fecha.
+
+    Los pedidos con la misma dirección y distrito forman un grupo indivisible.
+    Se agrupa por distrito y, si un grupo mezcla AM/PM, se comparan ambos
+    turnos para escoger el de menor tiempo total de recorrido. Cada viaje
+    comienza por su parada más cercana a la central (menor tiempo de viaje)
+    y el resto de paradas se optimiza por duración.
+    """
     if not pedidos:
         raise ErrorAuto("No hay pedidos pendientes para asignar.")
     if not unidades:
@@ -100,149 +133,299 @@ def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
         raise ErrorAuto("Routes API no devolvió la matriz de tiempos.")
     viaje = [[None if x is None else int(x["duration_sec"]) for x in fila]
              for fila in matriz]
+    distancias = [[0 if x is None else int(x.get("distance_m") or 0)
+                   for x in fila] for fila in matriz]
 
     max_optimo_seg = int(max_optimo_min) * 60
     max_permitido_seg = int(max_permitido_min) * 60
     inicio_seg = _inicio_jornada(fecha_real, ahora=ahora)
-    estados = []
+    separacion_seg = max(0, int(separacion_salidas_min) * 60)
+    plantillas_unidades = []
     for i, u in enumerate(unidades):
         uid = u.get("id")
         if uid is None:
             continue
-        estados.append({
+        plantillas_unidades.append({
             "id": int(uid), "placa": str(u.get("placa") or ""),
             "disponible": inicio_seg, "viajes": 0, "indice": i,
             "max_pedidos": int(u.get("max_pedidos_viaje") or 0),
         })
-    if not estados:
+    if not plantillas_unidades:
         raise ErrorAuto("Las unidades no tienen identificador válido.")
 
-    bloques = {"AM": [], "PM": []}
+    # Grupos indivisibles: misma dirección normalizada dentro del distrito.
+    grupos = []
+    clave_grupo = {}
     for j, p in enumerate(pedidos):
-        bloques["AM" if _hora_pedido(p) < CORTE_AM else "PM"].append(j)
+        clave_dir = _clave_direccion(p)
+        if clave_dir not in clave_grupo:
+            clave_grupo[clave_dir] = len(grupos)
+            grupos.append([])
+        grupos[clave_grupo[clave_dir]].append(j)
+    distrito_g = []
+    for g, indices in enumerate(grupos):
+        distrito = _normalizar_texto(pedidos[indices[0]].get("distrito"))
+        distrito_g.append(distrito or "__sin_distrito_%d__" % g)
+    bloques_g = []
+    for indices in grupos:
+        bloques_g.append({
+            "AM" if _hora_pedido(pedidos[j]) < CORTE_AM else "PM"
+            for j in indices
+        })
+    mixtos = [g for g, bloques in enumerate(bloques_g)
+              if len(bloques) > 1]
+
+    def _prioridad_central(indice):
+        tiempo = viaje[0][indice + 1]
+        distancia = distancias[0][indice + 1]
+        if tiempo is None:
+            return (1, 0, 0)
+        return (0, int(tiempo), int(distancia or 0))
+
+    proximidad_g = [
+        min(_prioridad_central(j) for j in indices)
+        for indices in grupos
+    ]
 
     def plan_sub(indices, salida):
+        inds = list(indices)
+        # El optimizador recibe la primera parada fijada: la más cercana a
+        # la central por tiempo de viaje. Las demás se optimizan por tiempo.
+        pos_primera = min(
+            range(len(inds)),
+            key=lambda k: (_prioridad_central(inds[k]), inds[k]))
         return rutas._planificar_con_matriz(
-            _submatriz(matriz, indices),
-            [pedidos[j] for j in indices], inicio,
+            _submatriz(matriz, inds),
+            [pedidos[j] for j in inds], inicio,
             tolerancia_antes_min=rutas.TOLERANCIA_ANTES_MIN,
             servicio_min=servicio_min, salida_forzada=int(salida),
-            ventana_dia=ventana)
+            ventana_dia=ventana, primera_parada=pos_primera)
 
-    def armar_viaje(restantes, salida, max_pedidos=0):
-        if salida >= JORNADA_FIN:
+    def armar_viaje(restantes, salida, max_pedidos=0,
+                    zona_obligatoria=None):
+        if not restantes or salida >= JORNADA_FIN:
             return None
-        # Semilla: el pedido más lejano que al menos quepa solo en ≤150.
-        orden_lejania = sorted(
-            restantes,
-            key=lambda j: (viaje[0][j + 1] if viaje[0][j + 1] is not None else -1),
-            reverse=True)
+        candidatos = list(restantes)
+        if zona_obligatoria is not None:
+            propios = [g for g in restantes
+                       if distrito_g[g] == zona_obligatoria]
+            if propios:
+                candidatos = propios
+        candidatos.sort(key=lambda g: (proximidad_g[g], g))
+
+        # Semilla: el grupo de dirección más cercano a la central que quepa
+        # solo en el máximo permitido.
         semilla = None
-        plan = None
-        for j in orden_lejania:
-            if j not in restantes:
+        for g in candidatos:
+            miembros = grupos[g]
+            if max_pedidos and len(miembros) > max_pedidos:
                 continue
             try:
-                r = plan_sub([j], salida)
+                r = plan_sub(miembros, salida)
             except rutas.ErrorRuta:
                 continue
             if (r.get("carga_seg") or 0) <= max_permitido_seg:
-                semilla, plan = j, r
+                semilla = g
+                actual = list(miembros)
+                plan = r
+                grupos_actuales = [g]
+                zona_actual = distrito_g[g]
                 break
         if semilla is None:
             return None
-        actual = [semilla]
-        zona = str(pedidos[semilla].get("distrito") or "").strip()
         if max_pedidos and len(actual) >= max_pedidos:
-            return actual, plan
-        # Si la propia semilla ya pasa de 120, no se le agrega más carga.
+            return grupos_actuales, plan, zona_actual
         if (plan.get("carga_seg") or 0) > max_optimo_seg:
-            return actual, plan
+            return grupos_actuales, plan, zona_actual
 
         while True:
             if max_pedidos and len(actual) >= max_pedidos:
                 break
-            restantes_sin = [j for j in restantes if j not in actual]
+            restantes_sin = [g for g in restantes
+                             if g not in grupos_actuales]
             if not restantes_sin:
                 break
-            misma = [j for j in restantes_sin
-                     if str(pedidos[j].get("distrito") or "").strip() == zona]
-            otras = [j for j in restantes_sin if j not in misma]
-            elegido = None
-            for pool in (misma, otras):
-                mejor = None
-                for j in pool:
-                    try:
-                        r = plan_sub(actual + [j], salida)
-                    except rutas.ErrorRuta:
-                        continue
-                    if (r.get("carga_seg") or 0) > max_optimo_seg:
-                        continue
-                    # Preferir la menor duración total del viaje (menos tiempo).
-                    clave_r = (float(r.get("duracion_min") or 0),
-                               float(r.get("distancia_km") or 0))
-                    if mejor is None or clave_r < mejor[0]:
-                        mejor = (clave_r, j, r)
-                if mejor is not None:
-                    elegido = mejor
-                    break
-            if elegido is None:
+            mismas = [g for g in restantes_sin
+                      if distrito_g[g] == zona_actual]
+            # Mientras haya pedidos del distrito activo, no se mezcla otro
+            # distrito. Solo cuando ya no queda ninguno se completa el viaje.
+            pool = mismas if mismas else restantes_sin
+            mejor = None
+            for g in pool:
+                miembros = grupos[g]
+                if (max_pedidos
+                        and len(actual) + len(miembros) > max_pedidos):
+                    continue
+                try:
+                    r = plan_sub(actual + miembros, salida)
+                except rutas.ErrorRuta:
+                    continue
+                if (r.get("carga_seg") or 0) > max_optimo_seg:
+                    continue
+                clave_r = (float(r.get("duracion_min") or 0),
+                           float(r.get("distancia_km") or 0), g)
+                if mejor is None or clave_r < mejor[0]:
+                    mejor = (clave_r, g, r, miembros)
+            if mejor is None:
                 break
-            _clave, j, plan = elegido
-            actual.append(j)
-        return actual, plan
+            _clave, g, plan, miembros = mejor
+            actual.extend(miembros)
+            grupos_actuales.append(g)
+            if not mismas:
+                # Al agotar el distrito anterior, el nuevo distrito pasa a
+                # ser el activo para seguir agrupándolo.
+                zona_actual = distrito_g[g]
+        return grupos_actuales, plan, zona_actual
 
-    rutas_res = []
-    sin_asignar = []
-    separacion_seg = max(0, int(separacion_salidas_min) * 60)
-    prox_salida = inicio_seg
-    for bloque in ("AM", "PM"):
-        restantes = list(bloques[bloque])
-        if bloque == "PM":
-            # PM se despacha después del mediodía, pero sin plazo rígido.
-            for e in estados:
-                e["disponible"] = max(e["disponible"], CORTE_AM)
-        while restantes:
-            u = min(estados, key=lambda e: (e["disponible"], e["viajes"], e["id"]))
-            if u["disponible"] >= JORNADA_FIN:
-                break
-            salida_objetivo = max(u["disponible"], prox_salida)
-            if salida_objetivo >= JORNADA_FIN:
-                break
-            armado = armar_viaje(
-                restantes, salida_objetivo, u.get("max_pedidos") or 0)
-            if not armado:
-                break
-            indices, r = armado
-            u["viajes"] += 1
-            r["id_vehiculo"] = u["id"]
-            r["placa"] = u["placa"]
-            r["bloque"] = bloque
-            r["viaje_num"] = u["viajes"]
-            r["inicio_jornada"] = rutas._hhmm(inicio_seg)
-            r["max_permitido_min"] = int(max_permitido_min)
-            rutas_res.append(r)
-            restantes = [j for j in restantes if j not in indices]
-            u["disponible"] = int(r.get("regreso_seg") or u["disponible"])
-            prox_salida = max(
-                prox_salida,
-                int(r.get("salida_seg") or salida_objetivo) + separacion_seg)
-        for j in restantes:
-            sin_asignar.append({
-                "id": pedidos[j].get("id"),
-                "numero_pedido": pedidos[j].get("numero_pedido"),
-                "cliente_nombre": pedidos[j].get("cliente_nombre") or "",
-                "distrito": pedidos[j].get("distrito") or "",
-                "motivo": ("No cabe en un viaje de hasta %d min o ya no hay "
-                           "una unidad disponible dentro de la jornada."
-                           % int(max_permitido_min)),
-            })
+    def ejecutar_plan(grupos_por_bloque):
+        estados = [dict(e) for e in plantillas_unidades]
+        rutas_res = []
+        sin_asignar = []
+        # Tandas de salida: cada 30 minutos pueden salir a la vez todas las
+        # unidades disponibles. La que ya regresó puede salir en otra tanda.
+        hora_tanda = inicio_seg
+        paso_tanda = separacion_seg if separacion_seg > 0 else 60
+        for bloque in ("AM", "PM"):
+            restantes = list(grupos_por_bloque[bloque])
+            if bloque == "PM":
+                for e in estados:
+                    e["disponible"] = max(e["disponible"], CORTE_AM)
+                hora_tanda = max(hora_tanda, CORTE_AM)
+            zona_activa = None
+            while restantes and hora_tanda < JORNADA_FIN:
+                # Cada unidad disponible en esta hora puede hacer un viaje
+                # en la misma tanda; no se espera a que vuelva la anterior.
+                disponibles = sorted(
+                    [e for e in estados
+                     if e["disponible"] <= hora_tanda],
+                    key=lambda e: (e["viajes"], e["id"]))
+                if not disponibles:
+                    hora_tanda += paso_tanda
+                    continue
+                for u in disponibles:
+                    if not restantes:
+                        break
+                    armado = armar_viaje(
+                        restantes, hora_tanda,
+                        u.get("max_pedidos") or 0, zona_activa)
+                    if not armado and zona_activa is not None:
+                        # Si la zona pendiente no cabe en esta unidad, se
+                        # intenta aprovechar la unidad con otros grupos sin
+                        # perder la prioridad para los siguientes viajes.
+                        armado = armar_viaje(
+                            restantes, hora_tanda,
+                            u.get("max_pedidos") or 0, None)
+                    if not armado:
+                        continue
+                    grupos_e, r, zona_final = armado
+                    u["viajes"] += 1
+                    r["id_vehiculo"] = u["id"]
+                    r["placa"] = u["placa"]
+                    r["bloque"] = bloque
+                    r["viaje_num"] = u["viajes"]
+                    r["inicio_jornada"] = rutas._hhmm(inicio_seg)
+                    r["max_permitido_min"] = int(max_permitido_min)
+                    rutas_res.append(r)
+                    restantes = [g for g in restantes
+                                 if g not in grupos_e]
+                    u["disponible"] = int(
+                        r.get("regreso_seg") or u["disponible"])
+                    if (zona_activa is not None
+                            and any(distrito_g[g] == zona_activa
+                                    for g in restantes)):
+                        pass
+                    elif any(distrito_g[g] == zona_final
+                             for g in restantes):
+                        zona_activa = zona_final
+                    else:
+                        zona_activa = None
+                hora_tanda += paso_tanda
+            for g in restantes:
+                for j in grupos[g]:
+                    sin_asignar.append({
+                        "id": pedidos[j].get("id"),
+                        "numero_pedido": pedidos[j].get("numero_pedido"),
+                        "cliente_nombre": pedidos[j].get("cliente_nombre") or "",
+                        "distrito": pedidos[j].get("distrito") or "",
+                        "motivo": ("No cabe en un viaje de hasta %d min o ya "
+                                   "no hay una unidad disponible dentro de la "
+                                   "jornada." % int(max_permitido_min)),
+                    })
+        return {
+            "rutas": rutas_res,
+            "sin_asignar": sin_asignar,
+            "estados": estados,
+        }
 
+    def _bloques_para(asignacion_mixta):
+        bloques = {"AM": [], "PM": []}
+        for g in range(len(grupos)):
+            if g in asignacion_mixta:
+                bloque = asignacion_mixta[g]
+            else:
+                bloque = next(iter(bloques_g[g]))
+            bloques[bloque].append(g)
+        return bloques
+
+    def _puntaje(asignacion, resultado):
+        return (
+            len(resultado["sin_asignar"]),
+            round(sum(float(r.get("duracion_min") or 0)
+                      for r in resultado["rutas"]), 6),
+            round(sum(float(r.get("distancia_km") or 0)
+                      for r in resultado["rutas"]), 6),
+            len(resultado["rutas"]),
+            sum(1 for bloque in asignacion.values() if bloque == "PM"),
+        )
+
+    # Un grupo de una misma dirección que mezcla AM y PM es indivisible:
+    # se evalúa su turno y se queda con el de menor tiempo total de recorrido.
+    if not mixtos:
+        asignacion_mixta = {}
+        grupos_por_bloque = _bloques_para(asignacion_mixta)
+        resultado = ejecutar_plan(grupos_por_bloque)
+    elif len(mixtos) <= 4:
+        from itertools import product
+        mejor = None
+        for combo in product(("AM", "PM"), repeat=len(mixtos)):
+            asignacion = {g: b for g, b in zip(mixtos, combo)}
+            grupos_prueba = _bloques_para(asignacion)
+            res_prueba = ejecutar_plan(grupos_prueba)
+            puntaje = _puntaje(asignacion, res_prueba)
+            if mejor is None or puntaje < mejor[0]:
+                mejor = (puntaje, asignacion, grupos_prueba, res_prueba)
+        _puntaje_mejor, asignacion_mixta, grupos_por_bloque, resultado = mejor
+    else:
+        asignacion_mixta = {g: "AM" for g in mixtos}
+        grupos_por_bloque = _bloques_para(asignacion_mixta)
+        resultado = ejecutar_plan(grupos_por_bloque)
+        puntaje_actual = _puntaje(asignacion_mixta, resultado)
+        for _pasada in range(2):
+            cambiado = False
+            for g in mixtos:
+                alterna = dict(asignacion_mixta)
+                alterna[g] = "PM" if alterna[g] == "AM" else "AM"
+                grupos_prueba = _bloques_para(alterna)
+                res_prueba = ejecutar_plan(grupos_prueba)
+                puntaje = _puntaje(alterna, res_prueba)
+                if puntaje < puntaje_actual:
+                    asignacion_mixta = alterna
+                    grupos_por_bloque = grupos_prueba
+                    resultado = res_prueba
+                    puntaje_actual = puntaje
+                    cambiado = True
+            if not cambiado:
+                break
+
+    sin_asignar = resultado["sin_asignar"]
     return {
         "ok": True,
         "fecha": fecha if fecha is not None else fecha_real,
-        "bloques": {"AM": len(bloques["AM"]), "PM": len(bloques["PM"])},
-        "rutas": rutas_res,
+        "bloques": {
+            "AM": sum(len(grupos[g]) for g in grupos_por_bloque["AM"]),
+            "PM": sum(len(grupos[g]) for g in grupos_por_bloque["PM"]),
+        },
+        "rutas": resultado["rutas"],
         "sin_asignar": sin_asignar,
         "total_pedidos": len(pedidos),
         "asignados": len(pedidos) - len(sin_asignar),
@@ -250,6 +433,17 @@ def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
         "max_permitido_min": int(max_permitido_min),
         "separacion_salidas_min": int(separacion_salidas_min),
         "inicio": rutas._hhmm(inicio_seg),
-        "unidades": [{"id": e["id"], "placa": e["placa"],
-                      "viajes": e["viajes"]} for e in estados],
+        "unidades": [
+            {"id": e["id"], "placa": e["placa"], "viajes": e["viajes"]}
+            for e in resultado["estados"]
+        ],
+        "grupos_direccion": len(grupos),
+        "grupos_mixtos": [
+            {
+                "pedidos": [str(pedidos[j].get("numero_pedido") or "")
+                            for j in grupos[g]],
+                "bloque": asignacion_mixta.get(g, ""),
+            }
+            for g in mixtos
+        ],
     }

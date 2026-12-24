@@ -828,6 +828,122 @@ def importar_analisis(analisis, usuario, actualizar_existentes=True,
             liberar_conexion(conn)
 
 
+def cancelar_pedido_sin_asignar(id_pedido, usuario=None, conn=None):
+    """Cancela un pedido pendiente solo si no tiene móvil ni ruta activa."""
+    from conexion import conectar_db, liberar_conexion
+
+    try:
+        idp = int(id_pedido)
+    except Exception:
+        raise ValueError("El pedido seleccionado no es válido.")
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT estado, id_vehiculo, numero_pedido, bloqueado
+            FROM despacho_pedidos
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (idp,),
+        )
+        fila = cur.fetchone()
+        if not fila:
+            raise ValueError("El pedido ya no existe.")
+        estado = str(fila[0] or "").strip()
+        if estado == "Cancelado":
+            return {
+                "id_pedido": idp, "numero_pedido": fila[2],
+                "estado": estado, "ya_cancelado": True,
+            }
+        if estado == "Entregado":
+            raise ValueError("El pedido ya está entregado; no se puede cancelar.")
+        if fila[1] is not None:
+            raise ValueError(
+                "El pedido tiene un móvil asignado. Primero quita la asignación "
+                "antes de cancelarlo.")
+        if bool(fila[3]):
+            raise ValueError(
+                "El pedido está bloqueado; desbloquéalo antes de cancelarlo.")
+        cur.execute(
+            """
+            SELECT 1
+            FROM despacho_ruta_paradas s
+            JOIN despacho_rutas r ON r.id = s.id_ruta
+            WHERE s.id_pedido = %s AND r.estado = 'Activa'
+            LIMIT 1
+            """,
+            (idp,),
+        )
+        if cur.fetchone():
+            raise ValueError(
+                "El pedido está en una ruta activa. Primero quítalo de la ruta.")
+        cur.execute(
+            """
+            UPDATE despacho_pedidos
+            SET estado = 'Cancelado', actualizado_en = NOW(),
+                actualizado_por = %s
+            WHERE id = %s
+            """,
+            (usuario or "", idp),
+        )
+        if propia:
+            conn.commit()
+        return {
+            "id_pedido": idp, "numero_pedido": fila[2],
+            "estado": "Cancelado", "ya_cancelado": False,
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def listar_fechas_entrega_pedidos(conn=None):
+    """Devuelve las fechas de entrega distintas, ordenadas, para filtrar."""
+    from conexion import conectar_db, liberar_conexion
+
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return []
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT DISTINCT fecha_entrega
+            FROM despacho_pedidos
+            WHERE fecha_entrega IS NOT NULL
+            ORDER BY fecha_entrega
+            """
+        )
+        fechas = []
+        for fila in cur.fetchall():
+            valor = fila[0]
+            texto = (valor.isoformat()[:10] if hasattr(valor, "isoformat")
+                     else str(valor or "")[:10])
+            if texto and texto not in fechas:
+                fechas.append(texto)
+        return fechas
+    except Exception:
+        return []
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
 def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
                    id_vehiculo=None, tipo_unidad=None):
     """Lista los pedidos con el número de líneas/unidades y la móvil asignada."""
@@ -927,6 +1043,149 @@ def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
         ]
     except Exception:
         return []
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def crear_pedido_manual(pedido, usuario=None, conn=None):
+    """Crea un pedido desde el formulario manual, sin pasar por Excel."""
+    from conexion import conectar_db, liberar_conexion
+
+    datos = dict(pedido or {})
+    numero = _texto(datos.get("numero_pedido"))
+    if not numero:
+        raise ValueError("Ingresa el número de pedido.")
+    fecha_entrega = _fecha_iso(datos.get("fecha_entrega"))
+    try:
+        date.fromisoformat(fecha_entrega)
+    except Exception:
+        raise ValueError("La fecha de entrega no es válida (dd/mm/aaaa).")
+    hora_comprometida = _hora_iso(datos.get("hora_comprometida"))
+    try:
+        time.fromisoformat(hora_comprometida)
+    except Exception:
+        raise ValueError("La hora de entrega no es válida (HH:MM).")
+    direccion = _texto(datos.get("direccion"))
+    distrito = _texto(datos.get("distrito"))
+    if not direccion:
+        raise ValueError("Ingresa la dirección de entrega.")
+    if not distrito:
+        raise ValueError("Ingresa el distrito.")
+    try:
+        bultos = int(str(datos.get("bultos") or 0).strip())
+    except Exception:
+        raise ValueError("Los bultos deben ser un número entero.")
+    if bultos < 0:
+        raise ValueError("Los bultos no pueden ser negativos.")
+    try:
+        prioridad = int(str(datos.get("prioridad") or 0).strip())
+    except Exception:
+        raise ValueError("La prioridad debe ser un número entero.")
+    if prioridad < 0:
+        raise ValueError("La prioridad no puede ser negativa.")
+    modalidad = ("flexible" if "flex" in str(
+        datos.get("modalidad_horario") or "").strip().lower() else "exacta")
+    fecha_pedido = datos.get("fecha_pedido") or None
+    if isinstance(fecha_pedido, date) and not isinstance(fecha_pedido, datetime):
+        fecha_pedido = datetime.combine(fecha_pedido, time.min)
+    elif isinstance(fecha_pedido, str):
+        texto_fp = fecha_pedido.strip()
+        if not texto_fp:
+            fecha_pedido = None
+        else:
+            try:
+                fecha_pedido = datetime.fromisoformat(texto_fp)
+            except Exception:
+                raise ValueError("La fecha del pedido no es válida.")
+    detalles_in = list(datos.get("detalles") or [])
+    if not detalles_in:
+        raise ValueError("Agrega al menos un producto al pedido.")
+    serie_general = _texto(datos.get("serie_numero"))
+    detalles = []
+    for i, item in enumerate(detalles_in, start=1):
+        if not isinstance(item, dict):
+            raise ValueError("El detalle de productos no es válido.")
+        descripcion = _texto(item.get("descripcion_producto"))
+        if not descripcion:
+            raise ValueError("El producto de la línea %d no tiene descripción." % i)
+        try:
+            cantidad = float(str(item.get("cantidad") or "").replace(",", "."))
+        except Exception:
+            raise ValueError("Cantidad inválida en el producto '%s'." % descripcion)
+        if cantidad <= 0:
+            raise ValueError(
+                "La cantidad del producto '%s' debe ser mayor que cero."
+                % descripcion)
+        detalles.append({
+            "linea_origen": i,
+            "item_docu": _texto(item.get("item_docu")) or str(i),
+            "serie_numero": _texto(item.get("serie_numero")) or serie_general,
+            "descripcion_producto": descripcion,
+            "categoria": _texto(item.get("categoria")),
+            "cantidad": cantidad,
+            "datos_origen": {"origen": "manual"},
+        })
+    _asignar_hashes(detalles)
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT 1 FROM despacho_pedidos WHERE numero_pedido = %s", (numero,))
+        if cur.fetchone():
+            raise ValueError(
+                "Ya existe un pedido con el número %s." % numero)
+        datos_origen = {
+            "origen": "manual", "serie_numero": serie_general,
+            "registrado_por": usuario or "",
+        }
+        cur.execute(
+            """
+            INSERT INTO despacho_pedidos
+                (numero_pedido, fecha_entrega, hora_comprometida,
+                 modalidad_horario, fecha_pedido, cliente_nombre,
+                 cliente_ruc, cliente_codigo, contacto_nombre,
+                 contacto_telefono, direccion, distrito, referencia,
+                 estado, bultos, prioridad, observaciones, datos_origen,
+                 actualizado_por)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, 'Importado', %s, %s, %s, %s::jsonb, %s)
+            RETURNING id
+            """,
+            (
+                numero, fecha_entrega, hora_comprometida, modalidad,
+                fecha_pedido,
+                _texto(datos.get("cliente_nombre")) or None,
+                _texto(datos.get("cliente_ruc")) or None,
+                _texto(datos.get("cliente_codigo")) or None,
+                _texto(datos.get("contacto_nombre")) or None,
+                _texto(datos.get("contacto_telefono")) or None,
+                direccion, distrito,
+                _texto(datos.get("referencia")) or None,
+                bultos, prioridad,
+                _texto(datos.get("observaciones")) or None,
+                _json(datos_origen), usuario or "",
+            ),
+        )
+        id_pedido = cur.fetchone()[0]
+        _guardar_detalles(conn, id_pedido, detalles)
+        if propia:
+            conn.commit()
+        return {
+            "id": int(id_pedido), "numero_pedido": numero,
+            "estado": "Importado", "detalles": len(detalles),
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
     finally:
         if propia:
             liberar_conexion(conn)
@@ -1133,7 +1392,8 @@ def listar_rutas_activas_para_recorrido(conn=None):
                    COALESCE(u.estado, 'pendiente'),
                    p.cliente_nombre, p.contacto_nombre, p.contacto_telefono,
                    p.hora_comprometida, p.referencia, COALESCE(p.bultos, 0),
-                   p.distrito, s.llegada, s.fin_entrega, p.observaciones
+                   p.distrito, s.llegada, s.fin_entrega, p.observaciones,
+                   p.estado
             FROM despacho_ruta_paradas s
             JOIN despacho_pedidos p ON p.id = s.id_pedido
             LEFT JOIN despacho_ubicaciones u ON u.id_pedido = s.id_pedido
@@ -1161,6 +1421,7 @@ def listar_rutas_activas_para_recorrido(conn=None):
                 "llegada": s[15],
                 "fin_entrega": s[16],
                 "observaciones": s[17] or "",
+                "estado_pedido": s[18] or "",
                 "detalles": [],
             })
         ids_pedidos = sorted({
@@ -3040,6 +3301,90 @@ def contar_estado_ubicaciones(conn=None):
 # =========================================================
 # SEGUIMIENTO / EVIDENCIAS DE LA APP
 # =========================================================
+def confirmar_entrega_manual_sin_foto(id_pedido, usuario=None, conn=None,
+                                       observacion=None):
+    """Marca un pedido como entregado desde escritorio, sin foto."""
+    from conexion import conectar_db, liberar_conexion
+
+    try:
+        idp = int(id_pedido)
+    except Exception:
+        raise ValueError("El pedido seleccionado no es válido.")
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT estado, id_vehiculo, numero_pedido, bloqueado
+            FROM despacho_pedidos
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (idp,),
+        )
+        fila = cur.fetchone()
+        if not fila:
+            raise ValueError("El pedido ya no existe.")
+        estado = str(fila[0] or "").strip()
+        if estado == "Entregado":
+            return {
+                "id_pedido": idp, "numero_pedido": fila[2],
+                "estado": estado, "ya_entregado": True, "evento_id": None,
+            }
+        if estado in ("Cancelado", "Reprogramado"):
+            raise ValueError(
+                "El pedido está en estado %s y no se puede confirmar como "
+                "entregado." % estado)
+        if bool(fila[3]):
+            raise ValueError(
+                "El pedido está bloqueado; desbloquéalo antes de confirmar "
+                "la entrega.")
+        observacion = str(
+            observacion or "Entrega confirmada en escritorio sin fotografía."
+        ).strip()
+        cur.execute(
+            """
+            INSERT INTO despacho_eventos
+                (id_pedido, id_vehiculo, username, tipo, fecha_hora_cliente,
+                 observacion)
+            VALUES (%s, %s, %s, 'entrega', NOW(), %s)
+            RETURNING id
+            """,
+            (idp, fila[1], usuario or "", observacion or None),
+        )
+        evento_id = cur.fetchone()[0]
+        cur.execute(
+            """
+            UPDATE despacho_pedidos
+            SET estado = 'Entregado', actualizado_en = NOW(),
+                actualizado_por = %s
+            WHERE id = %s
+            """,
+            (usuario or "", idp),
+        )
+        if propia:
+            conn.commit()
+        return {
+            "id_pedido": idp, "numero_pedido": fila[2],
+            "estado": "Entregado", "ya_entregado": False,
+            "evento_id": int(evento_id),
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
 def listar_eventos_app(limite=500, tipo="", id_vehiculo=None, conn=None):
     """Eventos enviados por la app, sin traer el base64 de la foto."""
     from conexion import conectar_db, liberar_conexion
@@ -3091,6 +3436,54 @@ def listar_eventos_app(limite=500, tipo="", id_vehiculo=None, conn=None):
         return eventos
     except Exception:
         return []
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def obtener_ultima_posicion_unidad(id_vehiculo, conn=None):
+    """Última posición GPS recibida de una unidad desde la APP."""
+    from conexion import conectar_db, liberar_conexion
+
+    try:
+        id_v = int(id_vehiculo)
+    except Exception:
+        return None
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        return None
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT p.id, p.id_vehiculo, f.placa, p.username,
+                   p.latitud, p.longitud, p.precision_gps, p.velocidad,
+                   p.rumbo, p.fecha_hora_cliente, p.creado_en
+            FROM despacho_posiciones p
+            LEFT JOIN flota_vehiculos f ON f.id = p.id_vehiculo
+            WHERE p.id_vehiculo = %s
+            ORDER BY p.creado_en DESC, p.id DESC
+            LIMIT 1
+            """,
+            (id_v,),
+        )
+        r = cur.fetchone()
+        if not r:
+            return None
+        return {
+            "id": r[0], "id_vehiculo": r[1], "placa": r[2] or "",
+            "username": r[3] or "",
+            "latitud": float(r[4]) if r[4] is not None else None,
+            "longitud": float(r[5]) if r[5] is not None else None,
+            "precision_gps": float(r[6]) if r[6] is not None else None,
+            "velocidad": float(r[7]) if r[7] is not None else None,
+            "rumbo": float(r[8]) if r[8] is not None else None,
+            "fecha_hora_cliente": r[9], "creado_en": r[10],
+        }
+    except Exception:
+        return None
     finally:
         if propia:
             liberar_conexion(conn)

@@ -15,6 +15,8 @@ import hashlib
 import json
 import os
 import re
+import threading
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -34,6 +36,13 @@ TIMEOUT_GEOCODING = 15
 URL_RUTAS_MATRIZ = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
 TIMEOUT_RUTAS = 45
 MATRIZ_LADO_MAX = 20
+# Google permite 3,000 elementos (orígenes × destinos) por minuto para
+# Compute Route Matrix. Se reserva un margen para no rozar el límite.
+LIMITE_ELEMENTOS_MATRIZ_MINUTO = 2900
+VENTANA_CUOTA_MATRIZ_SEG = 60.0
+RENDIMIENTO_MATRIZ_POR_MINUTO = 2800
+_ENVIOS_MATRIZ = []
+_CANDADO_MATRIZ = threading.Lock()
 
 
 class ErrorMaps(Exception):
@@ -577,6 +586,54 @@ def geocodificar(direccion, distrito, clave=None, _permitir_fallback=True):
 # =========================================================
 # ROUTES API — MATRIZ DE TIEMPOS CON TRÁFICO
 # =========================================================
+def estimar_demora_matriz_minutos(num_puntos):
+    """Estimación aproximada de la espera por la cuota de Route Matrix."""
+    try:
+        n = int(num_puntos)
+    except Exception:
+        return 0
+    if n <= 0:
+        return 0
+    elementos = n * n
+    if elementos <= LIMITE_ELEMENTOS_MATRIZ_MINUTO:
+        return 0
+    return max(0, (elementos + RENDIMIENTO_MATRIZ_POR_MINUTO - 1)
+               // RENDIMIENTO_MATRIZ_POR_MINUTO - 1)
+
+
+def _reservar_cuota_matriz(elementos):
+    """Espera antes de un bloque para no pasar la cuota por minuto."""
+    try:
+        elementos = int(elementos)
+    except Exception:
+        raise ErrorMaps("Tamaño de bloque de Routes API no válido.")
+    if elementos <= 0 or elementos > LIMITE_ELEMENTOS_MATRIZ_MINUTO:
+        raise ErrorMaps("Bloque de Routes API fuera del límite permitido.")
+    while True:
+        with _CANDADO_MATRIZ:
+            ahora = time.monotonic()
+            while (_ENVIOS_MATRIZ
+                   and ahora - _ENVIOS_MATRIZ[0][0]
+                   >= VENTANA_CUOTA_MATRIZ_SEG):
+                _ENVIOS_MATRIZ.pop(0)
+            usado = sum(cantidad for _t, cantidad in _ENVIOS_MATRIZ)
+            if usado + elementos <= LIMITE_ELEMENTOS_MATRIZ_MINUTO:
+                _ENVIOS_MATRIZ.append((ahora, elementos))
+                return
+            if not _ENVIOS_MATRIZ:
+                espera = 1.0
+            else:
+                espera = (VENTANA_CUOTA_MATRIZ_SEG
+                          - (ahora - _ENVIOS_MATRIZ[0][0]))
+        time.sleep(max(0.5, min(float(espera) + 0.15, 10.0)))
+
+
+def _es_error_cuota(error):
+    texto = str(error or "").lower()
+    return ("429" in texto or "resource_exhausted" in texto
+            or "quota exceeded" in texto or "cuota de uso" in texto)
+
+
 def _post_json(url, payload, headers, timeout=TIMEOUT_RUTAS):
     """Envía JSON a Google y devuelve la respuesta decodificada.
 
@@ -597,13 +654,31 @@ def _post_json(url, payload, headers, timeout=TIMEOUT_RUTAS):
             pass
         mensaje = detalle
         try:
-            error = (json.loads(detalle) or {}).get("error") or {}
+            datos_error = json.loads(detalle)
+            if isinstance(datos_error, list):
+                datos_error = datos_error[0] if datos_error else {}
+            error = (datos_error or {}).get("error") or {}
             mensaje = error.get("message") or detalle
             estado = error.get("status") or str(e.code)
+            if e.code == 429 or estado == "RESOURCE_EXHAUSTED":
+                raise ErrorMaps(
+                    "Google Routes API alcanzó su cuota de uso (HTTP 429). "
+                    + str(mensaje))
+            if e.code == 403 or estado == "PERMISSION_DENIED":
+                raise ErrorMaps(
+                    "Google Routes API rechazó el acceso (PERMISSION_DENIED). "
+                    "Revisa en Google Cloud que la cuenta de facturación del "
+                    "proyecto esté activa y que Routes API esté habilitada y "
+                    "permitida para la clave. Para geocodificar también debe "
+                    "estar habilitada Geocoding API. Detalle: "
+                    + str(mensaje))
             raise ErrorMaps("Google Routes API: %s. %s" % (estado, mensaje))
         except ErrorMaps:
             raise
         except Exception:
+            if e.code == 429:
+                raise ErrorMaps(
+                    "Google Routes API alcanzó su cuota de uso (HTTP 429).")
             raise ErrorMaps("Google Routes API respondió HTTP %s. %s" % (e.code, mensaje))
     except Exception as e:
         raise ErrorMaps("No se pudo conectar con Google Routes API: %s" % e)
@@ -656,15 +731,37 @@ def matriz_rutas(origenes, destinos, clave=None, departure_time=None):
             }
             if departure_time:
                 payload["departureTime"] = str(departure_time)
-            datos = _post_json(
-                URL_RUTAS_MATRIZ, payload,
-                {
-                    "Content-Type": "application/json",
-                    "X-Goog-Api-Key": clave,
-                    "X-Goog-FieldMask":
-                        "originIndex,destinationIndex,duration,"
-                        "distanceMeters,status,condition",
-                })
+            elementos_bloque = len(bloque_o) * len(bloque_d)
+            datos = None
+            for intento in range(3):
+                _reservar_cuota_matriz(elementos_bloque)
+                try:
+                    datos = _post_json(
+                        URL_RUTAS_MATRIZ, payload,
+                        {
+                            "Content-Type": "application/json",
+                            "X-Goog-Api-Key": clave,
+                            "X-Goog-FieldMask":
+                                "originIndex,destinationIndex,duration,"
+                                "distanceMeters,status,condition",
+                        })
+                    break
+                except ErrorMaps as e:
+                    if intento < 2 and _es_error_cuota(e):
+                        time.sleep(VENTANA_CUOTA_MATRIZ_SEG + 0.5)
+                        continue
+                    if _es_error_cuota(e):
+                        raise ErrorMaps(
+                            "Google Routes API alcanzó su cuota de uso (HTTP 429). "
+                            "La matriz de %d puntos requiere %d elementos y "
+                            "Google permite hasta 3,000 elementos por minuto. "
+                            "El programa ya esperó automáticamente; vuelve a "
+                            "intentar en unos minutos. Detalle: %s"
+                            % (len(origenes), len(origenes) * len(destinos),
+                               str(e)[:250]))
+                    raise
+            if datos is None:
+                raise ErrorMaps("Google Routes API no devolvió una matriz.")
             if not isinstance(datos, list):
                 detalle = ""
                 try:

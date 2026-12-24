@@ -137,9 +137,12 @@ class PlanificacionDespachoApp:
         self._calculando_ruta = False
         self._distancias_principales = {}
         self._calculando_distancias = False
+        self._orden_principal_columna = None
+        self._orden_principal_desc = False
         self._ruta_win = None
         self._asig_win = None
         self._auto_win = None
+        self._manual_win = None
         self._bultos_post_win = None
         self._ruta_resultados = None
         self._ruta_btn_calcular = None
@@ -158,6 +161,8 @@ class PlanificacionDespachoApp:
         self._mapa_filtro_movil = {"Todas": None, "Sin asignar": 0}
         self._valores_movil_inline = ["Sin asignar"]
         self._valores_movil_bulk = ["— Seleccionar móvil —"]
+        self._filtro_fecha_iso = datetime.now().date().isoformat()
+        self._filtro_fecha_opciones = {}
         self._combo_inline = None
         self._schema_ok = True
         self._schema_error = ""
@@ -207,6 +212,13 @@ class PlanificacionDespachoApp:
         )
         self.btn_importar.pack(side="left", padx=(0, 8))
 
+        self.btn_nuevo_pedido = ctk.CTkButton(
+            barra, text="➕ Nuevo pedido", width=145, height=32,
+            font=("Arial", 11, "bold"), fg_color="#16a085",
+            hover_color="#117a65", command=self._abrir_nuevo_pedido_manual
+        )
+        self.btn_nuevo_pedido.pack(side="left", padx=(0, 8))
+
         self.btn_historial = ctk.CTkButton(
             barra, text="🕘 Historial", width=110, height=32,
             font=("Arial", 11, "bold"), fg_color="#8e44ad",
@@ -222,7 +234,7 @@ class PlanificacionDespachoApp:
         self.btn_actualizar.pack(side="left", padx=(0, 12))
 
         self.ent_buscar = ctk.CTkEntry(
-            barra, width=330, height=32,
+            barra, width=210, height=32,
             placeholder_text="Buscar pedido, cliente, dirección, contacto..."
         )
         self.ent_buscar.pack(side="left", padx=(0, 6))
@@ -320,11 +332,13 @@ class PlanificacionDespachoApp:
             command=self._quitar_asignacion_seleccionados
         ).pack(side="left")
         ctk.CTkLabel(
-            barra3,
-            text="Ctrl/Shift + clic para varios · Clic en Bultos para cargar cantidad · "
-                 "Clic en Móvil para asignar uno · Rojo: ubicación por revisar",
-            font=("Arial", 9, "italic"), text_color="#6c757d"
-        ).pack(side="left", padx=(15, 0))
+            barra3, text="Fecha:", font=("Arial", 10, "bold")
+        ).pack(side="left", padx=(12, 4))
+        self.cmb_filtro_fecha = ctk.CTkOptionMenu(
+            barra3, values=["Hoy"], width=155, height=30,
+            command=lambda _v=None: self._cambiar_filtro_fecha())
+        self.cmb_filtro_fecha.set("Hoy")
+        self.cmb_filtro_fecha.pack(side="left")
 
         self.lbl_resumen = ctk.CTkLabel(
             self.parent_frame, text="", font=("Arial", 10, "bold"),
@@ -388,8 +402,13 @@ class PlanificacionDespachoApp:
             ("estado", "Estado", 73, "center"),
             ("foto", "Foto", 45, "center"),
         ]
+        self._titulos_columnas_principal = {
+            clave: titulo for clave, titulo, _ancho, _alineacion in encabezados
+        }
         for clave, titulo, ancho, alineacion in encabezados:
-            self.tabla.heading(clave, text=titulo)
+            self.tabla.heading(
+                clave, text=titulo,
+                command=lambda c=clave: self._ordenar_tabla_principal(c))
             self.tabla.column(clave, width=ancho, anchor=alineacion, stretch=False)
 
         self.tabla.tag_configure("sin_movil", background="#fff9e6")
@@ -408,6 +427,12 @@ class PlanificacionDespachoApp:
 
         self.tabla.bind("<Button-1>", self._click_tabla, add="+")
         self.tabla.bind("<Double-1>", self._doble_click_tabla, add="+")
+        self.tabla.bind("<Button-3>", self._menu_contextual_pedido, add="+")
+        if sys.platform == "darwin":
+            self.tabla.bind(
+                "<Button-2>", self._menu_contextual_pedido, add="+")
+            self.tabla.bind(
+                "<Control-Button-1>", self._menu_contextual_pedido, add="+")
 
         if not self._schema_ok:
             self.lbl_estado.configure(
@@ -417,12 +442,55 @@ class PlanificacionDespachoApp:
     # ------------------------------------------------------------------
     # Listado
     # ------------------------------------------------------------------
+    def _actualizar_opciones_filtro_fecha(self):
+        try:
+            fechas = db.listar_fechas_entrega_pedidos()
+        except Exception:
+            fechas = []
+        hoy = datetime.now().date()
+        ayer = hoy - timedelta(days=1)
+        opciones = {
+            "Hoy · %s" % _fecha_visible(hoy.isoformat()): hoy.isoformat(),
+            "Ayer · %s" % _fecha_visible(ayer.isoformat()): ayer.isoformat(),
+            "Todas": None,
+        }
+        for fecha in sorted(fechas, reverse=True):
+            if fecha in (hoy.isoformat(), ayer.isoformat()):
+                continue
+            etiqueta = _fecha_visible(fecha)
+            if etiqueta not in opciones:
+                opciones[etiqueta] = fecha
+        etiqueta_actual = next(
+            (etiqueta for etiqueta, iso in opciones.items()
+             if iso == self._filtro_fecha_iso), None)
+        if etiqueta_actual is None:
+            if self._filtro_fecha_iso:
+                etiqueta_actual = _fecha_visible(self._filtro_fecha_iso)
+                opciones[etiqueta_actual] = self._filtro_fecha_iso
+            else:
+                etiqueta_actual = "Todas"
+        self._filtro_fecha_opciones = opciones
+        try:
+            self.cmb_filtro_fecha.configure(values=list(opciones))
+            self.cmb_filtro_fecha.set(etiqueta_actual)
+        except Exception:
+            pass
+
+    def _cambiar_filtro_fecha(self, _valor=None):
+        try:
+            etiqueta = self.cmb_filtro_fecha.get()
+            self._filtro_fecha_iso = self._filtro_fecha_opciones.get(etiqueta)
+        except Exception:
+            self._filtro_fecha_iso = None
+        self.cargar_datos()
+
     def cargar_datos(self, texto_busqueda=None, automatico=False):
         """Carga la tabla; también es llamado por F5 desde el menú principal."""
         if not self._schema_ok:
             return
         self._cargar_moviles_despacho()
         self._cerrar_combo_inline()
+        self._actualizar_opciones_filtro_fecha()
         if texto_busqueda is None:
             try:
                 texto_busqueda = self.ent_buscar.get().strip()
@@ -444,6 +512,12 @@ class PlanificacionDespachoApp:
                 id_vehiculo=filtro_movil,
                 tipo_unidad=filtro_tipo,
             )
+            if self._filtro_fecha_iso:
+                filas = [
+                    r for r in filas
+                    if str(r.get("fecha_entrega") or "")[:10]
+                    == self._filtro_fecha_iso
+                ]
             # En el escritorio: por fecha y, dentro de cada fecha, de menor a
             # mayor hora comprometida. La app Android sí puede ordenar por la
             # secuencia de la ruta asignada.
@@ -506,6 +580,20 @@ class PlanificacionDespachoApp:
         except Exception:
             pass
         self._foto_evento_por_pedido = fotos_por_pedido
+        if self._orden_principal_columna:
+            try:
+                posiciones = {
+                    str(r.get("id")): i for i, r in enumerate(filas)
+                }
+                filas.sort(
+                    key=lambda r: (
+                        self._clave_orden_principal(r, base_dist),
+                        posiciones.get(str(r.get("id")), 0),
+                    ),
+                    reverse=bool(self._orden_principal_desc),
+                )
+            except Exception:
+                pass
 
         try:
             seleccionados = set(self.tabla.selection())
@@ -879,6 +967,11 @@ class PlanificacionDespachoApp:
                             self._texto_distancia(r, base_actual))
                 except Exception:
                     pass
+            if self._orden_principal_columna == "dist_principal":
+                try:
+                    self.cargar_datos()
+                except Exception:
+                    pass
             # Si mientras tanto aparecieron pedidos nuevos, programar solo
             # los que aún no tienen distancia; nunca repetir los ya cacheados.
             try:
@@ -906,6 +999,70 @@ class PlanificacionDespachoApp:
             return "#%d" % (columnas.index("foto") + 1)
         except Exception:
             return "#12"
+
+    def _texto_orden_principal(self, valor):
+        import unicodedata
+        texto = unicodedata.normalize("NFKD", str(valor or ""))
+        texto = "".join(ch for ch in texto if not unicodedata.combining(ch))
+        return " ".join(texto.casefold().split())
+
+    def _clave_orden_principal(self, r, base_dist):
+        columna = self._orden_principal_columna
+        if columna == "numero":
+            numero = str(r.get("numero_pedido") or "")
+            return ((0, int(numero)) if numero.isdigit()
+                    else (1, self._texto_orden_principal(numero)))
+        if columna == "fecha":
+            return str(r.get("fecha_entrega") or "")
+        if columna == "hora":
+            hora = _hora_visible(r.get("hora_comprometida"))
+            return hora if hora and hora != "—" else "99:99"
+        if columna in ("cliente", "distrito", "direccion", "estado"):
+            return self._texto_orden_principal(r.get(columna))
+        if columna == "contacto":
+            return self._texto_orden_principal(_contacto(r))
+        if columna in ("lineas", "unidades", "bultos"):
+            try:
+                return float(r.get(columna) or 0)
+            except Exception:
+                return 0.0
+        if columna == "dist_principal":
+            clave = self._clave_distancia(r, base_dist)
+            dato = (self._distancias_principales.get(clave)
+                    if clave is not None else None)
+            metros = (dato or {}).get("m")
+            return (1, 0.0) if metros is None else (0, float(metros))
+        if columna == "movil":
+            texto = str(r.get("placa") or "")
+            tipo = str(r.get("tipo_unidad") or "")
+            if texto and tipo:
+                texto += " · " + tipo.capitalize()
+            if not texto:
+                texto = " ".join(x for x in (
+                    r.get("marca"), r.get("modelo")) if x)
+            return self._texto_orden_principal(texto)
+        if columna == "ruta":
+            return self._texto_orden_principal(self._texto_ruta_tabla(r))
+        if columna == "foto":
+            return (1 if str(r.get("id")) in self._foto_evento_por_pedido
+                    else 0)
+        return 0
+
+    def _actualizar_encabezados_principal(self):
+        for clave, titulo in self._titulos_columnas_principal.items():
+            marca = ""
+            if clave == self._orden_principal_columna:
+                marca = " ▼" if self._orden_principal_desc else " ▲"
+            self.tabla.heading(clave, text=titulo + marca)
+
+    def _ordenar_tabla_principal(self, columna):
+        if self._orden_principal_columna == columna:
+            self._orden_principal_desc = not self._orden_principal_desc
+        else:
+            self._orden_principal_columna = columna
+            self._orden_principal_desc = False
+        self._actualizar_encabezados_principal()
+        self.cargar_datos()
 
     def _cerrar_combo_inline(self):
         if self._combo_inline is None:
@@ -956,6 +1113,95 @@ class PlanificacionDespachoApp:
         except Exception:
             pass
         self.abrir_detalle()
+
+    def _menu_contextual_pedido(self, evento):
+        try:
+            fila = self.tabla.identify_row(evento.y)
+            if not fila:
+                return
+            self.tabla.selection_set(fila)
+            self.tabla.focus(fila)
+            self._cerrar_combo_inline()
+            p = self._filas_por_iid.get(fila) or {}
+            estado = str(p.get("estado") or "").strip()
+            menu = tk.Menu(self.tabla, tearoff=0)
+            menu.add_command(
+                label="👁 Ver contenido de pedido",
+                command=self.abrir_detalle)
+            menu.add_separator()
+            if p.get("id_vehiculo") is not None:
+                menu.add_command(
+                    label="Para cancelar, primero quite la asignación",
+                    state="disabled")
+            elif estado == "Cancelado":
+                menu.add_command(label="Pedido ya cancelado", state="disabled")
+            elif estado == "Entregado":
+                menu.add_command(label="Pedido ya entregado", state="disabled")
+            else:
+                menu.add_command(
+                    label="🚫 Cancelar pedido",
+                    command=lambda f=fila: self._cancelar_pedido(f))
+            try:
+                menu.tk_popup(evento.x_root, evento.y_root)
+            finally:
+                try:
+                    menu.grab_release()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _cancelar_pedido(self, fila):
+        p = self._filas_por_iid.get(fila) or {}
+        if not p:
+            return
+        numero = str(p.get("numero_pedido") or "")
+        if p.get("id_vehiculo") is not None:
+            messagebox.showwarning(
+                "Cancelar pedido",
+                "El pedido %s tiene un móvil asignado. Primero quita la "
+                "asignación antes de cancelarlo." % numero,
+                parent=self.winfo_toplevel())
+            return
+        if not messagebox.askyesno(
+                "Cancelar pedido",
+                "¿Cancelar el pedido %s?\n\nCliente: %s\n\n"
+                "El pedido se conservará con estado Cancelado y ya no "
+                "entrará en asignaciones ni Autoasignar. ¿Continuar?" % (
+                    numero,
+                    p.get("cliente_nombre") or p.get("contacto_nombre") or "—"),
+                parent=self.winfo_toplevel()):
+            return
+        try:
+            resultado = db.cancelar_pedido_sin_asignar(
+                int(p.get("id")), usuario=self.usuario_activo)
+        except Exception as e:
+            messagebox.showerror(
+                "No se pudo cancelar el pedido", str(e),
+                parent=self.winfo_toplevel())
+            return
+        if resultado.get("ya_cancelado"):
+            messagebox.showinfo(
+                "Cancelar pedido",
+                "El pedido %s ya estaba cancelado." % numero,
+                parent=self.winfo_toplevel())
+            return
+        try:
+            registrar_auditoria(
+                self.usuario_activo, "Planificación de Despacho",
+                "Canceló el pedido sin asignar %s." % numero)
+        except Exception:
+            pass
+        self.cargar_datos()
+        try:
+            self.lbl_estado.configure(
+                text="Pedido %s cancelado." % numero, text_color="#1e7c2b")
+        except Exception:
+            pass
+        messagebox.showinfo(
+            "Pedido cancelado",
+            "El pedido %s quedó con estado Cancelado." % numero,
+            parent=self.winfo_toplevel())
 
     def _abrir_combo_bultos(self, fila):
         """Desplegable de bultos en la celda de la tabla principal."""
@@ -1010,6 +1256,11 @@ class PlanificacionDespachoApp:
             self.tabla.set(fila, "bultos", str(n))
         except Exception:
             self.cargar_datos()
+        if self._orden_principal_columna == "bultos":
+            try:
+                self.cargar_datos()
+            except Exception:
+                pass
         try:
             self.lbl_estado.configure(
                 text="Bultos del pedido %s: %d" % (
@@ -1655,15 +1906,24 @@ class PlanificacionDespachoApp:
                  "están por revisar o sin validar no entran en la propuesta. "
                  "Divide todos los pedidos pendientes de la fecha en AM (hora "
                  "de referencia antes de las 12:00) y PM (desde las 12:00). "
-                 "Prioriza los pedidos y distritos más lejanos, agrupa por "
-                 "zona y asigna a las unidades habilitadas. Cada viaje apunta "
-                 "a 120 minutos con carga y nunca supera 150 minutos. Una "
-                 "unidad puede hacer varios viajes. Las salidas se separan "
-                 "30 minutos entre sí para que no se junten en la carga. "
+                 "Agrupa por distrito: termina un distrito antes de mezclarlo "
+                 "con otro; solo lo completa con otros distritos cuando ya no "
+                 "quedan pedidos de ese distrito. Los pedidos con la misma "
+                 "dirección y distrito salen juntos en el mismo viaje; si esa "
+                 "dirección mezcla pedidos AM y PM, se evalúa su tiempo total "
+                 "en AM y en PM y se elige la opción más corta. Cada viaje "
+                 "comienza por la parada más cercana a la central (menor "
+                 "tiempo de viaje) y el resto del recorrido se optimiza por "
+                 "tiempo. Cada viaje apunta a 120 minutos con carga y nunca "
+                 "supera 150 minutos. Una unidad puede hacer varios viajes. "
+                 "Las salidas se agrupan en tandas cada 30 minutos: en cada "
+                 "tanda pueden salir a la vez todas las unidades disponibles "
+                 "y la que regrese puede salir en la siguiente tanda. "
                  "No se usan las unidades marcadas como «No usar en "
                  "Autoasignar» para la fecha seleccionada. También se "
                  "respeta el máximo de pedidos por viaje configurado en "
-                 "Unidades de despacho.\n"
+                 "Unidades de despacho; si un grupo de misma dirección no cabe "
+                 "junto en un viaje, no se divide y queda pendiente.\n"
                  "La autoasignación no exige bultos. Después de aplicarla se "
                  "abrirá la carga de bultos en el orden de las rutas; también "
                  "puedes cargarlos luego en la columna «Bultos».",
@@ -1798,6 +2058,18 @@ class PlanificacionDespachoApp:
             pm = len(datos) - am
             actuales = sum(1 for p in datos if p.get("id_vehiculo") is not None)
             fecha_obj = datos[0].get("fecha_entrega")
+            puntos_matriz = len(datos) + 1
+            minutos_espera = google_maps.estimar_demora_matriz_minutos(
+                puntos_matriz)
+            aviso_cuota = ""
+            if minutos_espera > 0:
+                aviso_cuota = (
+                    "\n\nGoogle Routes API permite 3,000 elementos por minuto. "
+                    "La matriz de %d puntos requiere %d elementos; se respetará "
+                    "la cuota automáticamente y el cálculo puede tardar "
+                    "aproximadamente %d minuto(s)."
+                    % (puntos_matriz, puntos_matriz * puntos_matriz,
+                       minutos_espera))
             if not messagebox.askyesno(
                     "Asignación automática",
                     "Se reasignarán TODOS los %d pedidos pendientes del %s "
@@ -1806,14 +2078,15 @@ class PlanificacionDespachoApp:
                     "AM: %d   ·   PM: %d\n"
                     "Excluidos por ubicación por revisar/sin validar: %d\n"
                     "Asignados actualmente en esa fecha: %d\n\n"
-                    "Separación entre salidas: %d minutos.\n\n"
+                    "Tandas de salida: cada %d minutos; pueden salir todas "
+                    "las unidades disponibles a la vez.\n\n"
                     "Al aplicar la propuesta se reemplazarán las rutas y "
                     "asignaciones actuales de esta fecha. Después de aplicar "
-                    "podrás cargar los bultos de cada pedido.\n\n¿Continuar?"
+                    "podrás cargar los bultos de cada pedido.%s\n\n¿Continuar?"
                     % (len(datos), etiqueta, len(unidades), excluidas_fecha,
                        am, pm,
                        excluidos_ubicacion, actuales,
-                       autoasig.SEPARACION_SALIDAS_MIN),
+                       autoasig.SEPARACION_SALIDAS_MIN, aviso_cuota),
                     parent=win):
                 return
 
@@ -1822,9 +2095,32 @@ class PlanificacionDespachoApp:
                 btn_generar.configure(state="disabled")
             except Exception:
                 pass
-            lbl_estado.configure(
-                text="⏳ Calculando matriz de tiempos y agrupando por zona...",
-                text_color="#1f538d")
+            texto_calculo = (
+                "⏳ Calculando matriz de tiempos y agrupando por distrito "
+                "y dirección..."
+                + (" Puede tardar aproximadamente %d minuto(s) por la "
+                   "cuota de Google; no cierres esta ventana."
+                   % minutos_espera if minutos_espera > 0 else ""))
+            lbl_estado.configure(text=texto_calculo, text_color="#1f538d")
+            inicio_calculo = datetime.now()
+            ultimo_avance = {"bloque": -1}
+
+            def avance_autoasignacion(_estado):
+                try:
+                    if not win.winfo_exists():
+                        return
+                    segundos = int(
+                        (datetime.now() - inicio_calculo).total_seconds())
+                    bloque = segundos // 5
+                    if bloque == ultimo_avance["bloque"]:
+                        return
+                    ultimo_avance["bloque"] = bloque
+                    minutos, seg = divmod(segundos, 60)
+                    lbl_estado.configure(
+                        text=texto_calculo + " Tiempo transcurrido: %d:%02d."
+                        % (minutos, seg))
+                except Exception:
+                    pass
             for w in win.winfo_children():
                 if w is bar or w is lbl_estado:
                     continue
@@ -1861,7 +2157,13 @@ class PlanificacionDespachoApp:
                     return
                 mostrar_propuesta(estado["res"], datos, fecha_obj)
 
-            ejecutar_en_hilo(win, tarea, al_terminar=terminar)
+            # El sondeo por defecto dura unos 10 minutos; la matriz puede
+            # necesitar más por la cuota de Routes API. Se amplía con margen.
+            max_intentos_auto = max(
+                5000, (minutos_espera + 20) * 500)
+            ejecutar_en_hilo(
+                win, tarea, aplicar=avance_autoasignacion,
+                al_terminar=terminar, max_intentos=max_intentos_auto)
 
         def mostrar_propuesta(res, datos, fecha_obj):
             for w in win.winfo_children():
@@ -1892,7 +2194,7 @@ class PlanificacionDespachoApp:
                 win,
                 text="Cada viaje apunta a 120 min con carga; máximo permitido: "
                      "150 min. Viajes entre 121 y 150 min: %d. "
-                     "Separación entre salidas: %d min." % (
+                     "Tandas de salida: cada %d min, varias unidades a la vez." % (
                          exceden, res.get("separacion_salidas_min") or 0),
                 font=("Arial", 10), text_color="#a04000" if exceden else "#1e7c2b"
             ).pack(anchor="w", padx=16, pady=(0, 6))
@@ -1968,6 +2270,16 @@ class PlanificacionDespachoApp:
                 self._auto_win = None
                 try:
                     win.destroy()
+                except Exception:
+                    pass
+                try:
+                    fecha_asignada = (
+                        fecha_obj.isoformat()[:10]
+                        if hasattr(fecha_obj, "isoformat")
+                        else str(fecha_obj)[:10])
+                    if fecha_asignada:
+                        self._filtro_fecha_iso = fecha_asignada
+                        self._actualizar_opciones_filtro_fecha()
                 except Exception:
                     pass
                 self.cargar_datos()
@@ -2631,9 +2943,22 @@ class PlanificacionDespachoApp:
             )
 
         asignados.sort(key=clave_orden)
+        indice_orden_local = {
+            str(p.get("id")): i for i, p in enumerate(asignados)
+        }
+        foto_por_pedido = {}
+        try:
+            for evento in db.listar_eventos_app(limite=2000):
+                if (str(evento.get("tipo") or "") == "llegada"
+                        and evento.get("tiene_foto")
+                        and evento.get("id_pedido")):
+                    foto_por_pedido.setdefault(
+                        str(evento["id_pedido"]), int(evento["id"]))
+        except Exception:
+            foto_por_pedido = {}
         win = ctk.CTkToplevel(self.winfo_toplevel())
         win.title("Pedidos por móvil")
-        self._ajustar_ventana(win, 900, 620, minimo_ancho=760, minimo_alto=480)
+        self._ajustar_ventana(win, 1080, 620, minimo_ancho=900, minimo_alto=480)
         try:
             win.transient(self.winfo_toplevel())
         except Exception:
@@ -2646,8 +2971,12 @@ class PlanificacionDespachoApp:
             win,
             text="Las unidades están agrupadas por viaje y ordenadas por hora "
                  "de salida. Haz clic en la celda de Bultos para elegir la "
-                 "cantidad; se guarda al instante. Usa la búsqueda para "
-                 "filtrar por cualquier columna.",
+                 "cantidad; se guarda al instante. La columna Entregado indica "
+                 "si el pedido ya fue entregado y en Foto puedes ver la "
+                 "evidencia de llegada. Usa la búsqueda para filtrar por "
+                 "cualquier columna. Haz clic en un encabezado para ordenar "
+                 "la tabla; un segundo clic invierte el orden. Clic derecho "
+                 "en una fila para confirmar una entrega sin fotografía.",
             font=("Arial", 10), text_color="#4d5656",
             justify="left", wraplength=840
         ).pack(anchor="w", padx=18, pady=(0, 8))
@@ -2665,11 +2994,18 @@ class PlanificacionDespachoApp:
             fg_color="#7f8c8d", hover_color="#5d6d7e",
             command=lambda: limpiar_filtro_local()
         ).pack(side="left")
+        var_solo_pendientes = tk.BooleanVar(master=win, value=False)
+        ctk.CTkCheckBox(
+            barra_busq, text="Solo pedidos por entregar",
+            variable=var_solo_pendientes, font=("Arial", 10, "bold"),
+            command=lambda: pintar()
+        ).pack(side="left", padx=(12, 0))
         marco = ctk.CTkFrame(win, fg_color="transparent")
         marco.pack(fill="both", expand=True, padx=16, pady=(0, 8))
         tabla = ttk.Treeview(
             marco, style="Despacho.Treeview",
-            columns=("salida", "movil", "ruta", "numero", "cliente", "bultos"),
+            columns=("salida", "movil", "ruta", "numero", "cliente", "bultos",
+                     "entregado", "foto"),
             show="headings", height=14, selectmode="browse"
         )
         for clave, titulo_col, ancho, alin in (
@@ -2679,10 +3015,20 @@ class PlanificacionDespachoApp:
             ("numero", "Nro Pedido", 95, "center"),
             ("cliente", "Cliente", 280, "w"),
             ("bultos", "Bultos", 80, "center"),
+            ("entregado", "Entregado", 85, "center"),
+            ("foto", "Foto", 85, "center"),
         ):
-            tabla.heading(clave, text=titulo_col)
+            tabla.heading(
+                clave, text=titulo_col,
+                command=lambda col=clave: ordenar_local(col))
             tabla.column(clave, width=ancho, anchor=alin, stretch=False)
+        titulos_columnas_local = {
+            clave: tabla.heading(clave, "text")
+            for clave in tabla["columns"]
+        }
+        orden_local = {"columna": None, "desc": False}
         col_bultos = "#%d" % (list(tabla["columns"]).index("bultos") + 1)
+        col_foto = "#%d" % (list(tabla["columns"]).index("foto") + 1)
         sy = ttk.Scrollbar(marco, orient="vertical", command=tabla.yview)
         tabla.configure(yscrollcommand=sy.set)
         tabla.pack(side="left", fill="both", expand=True)
@@ -2720,6 +3066,7 @@ class PlanificacionDespachoApp:
             return " ".join(texto.casefold().split())
 
         def valores_fila_local(p):
+            id_pedido = str(p.get("id"))
             movil = str(p.get("placa") or "")
             if p.get("tipo_unidad"):
                 movil = (movil + " · " +
@@ -2732,7 +3079,66 @@ class PlanificacionDespachoApp:
                     p.get("cliente_nombre") or p.get("contacto_nombre") or ""),
                 "Ruta": self._texto_ruta_tabla(p),
                 "Bultos": str(int(p.get("bultos") or 0)),
+                "Entregado": (
+                    "Sí" if str(p.get("estado") or "").strip() == "Entregado"
+                    else "No"),
+                "Foto": ("Ver foto" if id_pedido in foto_por_pedido else "—"),
             }
+
+        def _clave_orden_local(p, columna):
+            valores = valores_fila_local(p)
+            if columna == "salida":
+                salida = _hora_visible(p.get("ruta_salida")) or ""
+                return (str(p.get("fecha_entrega") or ""),
+                        salida if salida and salida != "—" else "99:99")
+            if columna == "movil":
+                return _norm_busqueda(valores["Móvil"])
+            if columna == "ruta":
+                return _norm_busqueda(valores["Ruta"])
+            if columna == "numero":
+                numero = str(p.get("numero_pedido") or "")
+                return ((0, int(numero)) if numero.isdigit()
+                        else (1, _norm_busqueda(numero)))
+            if columna == "cliente":
+                return _norm_busqueda(valores["Cliente"])
+            if columna == "bultos":
+                return int(p.get("bultos") or 0)
+            if columna == "entregado":
+                return 1 if str(p.get("estado") or "").strip() == "Entregado" else 0
+            if columna == "foto":
+                return 1 if str(p.get("id")) in foto_por_pedido else 0
+            return _norm_busqueda(valores.get(titulos_columnas_local.get(
+                columna, columna), ""))
+
+        def actualizar_encabezados_local():
+            for columna, titulo in titulos_columnas_local.items():
+                marca = ""
+                if columna == orden_local.get("columna"):
+                    marca = " ▼" if orden_local.get("desc") else " ▲"
+                tabla.heading(columna, text=titulo + marca)
+
+        def aplicar_orden_local():
+            columna = orden_local.get("columna")
+            if not columna:
+                pintar()
+                return
+            asignados.sort(
+                key=lambda p: (
+                    _clave_orden_local(p, columna),
+                    indice_orden_local.get(str(p.get("id")), 0),
+                ),
+                reverse=bool(orden_local.get("desc")),
+            )
+            pintar()
+
+        def ordenar_local(columna):
+            if orden_local.get("columna") == columna:
+                orden_local["desc"] = not bool(orden_local.get("desc"))
+            else:
+                orden_local["columna"] = columna
+                orden_local["desc"] = False
+            actualizar_encabezados_local()
+            aplicar_orden_local()
 
         def actualizar_resumen(mostrados=None):
             total_bultos = sum(int(p.get("bultos") or 0) for p in asignados)
@@ -2757,11 +3163,15 @@ class PlanificacionDespachoApp:
         def pintar():
             cerrar_combo_local()
             consulta = _norm_busqueda(ent_buscar_local.get())
+            solo_pendientes = bool(var_solo_pendientes.get())
             tabla.delete(*tabla.get_children())
             mostrados = 0
             for p in asignados:
                 iid = str(p.get("id"))
                 valores = valores_fila_local(p)
+                if (solo_pendientes and str(p.get("estado") or "").strip()
+                        in ("Entregado", "Cancelado")):
+                    continue
                 if consulta:
                     texto = _norm_busqueda(" ".join(valores.values()))
                     if consulta not in texto:
@@ -2773,7 +3183,8 @@ class PlanificacionDespachoApp:
                     values=(
                         valores["Salida"], valores["Móvil"], valores["Ruta"],
                         valores["Nro Pedido"], valores["Cliente"],
-                        valores["Bultos"],
+                        valores["Bultos"], valores["Entregado"],
+                        valores["Foto"],
                     ))
                 mostrados += 1
             try:
@@ -2820,8 +3231,9 @@ class PlanificacionDespachoApp:
                     self.tabla.set(str(p.get("id")), "bultos", str(n))
                 except Exception:
                     pass
-            if ent_buscar_local.get().strip():
-                pintar()
+            if (ent_buscar_local.get().strip()
+                    or orden_local.get("columna") == "bultos"):
+                aplicar_orden_local()
             else:
                 actualizar_resumen()
             try:
@@ -2873,8 +3285,120 @@ class PlanificacionDespachoApp:
             if iid and columa == col_bultos:
                 tabla.selection_set(iid)
                 tabla.after(50, lambda i=iid: abrir_combo_local(i))
+            elif iid and columa == col_foto:
+                tabla.selection_set(iid)
+                ver_foto_local(iid)
             else:
                 cerrar_combo_local()
+
+        def ver_foto_local(iid):
+            cerrar_combo_local()
+            id_evento = foto_por_pedido.get(iid)
+            if not id_evento:
+                messagebox.showinfo(
+                    "Foto de llegada",
+                    "Este pedido no tiene foto de llegada registrada.",
+                    parent=win)
+                return
+            datos = db.obtener_foto_evento(id_evento)
+            if not datos or not datos.get("foto_base64"):
+                messagebox.showwarning(
+                    "Foto de llegada",
+                    "La foto ya no está disponible en Supabase.",
+                    parent=win)
+                return
+            self._mostrar_visor_foto(datos, parent=win)
+
+        def confirmar_entrega_local(iid):
+            cerrar_combo_local()
+            p = por_iid.get(iid)
+            if not p:
+                return
+            estado = str(p.get("estado") or "").strip()
+            numero = str(p.get("numero_pedido") or "")
+            if estado == "Entregado":
+                messagebox.showinfo(
+                    "Confirmar entrega",
+                    "El pedido %s ya está marcado como Entregado." % numero,
+                    parent=win)
+                return
+            aviso = ""
+            if estado == "Entrega fallida":
+                aviso = ("El pedido estaba marcado como Entrega fallida. "
+                         "Al confirmarlo quedará como Entregado.\n\n")
+            if not messagebox.askyesno(
+                    "Confirmar entrega sin fotografía",
+                    "¿Confirmar la entrega del pedido %s?\n\n"
+                    "Cliente: %s\nMóvil: %s\n\n%s"
+                    "Se marcará como Entregado SIN fotografía y quedará "
+                    "registrado en Seguimiento. ¿Continuar?" % (
+                        numero,
+                        p.get("cliente_nombre") or "—",
+                        p.get("placa") or "—",
+                        aviso),
+                    parent=win):
+                return
+            try:
+                resultado = db.confirmar_entrega_manual_sin_foto(
+                    int(p.get("id")), usuario=self.usuario_activo)
+            except Exception as e:
+                messagebox.showerror(
+                    "No se pudo confirmar la entrega", str(e), parent=win)
+                return
+            if resultado.get("ya_entregado"):
+                messagebox.showinfo(
+                    "Confirmar entrega",
+                    "El pedido %s ya estaba marcado como Entregado." % numero,
+                    parent=win)
+                return
+            p["estado"] = "Entregado"
+            try:
+                self.cargar_datos()
+            except Exception:
+                pass
+            try:
+                aplicar_orden_local()
+            except Exception:
+                pintar()
+            try:
+                registrar_auditoria(
+                    self.usuario_activo, "Planificación de Despacho",
+                    "Confirmó entrega sin fotografía del pedido %s." % numero)
+            except Exception:
+                pass
+            messagebox.showinfo(
+                "Entrega confirmada",
+                "Pedido %s confirmado como Entregado sin fotografía.\n"
+                "El evento quedó registrado en Seguimiento." % numero,
+                parent=win)
+
+        def abrir_contexto_local(evento):
+            try:
+                iid = tabla.identify_row(evento.y)
+            except Exception:
+                return
+            if not iid:
+                return
+            tabla.selection_set(iid)
+            try:
+                tabla.focus(iid)
+            except Exception:
+                pass
+            p = por_iid.get(iid) or {}
+            menu = tk.Menu(tabla, tearoff=0)
+            if str(p.get("estado") or "").strip() == "Entregado":
+                menu.add_command(label="Pedido ya entregado", state="disabled")
+            else:
+                menu.add_command(
+                    label="✅ Confirmar entrega sin fotografía",
+                    command=lambda i=iid: confirmar_entrega_local(i))
+            try:
+                menu.tk_popup(evento.x_root, evento.y_root)
+            finally:
+                try:
+                    menu.grab_release()
+                except Exception:
+                    pass
 
         def imprimir_chofer():
             cerrar_combo_local()
@@ -2995,6 +3519,10 @@ class PlanificacionDespachoApp:
                     pass
 
         tabla.bind("<Button-1>", click_tabla)
+        tabla.bind("<Button-3>", abrir_contexto_local)
+        if sys.platform == "darwin":
+            tabla.bind("<Button-2>", abrir_contexto_local)
+            tabla.bind("<Control-Button-1>", abrir_contexto_local)
         ent_buscar_local.bind("<KeyRelease>", lambda _e: pintar())
         ent_buscar_local.bind("<Return>", lambda _e: pintar())
         win.protocol("WM_DELETE_WINDOW", lambda: (cerrar_combo_local(), win.destroy()))
@@ -3013,6 +3541,427 @@ class PlanificacionDespachoApp:
             win.focus_force()
         except Exception:
             pass
+
+    # ------------------------------------------------------------------
+    # Alta manual de pedidos
+    # ------------------------------------------------------------------
+    def _abrir_nuevo_pedido_manual(self):
+        existente = getattr(self, "_manual_win", None)
+        if existente is not None:
+            try:
+                if existente.winfo_exists():
+                    existente.deiconify()
+                    existente.lift()
+                    existente.focus_force()
+                    return
+            except Exception:
+                pass
+        win = ctk.CTkToplevel(self.winfo_toplevel())
+        self._manual_win = win
+        win.title("Nuevo pedido manual")
+        self._ajustar_ventana(win, 1080, 760, minimo_ancho=920, minimo_alto=560)
+        try:
+            win.transient(self.winfo_toplevel())
+            win.grab_set()
+        except Exception:
+            pass
+
+        def cerrar():
+            self._manual_win = None
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        win.protocol("WM_DELETE_WINDOW", cerrar)
+        ctk.CTkLabel(
+            win, text="➕ NUEVO PEDIDO MANUAL",
+            font=("Arial", 17, "bold"), text_color="#1f538d"
+        ).pack(anchor="w", padx=16, pady=(12, 2))
+        ctk.CTkLabel(
+            win,
+            text="Completa los datos del pedido y agrega sus productos. "
+                 "Los campos con * son obligatorios. El pedido se guardará "
+                 "como Importado, sin móvil, y se geocodificará su dirección.",
+            font=("Arial", 10), text_color="#6c757d", justify="left",
+            wraplength=1000
+        ).pack(anchor="w", padx=16, pady=(0, 5))
+
+        pie = ctk.CTkFrame(win, fg_color="transparent")
+        pie.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
+        form = ctk.CTkScrollableFrame(win, fg_color="transparent")
+        form.pack(fill="both", expand=True, padx=10, pady=(0, 4))
+
+        def seccion(titulo):
+            caja = ctk.CTkFrame(
+                form, fg_color="#f8fafc", corner_radius=7,
+                border_width=1, border_color="#e1e8ee")
+            caja.pack(fill="x", padx=4, pady=(3, 6))
+            ctk.CTkLabel(
+                caja, text=titulo, font=("Arial", 10, "bold"),
+                text_color="#1f538d"
+            ).grid(row=0, column=0, columnspan=3, sticky="w",
+                   padx=8, pady=(5, 0))
+            for col in range(3):
+                caja.grid_columnconfigure(col, weight=1)
+            return caja
+
+        def agregar_campo(padre, etiqueta, fila, col, colspan=1,
+                          valor="", placeholder=""):
+            caja = ctk.CTkFrame(padre, fg_color="transparent")
+            caja.grid(row=fila, column=col, columnspan=colspan,
+                      sticky="ew", padx=6, pady=(2, 3))
+            ctk.CTkLabel(
+                caja, text=etiqueta, font=("Arial", 9, "bold"),
+                text_color="#495057", anchor="w"
+            ).pack(anchor="w")
+            entrada = ctk.CTkEntry(
+                caja, height=30, placeholder_text=placeholder)
+            if valor not in (None, ""):
+                entrada.insert(0, str(valor))
+            entrada.pack(fill="x", pady=(1, 0))
+            return entrada
+
+        sec_pedido = seccion("DATOS DEL PEDIDO")
+        e_numero = agregar_campo(
+            sec_pedido, "Nro. pedido *", 1, 0, placeholder="Ej. 30050745")
+        e_fecha_pedido = agregar_campo(
+            sec_pedido, "Fecha del pedido (dd/mm/aaaa)", 1, 1,
+            valor=datetime.now().strftime("%d/%m/%Y"))
+        e_serie = agregar_campo(
+            sec_pedido, "Serie / Nro. documento", 1, 2,
+            placeholder="Ej. F003-00074081")
+        e_cliente = agregar_campo(sec_pedido, "Cliente", 2, 0, 2)
+        e_ruc = agregar_campo(sec_pedido, "RUC", 2, 2)
+        e_codigo = agregar_campo(sec_pedido, "Código de cliente", 3, 0)
+        e_contacto = agregar_campo(sec_pedido, "Nombre de contacto", 3, 1)
+        e_telefono = agregar_campo(sec_pedido, "Teléfono / celular", 3, 2)
+
+        sec_entrega = seccion("DATOS DE ENTREGA")
+        e_fecha_entrega = agregar_campo(
+            sec_entrega, "Fecha de entrega * (dd/mm/aaaa)", 1, 0)
+        e_hora_entrega = agregar_campo(
+            sec_entrega, "Hora de entrega * (HH:MM)", 1, 1)
+        caja_mod = ctk.CTkFrame(sec_entrega, fg_color="transparent")
+        caja_mod.grid(row=1, column=2, sticky="ew", padx=6, pady=(2, 3))
+        ctk.CTkLabel(
+            caja_mod, text="Modalidad horaria", font=("Arial", 9, "bold"),
+            text_color="#495057", anchor="w"
+        ).pack(anchor="w")
+        var_modalidad = tk.StringVar(master=win, value="Exacta")
+        ctk.CTkOptionMenu(
+            caja_mod, values=["Exacta", "Flexible"],
+            variable=var_modalidad, height=30
+        ).pack(fill="x", pady=(1, 0))
+        e_direccion = agregar_campo(
+            sec_entrega, "Dirección de entrega *", 2, 0, 2)
+        e_referencia = agregar_campo(sec_entrega, "Referencia", 2, 2)
+        e_distrito = agregar_campo(sec_entrega, "Distrito *", 3, 0)
+        e_bultos = agregar_campo(sec_entrega, "Bultos", 3, 1, valor="0")
+        e_prioridad = agregar_campo(
+            sec_entrega, "Prioridad (0 = normal)", 3, 2, valor="0")
+        caja_obs = ctk.CTkFrame(sec_entrega, fg_color="transparent")
+        caja_obs.grid(row=4, column=0, columnspan=3, sticky="ew",
+                      padx=6, pady=(2, 6))
+        ctk.CTkLabel(
+            caja_obs, text="Observaciones", font=("Arial", 9, "bold"),
+            text_color="#495057", anchor="w"
+        ).pack(anchor="w")
+        e_observaciones = ctk.CTkTextbox(caja_obs, height=54)
+        e_observaciones.pack(fill="x", pady=(1, 0))
+
+        prod = ctk.CTkFrame(
+            form, fg_color="#f8fafc", corner_radius=7,
+            border_width=1, border_color="#e1e8ee")
+        prod.pack(fill="x", padx=4, pady=(3, 6))
+        ctk.CTkLabel(
+            prod, text="PRODUCTOS *", font=("Arial", 10, "bold"),
+            text_color="#1f538d"
+        ).pack(anchor="w", padx=8, pady=(5, 0))
+        fila_prod = ctk.CTkFrame(prod, fg_color="transparent")
+        fila_prod.pack(fill="x", padx=6, pady=(3, 2))
+
+        def mini_entrada(etiqueta, ancho, valor=""):
+            caja = ctk.CTkFrame(fila_prod, fg_color="transparent")
+            caja.pack(side="left", padx=(0, 6))
+            ctk.CTkLabel(
+                caja, text=etiqueta, font=("Arial", 9, "bold"),
+                text_color="#495057"
+            ).pack(anchor="w")
+            entrada = ctk.CTkEntry(caja, width=ancho, height=30)
+            if valor:
+                entrada.insert(0, valor)
+            entrada.pack()
+            return entrada
+
+        e_item = mini_entrada("Ítem", 65, "1")
+        e_categoria_prod = mini_entrada("Categoría", 160)
+        e_descripcion_prod = mini_entrada("Descripción del producto", 360)
+        e_cantidad_prod = mini_entrada("Cantidad", 85, "1")
+        btn_agregar_prod = ctk.CTkButton(
+            fila_prod, text="➕ Agregar producto", width=165, height=30,
+            font=("Arial", 10, "bold"), fg_color="#1f7a8c",
+            hover_color="#145e6d")
+        btn_agregar_prod.pack(side="left", padx=(2, 0), pady=(17, 0))
+
+        marco_prod = ctk.CTkFrame(prod, fg_color="transparent")
+        marco_prod.pack(fill="x", padx=8, pady=(2, 4))
+        tree_prod = ttk.Treeview(
+            marco_prod, style="Despacho.Treeview",
+            columns=("item", "categoria", "descripcion", "cantidad"),
+            show="headings", height=4, selectmode="browse")
+        for clave, titulo, ancho, alin in (
+            ("item", "Ítem", 65, "center"),
+            ("categoria", "Categoría", 150, "w"),
+            ("descripcion", "Descripción del producto", 500, "w"),
+            ("cantidad", "Cantidad", 90, "center"),
+        ):
+            tree_prod.heading(clave, text=titulo)
+            tree_prod.column(clave, width=ancho, anchor=alin, stretch=False)
+        tree_prod.pack(side="left", fill="x", expand=True)
+        scroll_prod = ttk.Scrollbar(
+            marco_prod, orient="vertical", command=tree_prod.yview)
+        tree_prod.configure(yscrollcommand=scroll_prod.set)
+        scroll_prod.pack(side="right", fill="y")
+        pie_prod = ctk.CTkFrame(prod, fg_color="transparent")
+        pie_prod.pack(fill="x", padx=8, pady=(0, 6))
+        detalles = []
+
+        def refrescar_productos():
+            for iid in tree_prod.get_children():
+                tree_prod.delete(iid)
+            for i, d in enumerate(detalles):
+                tree_prod.insert("", "end", iid=str(i), values=(
+                    d.get("item_docu") or "",
+                    d.get("categoria") or "",
+                    d.get("descripcion_producto") or "",
+                    "%g" % float(d.get("cantidad") or 0),
+                ))
+            lbl_prod_info.configure(
+                text="%d producto(s) agregado(s)." % len(detalles))
+
+        def agregar_producto():
+            descripcion = e_descripcion_prod.get().strip()
+            if not descripcion:
+                messagebox.showwarning(
+                    "Producto incompleto",
+                    "Escribe la descripción del producto.", parent=win)
+                return
+            try:
+                cantidad = float(
+                    e_cantidad_prod.get().strip().replace(",", "."))
+            except Exception:
+                messagebox.showwarning(
+                    "Cantidad inválida",
+                    "La cantidad debe ser un número mayor que cero.",
+                    parent=win)
+                return
+            if cantidad <= 0:
+                messagebox.showwarning(
+                    "Cantidad inválida",
+                    "La cantidad debe ser un número mayor que cero.",
+                    parent=win)
+                return
+            item = e_item.get().strip() or str(len(detalles) + 1)
+            detalles.append({
+                "item_docu": item,
+                "categoria": e_categoria_prod.get().strip(),
+                "descripcion_producto": descripcion,
+                "cantidad": cantidad,
+            })
+            refrescar_productos()
+            e_item.delete(0, "end")
+            e_item.insert(0, str(len(detalles) + 1))
+            e_categoria_prod.delete(0, "end")
+            e_descripcion_prod.delete(0, "end")
+            e_cantidad_prod.delete(0, "end")
+            e_cantidad_prod.insert(0, "1")
+            e_descripcion_prod.focus_set()
+
+        def quitar_producto():
+            sel = tree_prod.selection()
+            if not sel:
+                messagebox.showinfo(
+                    "Productos", "Selecciona un producto para quitarlo.",
+                    parent=win)
+                return
+            try:
+                del detalles[int(sel[0])]
+            except Exception:
+                return
+            refrescar_productos()
+
+        btn_agregar_prod.configure(command=agregar_producto)
+        e_cantidad_prod.bind("<Return>", lambda _e: agregar_producto())
+        ctk.CTkButton(
+            pie_prod, text="Quitar seleccionado", width=160, height=28,
+            fg_color="#8e44ad", hover_color="#732d91",
+            command=quitar_producto
+        ).pack(side="left")
+        lbl_prod_info = ctk.CTkLabel(
+            pie_prod, text="0 producto(s) agregado(s).",
+            font=("Arial", 10), text_color="#495057")
+        lbl_prod_info.pack(side="left", padx=(10, 0))
+
+        def guardar_manual():
+            try:
+                numero = e_numero.get().strip()
+                if not numero:
+                    raise ValueError("Ingresa el número de pedido.")
+                fecha_pedido_txt = e_fecha_pedido.get().strip()
+                fecha_pedido = (excel.fecha(fecha_pedido_txt)
+                                if fecha_pedido_txt else None)
+                fecha_entrega = excel.fecha(e_fecha_entrega.get().strip())
+                hora_entrega = excel.hora(e_hora_entrega.get().strip())
+            except Exception as e:
+                messagebox.showwarning(
+                    "Datos del pedido", str(e), parent=win)
+                return
+            try:
+                bultos = int(e_bultos.get().strip() or 0)
+                prioridad = int(e_prioridad.get().strip() or 0)
+            except Exception:
+                messagebox.showwarning(
+                    "Datos del pedido",
+                    "Bultos y prioridad deben ser números enteros.",
+                    parent=win)
+                return
+            datos = {
+                "numero_pedido": numero,
+                "fecha_entrega": fecha_entrega,
+                "hora_comprometida": hora_entrega,
+                "modalidad_horario": (
+                    "flexible" if var_modalidad.get() == "Flexible"
+                    else "exacta"),
+                "fecha_pedido": fecha_pedido,
+                "cliente_nombre": e_cliente.get().strip(),
+                "cliente_ruc": e_ruc.get().strip(),
+                "cliente_codigo": e_codigo.get().strip(),
+                "contacto_nombre": e_contacto.get().strip(),
+                "contacto_telefono": e_telefono.get().strip(),
+                "direccion": e_direccion.get().strip(),
+                "distrito": e_distrito.get().strip(),
+                "referencia": e_referencia.get().strip(),
+                "bultos": bultos,
+                "prioridad": prioridad,
+                "observaciones": e_observaciones.get("1.0", "end").strip(),
+                "serie_numero": e_serie.get().strip(),
+                "detalles": [dict(d) for d in detalles],
+            }
+            try:
+                resultado = db.crear_pedido_manual(
+                    datos, usuario=self.usuario_activo)
+            except Exception as e:
+                messagebox.showerror(
+                    "No se pudo crear el pedido", str(e), parent=win)
+                return
+            try:
+                registrar_auditoria(
+                    self.usuario_activo, "Planificación de Despacho",
+                    "Creó manualmente el pedido %s (%d producto(s))."
+                    % (numero, len(detalles)))
+            except Exception:
+                pass
+            cerrar()
+            self.cargar_datos()
+            self._geocodificar_pedido_manual_creado(
+                resultado["id"], datos["direccion"], datos["distrito"], numero)
+
+        ctk.CTkLabel(
+            pie, text="El pedido nuevo no se asigna a ningún móvil.",
+            font=("Arial", 9, "italic"), text_color="#6c757d"
+        ).pack(side="left")
+        ctk.CTkButton(
+            pie, text="💾 Guardar pedido", width=160, height=32,
+            font=("Arial", 11, "bold"), fg_color="#27ae60",
+            hover_color="#1e8449", command=guardar_manual
+        ).pack(side="right")
+        ctk.CTkButton(
+            pie, text="Cancelar", width=95, height=32,
+            fg_color="#7f8c8d", hover_color="#5d6d7e", command=cerrar
+        ).pack(side="right", padx=(0, 6))
+        try:
+            win.focus_force()
+        except Exception:
+            pass
+
+    def _geocodificar_pedido_manual_creado(self, id_pedido, direccion,
+                                            distrito, numero):
+        clave, _origen = google_maps.obtener_clave()
+        if not clave:
+            messagebox.showinfo(
+                "Pedido creado",
+                "Pedido %s creado. No hay clave de Google Maps configurada; "
+                "la ubicación queda pendiente para geocodificar." % numero,
+                parent=self.winfo_toplevel())
+            return
+        self.lbl_estado.configure(
+            text="⏳ Geocodificando el pedido %s..." % numero,
+            text_color="#1f538d")
+
+        def tarea(estado):
+            consulta = google_maps.construir_consulta(direccion, distrito)
+            h = google_maps.hash_consulta(consulta)
+            res = db.obtener_cache_geocodificacion(h)
+            if (not res
+                    or (str(res.get("estado") or "") == "revisar"
+                        and res.get("version_correccion")
+                        != geoia.VERSION_CORRECCION)):
+                res = geoia.geocodificar_con_correccion(
+                    direccion, distrito, clave)
+                db.guardar_cache_geocodificacion(h, consulta, res)
+            db.guardar_geocodificacion_pedido(id_pedido, res)
+            estado["res"] = res
+
+        def terminar(estado):
+            try:
+                self.cargar_datos()
+            except Exception:
+                pass
+            if estado.get("error"):
+                try:
+                    self.lbl_estado.configure(
+                        text="Pedido %s creado; no se pudo geocodificar." % numero,
+                        text_color="#b03a2e")
+                except Exception:
+                    pass
+                messagebox.showwarning(
+                    "Pedido creado",
+                    "El pedido %s se guardó, pero no se pudo geocodificar la "
+                    "dirección:\n%s\n\nPuedes intentarlo con «Geocodificar»."
+                    % (numero, estado["error"]),
+                    parent=self.winfo_toplevel())
+                return
+            res = estado.get("res") or {}
+            est = str(res.get("estado") or "")
+            if est == "validada":
+                try:
+                    self.lbl_estado.configure(
+                        text="Pedido %s creado y geocodificado." % numero,
+                        text_color="#1e7c2b")
+                except Exception:
+                    pass
+                messagebox.showinfo(
+                    "Pedido creado",
+                    "Pedido %s creado correctamente.\nUbicación: validada."
+                    % numero, parent=self.winfo_toplevel())
+            else:
+                try:
+                    self.lbl_estado.configure(
+                        text="Pedido %s creado; ubicación: %s."
+                             % (numero, est or "pendiente"),
+                        text_color="#b9770e")
+                except Exception:
+                    pass
+                messagebox.showwarning(
+                    "Pedido creado",
+                    "Pedido %s creado.\n\nLa ubicación quedó '%s'. "
+                    "Revísala en la columna Estado antes de asignarlo."
+                    % (numero, est or "pendiente"),
+                    parent=self.winfo_toplevel())
+
+        ejecutar_en_hilo(
+            self.winfo_toplevel(), tarea, al_terminar=terminar)
 
     # ------------------------------------------------------------------
     # Google Maps: clave y geocodificación
@@ -3390,10 +4339,17 @@ class PlanificacionDespachoApp:
                     r.get("placa") or ("Vehículo %s" % r.get("id_vehiculo")),
                     e))
                 continue
+            offset_paradas = 0
             for t in tramos:
+                cantidad_paradas = max(
+                    0, int(t.get("paradas_nuevas") or 0))
+                paradas_tramo = (r.get("paradas") or [])[
+                    offset_paradas:offset_paradas + cantidad_paradas]
+                offset_paradas += cantidad_paradas
                 elementos.append({
                     "ruta": r, "tramo": t,
                     "url": recorrido_maps.url_google_maps(t),
+                    "paradas_tramo": paradas_tramo,
                 })
         if not elementos:
             messagebox.showwarning(
@@ -3466,6 +4422,12 @@ class PlanificacionDespachoApp:
             barra, values=list(unidades_map), width=190, height=30)
         cmb_unidad.pack(side="left", padx=(6, 16))
         cmb_unidad.set("Todas")
+        var_solo_por_entregar = tk.BooleanVar(master=win, value=False)
+        ctk.CTkCheckBox(
+            barra, text="Solo pedidos por entregar",
+            variable=var_solo_por_entregar, font=("Arial", 10, "bold"),
+            command=lambda: pintar()
+        ).pack(side="left", padx=(0, 12))
         lbl_conteo = ctk.CTkLabel(
             barra, text="", font=("Arial", 10, "bold"), text_color="#6c3483")
         lbl_conteo.pack(side="left")
@@ -3536,6 +4498,7 @@ class PlanificacionDespachoApp:
             fecha_sel = cmb_fecha.get()
             fecha_filtro = fechas_map.get(fecha_sel)
             idv = unidades_map.get(cmb_unidad.get())
+            solo_por_entregar = bool(var_solo_por_entregar.get())
             visibles = []
             for indice, el in enumerate(elementos):
                 r = el["ruta"]
@@ -3543,6 +4506,13 @@ class PlanificacionDespachoApp:
                     continue
                 if idv is not None and r.get("id_vehiculo") != idv:
                     continue
+                if solo_por_entregar:
+                    paradas_tramo = el.get("paradas_tramo") or []
+                    if not any(
+                            str(p.get("estado_pedido") or "").strip()
+                            not in ("Entregado", "Cancelado")
+                            for p in paradas_tramo):
+                        continue
                 bloque = str(r.get("bloque") or "").strip()
                 viaje = "V%s" % (r.get("viaje_num") or 1)
                 viaje = (bloque + " · " + viaje).strip(" ·")
@@ -3612,6 +4582,216 @@ class PlanificacionDespachoApp:
                 messagebox.showerror(
                     "Recorrido en Google Maps",
                     "No se pudo abrir el navegador:\n%s" % e, parent=win)
+
+        def ver_ubicacion_actual():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo(
+                    "Ubicación actual",
+                    "Selecciona una fila de la unidad que deseas ubicar.",
+                    parent=win)
+                return
+            el = elementos[int(sel[0])]
+            ruta = el["ruta"]
+            id_vehiculo = ruta.get("id_vehiculo")
+            placa = str(ruta.get("placa") or "La unidad")
+            if id_vehiculo is None:
+                messagebox.showwarning(
+                    "Ubicación actual",
+                    "La ruta seleccionada no tiene una unidad válida.",
+                    parent=win)
+                return
+            pos = db.obtener_ultima_posicion_unidad(id_vehiculo)
+            if not pos or pos.get("latitud") is None or pos.get("longitud") is None:
+                messagebox.showinfo(
+                    "Sin ubicación GPS",
+                    "No hay una ubicación GPS registrada para %s.\n\n"
+                    "La unidad debe haber abierto la APP con el GPS activo."
+                    % placa, parent=win)
+                return
+            lat = float(pos["latitud"])
+            lng = float(pos["longitud"])
+            creado = pos.get("creado_en") or pos.get("fecha_hora_cliente")
+            minutos = None
+            sello = ""
+            try:
+                ahora = datetime.now(creado.tzinfo) if creado.tzinfo else datetime.now()
+                minutos = max(0, int((ahora - creado).total_seconds() // 60))
+                sello = creado.astimezone().strftime("%d/%m/%Y %H:%M:%S") \
+                    if creado.tzinfo else creado.strftime("%d/%m/%Y %H:%M:%S")
+            except Exception:
+                creado = None
+            if creado is None or minutos is None or minutos > 2:
+                detalle = []
+                if sello:
+                    detalle.append("Última señal: %s (hace %d min)." % (sello, minutos))
+                else:
+                    detalle.append("La última señal no tiene una fecha válida.")
+                if pos.get("precision_gps") is not None:
+                    detalle.append("Precisión: ±%s m." % (
+                        ("%g" % float(pos["precision_gps"]))))
+                detalle.append("¿Deseas abrir esa ubicación en Google Maps?")
+                if not messagebox.askyesno(
+                        "Ubicación GPS desactualizada",
+                        "La ubicación de %s puede estar atrasada.\n\n%s"
+                        % (placa, "\n".join(detalle)), parent=win):
+                    return
+            try:
+                import webbrowser
+                webbrowser.open(
+                    "https://www.google.com/maps/search/?api=1&query=%.7f,%.7f"
+                    % (lat, lng), new=2)
+                lbl_estado.configure(
+                    text="Se abrió la última ubicación GPS de %s%s." % (
+                        placa, (" (señal de las %s)" % sello) if sello else ""),
+                    text_color="#117a65")
+            except Exception as e:
+                messagebox.showerror(
+                    "Ubicación actual",
+                    "No se pudo abrir Google Maps:\n%s" % e, parent=win)
+
+        def ver_ruta_actual():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showinfo(
+                    "Ruta actual",
+                    "Selecciona una fila de la unidad que deseas seguir.",
+                    parent=win)
+                return
+            el = elementos[int(sel[0])]
+            ruta = el["ruta"]
+            id_vehiculo = ruta.get("id_vehiculo")
+            placa = str(ruta.get("placa") or "La unidad")
+            if id_vehiculo is None:
+                messagebox.showwarning(
+                    "Ruta actual", "La ruta seleccionada no tiene unidad válida.",
+                    parent=win)
+                return
+            cerradas = {
+                "Entregado", "Entrega fallida", "Cancelado", "Reprogramado",
+            }
+            pendientes = [
+                p for p in (ruta.get("paradas") or [])
+                if str(p.get("estado_pedido") or "").strip() not in cerradas
+            ]
+            if not pendientes:
+                messagebox.showinfo(
+                    "Ruta actual",
+                    "La ruta de %s no tiene paradas pendientes." % placa,
+                    parent=win)
+                return
+            sin_coord = [
+                str(p.get("numero_pedido") or "—") for p in pendientes
+                if p.get("latitud") is None or p.get("longitud") is None
+            ]
+            if sin_coord:
+                messagebox.showwarning(
+                    "Ruta actual",
+                    "Faltan coordenadas para: %s." % ", ".join(sin_coord[:8]),
+                    parent=win)
+                return
+            pos = db.obtener_ultima_posicion_unidad(id_vehiculo)
+            if not pos or pos.get("latitud") is None or pos.get("longitud") is None:
+                messagebox.showinfo(
+                    "Sin ubicación GPS",
+                    "No hay una ubicación GPS registrada para %s.\n\n"
+                    "La unidad debe haber abierto la APP con el GPS activo."
+                    % placa, parent=win)
+                return
+            lat = float(pos["latitud"])
+            lng = float(pos["longitud"])
+            origen = {"lat": lat, "lng": lng, "nombre": "Ubicación actual"}
+            try:
+                tramos = recorrido_maps.dividir_tramos(
+                    origen, pendientes, base_tramos)
+            except Exception as e:
+                messagebox.showerror(
+                    "Ruta actual",
+                    "No se pudo armar la ruta pendiente:\n%s" % e, parent=win)
+                return
+            proxima = pendientes[0]
+            eta_txt = ""
+            try:
+                matriz = google_maps.matriz_rutas(
+                    [(lat, lng)],
+                    [(float(proxima["latitud"]), float(proxima["longitud"]))],
+                )
+                dato = matriz[0][0] if matriz and matriz[0] else None
+                if dato:
+                    eta = (datetime.now() + timedelta(
+                        seconds=int(dato.get("duration_sec") or 0))).strftime("%H:%M")
+                    eta_txt = "ETA aprox. con tráfico actual: %s" % eta
+            except Exception:
+                eta_txt = ""
+            if not eta_txt:
+                hora_plan = _hora_visible(proxima.get("llegada"))
+                eta_txt = ("ETA según planificación: %s" % hora_plan
+                           if hora_plan else "ETA no disponible.")
+            creado = pos.get("creado_en") or pos.get("fecha_hora_cliente")
+            sello = ""
+            minutos = None
+            try:
+                ahora = datetime.now(creado.tzinfo) if creado.tzinfo else datetime.now()
+                minutos = max(0, int((ahora - creado).total_seconds() // 60))
+                sello = creado.astimezone().strftime("%d/%m/%Y %H:%M:%S") \
+                    if creado.tzinfo else creado.strftime("%d/%m/%Y %H:%M:%S")
+            except Exception:
+                creado = None
+            aviso = ""
+            if creado is None or minutos is None:
+                aviso = ("⚠ No se pudo verificar la hora de la última señal GPS.\n\n")
+            elif minutos > 2:
+                aviso = (
+                    "⚠ La última señal GPS tiene %d min de antigüedad. "
+                    "La ubicación mostrada puede no ser la actual.\n\n" % minutos)
+            partes = [
+                "Unidad: %s" % placa,
+                "Última señal GPS: %s%s" % (
+                    sello or "sin fecha",
+                    (" (hace %d min)" % minutos) if minutos is not None else ""),
+                "",
+                "PRÓXIMA LLEGADA",
+                "Pedido %s — %s" % (
+                    proxima.get("numero_pedido") or "—",
+                    proxima.get("cliente_nombre") or "—"),
+                "%s, %s" % (
+                    proxima.get("direccion") or "—",
+                    proxima.get("distrito") or "—"),
+                eta_txt,
+                "",
+                "Paradas pendientes: %d de %d" % (
+                    len(pendientes), len(ruta.get("paradas") or [])),
+            ]
+            if len(tramos) > 1:
+                partes.append(
+                    "Google Maps la dividirá en %d tramos (máximo 9 paradas "
+                    "intermedias por tramo)." % len(tramos))
+            partes.extend([
+                "",
+                "Se abrirá Google Maps desde la ubicación actual, pasando por "
+                "las paradas pendientes en orden y terminando en %s." % (
+                    base_tramos.get("nombre") or "la tienda"),
+                "",
+                "¿Abrir esta ruta en Google Maps?",
+            ])
+            if not messagebox.askyesno(
+                    ("Ruta actual · GPS desactualizado" if aviso else "Ruta actual"),
+                    aviso + "\n".join(partes), parent=win):
+                return
+            try:
+                import webbrowser
+                for tramo in tramos:
+                    webbrowser.open(
+                        recorrido_maps.url_google_maps(tramo), new=2)
+                lbl_estado.configure(
+                    text="🗺 Ruta actual de %s abierta · Próxima llegada: "
+                         "pedido %s · %s" % (
+                             placa, proxima.get("numero_pedido") or "—", eta_txt),
+                    text_color="#117a65")
+            except Exception as e:
+                messagebox.showerror(
+                    "Ruta actual",
+                    "No se pudo abrir Google Maps:\n%s" % e, parent=win)
 
         def recalcular_trafico():
             if getattr(self, "_calculando_ruta", False):
@@ -3759,6 +4939,16 @@ class PlanificacionDespachoApp:
             font=("Arial", 11, "bold"), fg_color="#1a73e8",
             hover_color="#1558b0", command=abrir
         ).pack(side="left")
+        ctk.CTkButton(
+            pie, text="📍 Ver ubicación actual", width=205, height=34,
+            font=("Arial", 11, "bold"), fg_color="#0f766e",
+            hover_color="#115e59", command=ver_ubicacion_actual
+        ).pack(side="left", padx=(8, 0))
+        ctk.CTkButton(
+            pie, text="🧭 Ruta y llegada actual", width=220, height=34,
+            font=("Arial", 11, "bold"), fg_color="#117a65",
+            hover_color="#0e5f50", command=ver_ruta_actual
+        ).pack(side="left", padx=(8, 0))
         ctk.CTkButton(
             pie, text="🔄 Recalcular ruta", width=190, height=34,
             font=("Arial", 11, "bold"), fg_color="#b9770e",
@@ -4765,7 +5955,8 @@ class PlanificacionDespachoApp:
             foto = foto.split(",", 1)[1]
         return base64.b64decode(foto)
 
-    def _mostrar_visor_foto(self, datos):
+    def _mostrar_visor_foto(self, datos, parent=None):
+        padre = parent or self._seg_win or self.winfo_toplevel()
         try:
             raw = self._seg_decodificar_foto(datos)
             imagen = Image.open(io.BytesIO(raw))
@@ -4774,14 +5965,14 @@ class PlanificacionDespachoApp:
         except Exception as e:
             messagebox.showerror("Seguimiento",
                                  "No se pudo abrir la foto: %s" % e,
-                                 parent=self._seg_win or self.winfo_toplevel())
+                                 parent=padre)
             return
 
-        visor = ctk.CTkToplevel(self._seg_win or self.winfo_toplevel())
+        visor = ctk.CTkToplevel(padre)
         visor.title("Evidencia fotográfica")
         self._ajustar_ventana(visor, 980, 760, minimo_ancho=800, minimo_alto=620)
         try:
-            visor.transient(self._seg_win or self.winfo_toplevel())
+            visor.transient(padre)
         except Exception:
             pass
         ctk.CTkLabel(
