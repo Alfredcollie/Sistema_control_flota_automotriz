@@ -619,7 +619,10 @@ def _planificar_con_matriz(matriz, paradas_originales, inicio, *,
             "espera_min": _minutos(max(0, inicio_servicio - llegada)),
             "distancia_km": round(distancias[previo][j + 1] / 1000.0, 2),
             "ubicacion_estado": d.get("ubicacion_estado") or "pendiente",
-            "revisar": str(d.get("ubicacion_estado") or "") != "validada",
+            "revisar": str(d.get("ubicacion_estado") or "") not in (
+                "validada", "validada_aproximada"),
+            "aproximada": str(
+                d.get("ubicacion_estado") or "") == "validada_aproximada",
             "lat": p["lat"], "lng": p["lng"],
         })
         t = fin_servicio
@@ -627,6 +630,7 @@ def _planificar_con_matriz(matriz, paradas_originales, inicio, *,
     regreso = t + viaje[previo][0]
     total_dist += distancias[previo][0]
     revisar = sum(1 for x in detalle if x["revisar"])
+    aproximadas = sum(1 for x in detalle if x.get("aproximada"))
     return {
         "ok": True,
         "fecha": paradas_originales[0].get("fecha_entrega"),
@@ -641,6 +645,7 @@ def _planificar_con_matriz(matriz, paradas_originales, inicio, *,
         "ultima_entrega_seg": t,
         "paradas": detalle,
         "revisar": revisar,
+        "aproximadas": aproximadas,
         "metodo": "exacto" if n <= MAX_PARADAS_EXACTO else "heuristico",
         "matriz_estimada": matriz_estimada,
         "motivo_estimacion": motivo_estimacion,
@@ -781,6 +786,7 @@ def planificar_jornada(inicio, paradas, *, fecha=None,
                               for v in viajes), 2),
         "total_viajes": len(viajes),
         "revisar": sum(int(v.get("revisar") or 0) for v in viajes),
+        "aproximadas": sum(int(v.get("aproximadas") or 0) for v in viajes),
         "max_carga_min": int(max_carga_min),
         "modo_horario": "flexible" if ventana_dia else "exacto",
         "jornada_inicio": _hhmm(ventana_dia[0]) if ventana_dia else "",

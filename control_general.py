@@ -4305,7 +4305,7 @@ class ControlGeneralEventos:
                 try:
                     respuesta = _dm_maps.geocodificar(
                         direccion, distrito, clave=clave,
-                        _permitir_fallback=False)
+                        _permitir_fallback=False, permitir_aproximada=False)
                     error = ""
                 except Exception as e:
                     respuesta = None

@@ -442,10 +442,19 @@ def generar_pdf_pedidos(ruta_archivo, fecha_iso, rutas):
         revisar = sum(
             1 for p in paradas
             if str(p.get("ubicacion_estado") or "").strip().lower() == "revisar")
+        aproximadas = sum(
+            1 for p in paradas
+            if str(p.get("ubicacion_estado") or "").strip().lower()
+            == "validada_aproximada")
         if revisar:
             story.append(_parrafo(
                 "<font color='#b03a2e'><b>AVISO: %d pedido(s) de este viaje tienen "
                 "ubicación por revisar.</b></font>" % revisar, st["nota"]))
+        if aproximadas:
+            story.append(_parrafo(
+                "<font color='#a05a00'><b>AVISO: %d pedido(s) tienen ubicación "
+                "aproximada (calle y distrito, sin número de puerta).</b></font>"
+                % aproximadas, st["nota"]))
         story.append(Spacer(1, 2.5 * mm))
         for numero, parada in enumerate(paradas, start=1):
             story.append(KeepTogether([

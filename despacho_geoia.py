@@ -26,7 +26,7 @@ _NO_CALLE = re.compile(
 
 # Se incrementa cuando cambia el criterio de corrección; los resultados
 # revisados guardados con una versión anterior se vuelven a intentar.
-VERSION_CORRECCION = 5
+VERSION_CORRECCION = 6
 
 
 def _variantes_tipo_via(direccion):
@@ -140,7 +140,8 @@ def _calle_coincide_en_resultado(resultado, direccion_original):
     return bool(numeros_original & numeros_resultado)
 
 
-def geocodificar_con_correccion(direccion, distrito, clave=None, usar_ia=True):
+def geocodificar_con_correccion(direccion, distrito, clave=None, usar_ia=True,
+                                 permitir_aproximada=True):
     """Devuelve el resultado de Google, corrigiendo la dirección si hace falta.
 
     Orden:
@@ -154,9 +155,12 @@ def geocodificar_con_correccion(direccion, distrito, clave=None, usar_ia=True):
     distrito = str(distrito or "").strip()
     if getattr(gm, "MOTOR_MAPAS", "google") != "google":
         # Con OpenRouteService/Photon no se hacen reintentos masivos ni
-        # validaciones inversas de Google. Una sola consulta por dirección:
-        # si no hay confianza suficiente, queda para revisión manual.
-        resultado = gm.geocodificar(direccion, distrito, clave)
+        # validaciones inversas de Google. LocationIQ puede probar una vez
+        # más con la dirección simplificada; si aun así no hay confianza
+        # suficiente, el pedido queda para revisión manual.
+        resultado = gm.geocodificar(
+            direccion, distrito, clave,
+            permitir_aproximada=permitir_aproximada)
         resultado["version_correccion"] = VERSION_CORRECCION
         resultado["correccion_automatica_intentada"] = False
         return resultado

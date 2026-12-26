@@ -2943,7 +2943,7 @@ def obtener_cache_geocodificacion(hash_consulta, conn=None):
 
 
 def guardar_cache_geocodificacion(hash_consulta, consulta, resultado, conn=None):
-    """Guarda el resultado por 30 días (límite conservador de caché)."""
+    """Guarda el resultado; si usó LocationIQ, solo por 48 horas."""
     from conexion import conectar_db, liberar_conexion
 
     propia = conn is None
@@ -2953,6 +2953,13 @@ def guardar_cache_geocodificacion(hash_consulta, consulta, resultado, conn=None)
         return False
     try:
         elegido = _resultado_geocode_para_guardar(resultado)
+        horas_cache = (
+            48 if (
+                resultado.get("proveedor") == "locationiq"
+                or resultado.get("locationiq_consultado")
+                or resultado.get("error_photon")
+                or resultado.get("estado_principal") is not None
+            ) else 30 * 24)
         cur = conn.cursor()
         cur.execute(
             """
@@ -2960,7 +2967,7 @@ def guardar_cache_geocodificacion(hash_consulta, consulta, resultado, conn=None)
                 (hash_consulta, consulta, place_id, direccion_normalizada,
                  latitud, longitud, componentes, creado_en, expira_en)
             VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, NOW(),
-                    NOW() + INTERVAL '30 days')
+                    NOW() + (%s * INTERVAL '1 hour'))
             ON CONFLICT (hash_consulta) DO UPDATE SET
                 consulta = EXCLUDED.consulta,
                 place_id = EXCLUDED.place_id,
@@ -2969,7 +2976,7 @@ def guardar_cache_geocodificacion(hash_consulta, consulta, resultado, conn=None)
                 longitud = EXCLUDED.longitud,
                 componentes = EXCLUDED.componentes,
                 creado_en = NOW(),
-                expira_en = NOW() + INTERVAL '30 days'
+                expira_en = NOW() + (%s * INTERVAL '1 hour')
             """,
             (
                 str(hash_consulta), str(consulta),
@@ -2977,6 +2984,7 @@ def guardar_cache_geocodificacion(hash_consulta, consulta, resultado, conn=None)
                 elegido.get("direccion_normalizada") or None,
                 elegido.get("lat"), elegido.get("lng"),
                 _json(resultado),
+                int(horas_cache), int(horas_cache),
             ),
         )
         if propia:
@@ -3128,7 +3136,8 @@ def listar_pedidos_para_geocodificar(conn=None):
             LEFT JOIN despacho_ubicaciones u ON u.id_pedido = p.id
             WHERE TRIM(COALESCE(p.direccion, '')) <> ''
               AND TRIM(COALESCE(p.distrito, '')) <> ''
-              AND COALESCE(u.estado, 'pendiente') <> 'validada'
+              AND COALESCE(u.estado, 'pendiente')
+                  NOT IN ('validada', 'validada_aproximada')
               AND COALESCE(u.pin_manual, FALSE) = FALSE
             ORDER BY p.fecha_entrega NULLS LAST,
                      p.hora_comprometida NULLS LAST, p.numero_pedido
@@ -3166,7 +3175,8 @@ def guardar_geocodificacion_pedido(id_pedido, resultado, conn=None):
                  distrito_detectado, precision, estado, componentes, pin_manual,
                  validado_en, actualizado_en)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, FALSE,
-                    CASE WHEN %s = 'validada' THEN NOW() ELSE NULL END, NOW())
+                    CASE WHEN %s IN ('validada', 'validada_aproximada')
+                         THEN NOW() ELSE NULL END, NOW())
             ON CONFLICT (id_pedido) DO UPDATE SET
                 direccion_normalizada = EXCLUDED.direccion_normalizada,
                 latitud = EXCLUDED.latitud,

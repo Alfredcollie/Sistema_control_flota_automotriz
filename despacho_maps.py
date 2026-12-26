@@ -200,6 +200,20 @@ def _distrito_coincide(esperado, detectado, direccion_formateada=""):
     return False
 
 
+def _distrito_coincide_estricto(esperado, detectado, direccion_formateada=""):
+    """Compara el distrito completo, sin aceptar prefijos o sufijos."""
+    a = normalizar_texto(esperado)
+    if not a:
+        return False
+    if normalizar_texto(detectado) == a:
+        return True
+    return a in {
+        normalizar_texto(parte)
+        for parte in str(direccion_formateada or "").split(",")
+        if normalizar_texto(parte)
+    }
+
+
 def _componentes(resultado):
     salida = {}
     for c in resultado.get("address_components") or []:
@@ -446,14 +460,20 @@ def _torre_coincide(direccion, direccion_formateada):
     return bool(torre and torre == _identificador_torre(direccion_formateada))
 
 
-def geocodificar(direccion, distrito, clave=None, _permitir_fallback=True):
+def geocodificar(direccion, distrito, clave=None, _permitir_fallback=True,
+                 permitir_aproximada=True):
     """Geocodifica una dirección y valida el distrito.
 
-    Devuelve un dict con estado 'validada', 'revisar' o 'sin_resultado'.
-    No acepta automáticamente resultados aproximados ni de distrito distinto.
+    Devuelve un dict con estado 'validada', 'validada_aproximada', 'revisar'
+    o 'sin_resultado'. Exige distrito coincidente. LocationIQ puede marcar
+    ``validada_aproximada`` si coinciden distrito y calle, la dirección sí
+    traía número pero el proveedor no lo devuelve, y ``permitir_aproximada``
+    es verdadero.
     """
     if MOTOR_MAPAS != "google":
-        return _geocodificar_heigit(direccion, distrito, clave=clave)
+        return _geocodificar_heigit(
+            direccion, distrito, clave=clave,
+            permitir_aproximada=permitir_aproximada)
     if not str(direccion or "").strip():
         raise ErrorMaps("La dirección está vacía.")
     if not str(distrito or "").strip():
@@ -950,8 +970,31 @@ def _api_mapas_post(ruta, payload, clave=None, timeout=120):
     return datos
 
 
+def _zona_lima_callao_valida(componentes):
+    """Evita aceptar calles de una provincia homónima fuera de Lima/Callao."""
+    comp = componentes if isinstance(componentes, dict) else {}
+
+    def _valor(tipo):
+        valor = comp.get(tipo) or []
+        if isinstance(valor, str):
+            valor = [valor]
+        return normalizar_texto(" ".join(str(x or "") for x in valor))
+
+    pais = _valor("country")
+    region = _valor("administrative_area_level_1")
+    provincia = _valor("administrative_area_level_2")
+    if "peru" not in pais:
+        return False
+    if region != "callao" and "lima" not in region:
+        return False
+    if provincia and "lima" not in provincia and "callao" not in provincia:
+        return False
+    return True
+
+
 def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
-                                         proveedor="photon"):
+                                         proveedor="photon",
+                                         permitir_aproximada=True):
     """Evalúa candidatos de Photon o LocationIQ con las mismas reglas."""
     direccion = str(direccion or "").strip()
     distrito = str(distrito or "").strip()
@@ -965,6 +1008,9 @@ def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
         formateada = str(r.get("direccion_normalizada") or "").strip()
         distrito_det = str(r.get("distrito_detectado") or "").strip()
         coincide = _distrito_coincide(distrito, distrito_det, formateada)
+        if proveedor == "locationiq":
+            coincide = _distrito_coincide_estricto(
+                distrito, distrito_det, formateada)
         tokens_in = _tokens_calle(direccion)
         tokens_out = _tokens_calle(" ".join(
             [formateada, str(r.get("calle") or ""),
@@ -975,28 +1021,56 @@ def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
             [str(r.get("numero") or ""), formateada]))
         numero_ok = (not nums_in) or bool(nums_in & nums_out)
         confiable = bool(coincide and calle_ok and numero_ok)
+        aproximada = bool(
+            permitir_aproximada
+            and proveedor == "locationiq"
+            and coincide and calle_ok
+            and bool(nums_in)
+            and not str(r.get("numero") or "").strip()
+            and _zona_lima_callao_valida(r.get("componentes") or {}))
+        if confiable:
+            aproximada = False
         candidato = {
             "lat": lat,
             "lng": lng,
             "place_id": r.get("place_id") or "",
             "direccion_normalizada": formateada,
             "distrito_detectado": distrito_det,
+            "numero": str(r.get("numero") or ""),
+            "calle": str(r.get("calle") or ""),
+            "nombre": str(r.get("nombre") or ""),
             "precision": r.get("precision") or "APPROXIMATE",
             "partial_match": not (calle_ok and numero_ok),
             "distrito_coincide": coincide,
-            "confiable": confiable,
+            "confiable": bool(confiable or aproximada),
+            "aproximada": aproximada,
             "torre_verificada": False,
             "componentes": r.get("componentes") or {},
             "proveedor": str(r.get("proveedor") or proveedor or "photon"),
         }
         candidatos.append(candidato)
-    elegido = next((c for c in candidatos if c["confiable"]), None)
-    estado = "validada" if elegido else ("revisar" if candidatos else "sin_resultado")
+    elegido = next((
+        c for c in candidatos
+        if c["confiable"] and not c.get("aproximada")
+    ), None)
+    if elegido is None:
+        elegido = next((
+            c for c in candidatos if c.get("aproximada")
+        ), None)
+    if elegido is not None:
+        estado = "validada" if not elegido.get("aproximada") else "validada_aproximada"
+    else:
+        estado = "revisar" if candidatos else "sin_resultado"
     nombre_proveedor = (
         "LocationIQ" if proveedor == "locationiq" else
         ("Photon" if proveedor == "photon" else str(proveedor)))
     if estado == "validada":
         mensaje = "Dirección validada con %s." % nombre_proveedor
+    elif estado == "validada_aproximada":
+        mensaje = (
+            "Dirección validada de forma aproximada con %s: coinciden "
+            "distrito y calle, pero el proveedor no devolvió número de "
+            "puerta." % nombre_proveedor)
     elif estado == "revisar":
         mensaje = ("%s devolvió una coincidencia que requiere revisión "
                    "manual." % nombre_proveedor)
@@ -1008,23 +1082,60 @@ def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
         "candidatos": candidatos,
         "mensaje": mensaje,
         "proveedor": proveedor,
+        "aproximada": estado == "validada_aproximada",
     }
 
 
-def _geocodificar_locationiq(direccion, distrito, clave=None):
+def _geocodificar_locationiq(direccion, distrito, clave=None,
+                              permitir_aproximada=True):
     datos = _api_mapas_post(
         "/despacho/mapas/geocodificar-locationiq",
         {"direccion": direccion, "distrito": distrito, "limite": 5},
         clave=clave, timeout=90)
     resultado = _evaluar_resultados_geocodificacion(
-        direccion, distrito, datos.get("resultados") or [], "locationiq")
+        direccion, distrito, datos.get("resultados") or [], "locationiq",
+        permitir_aproximada=permitir_aproximada)
     resultado["consulta"] = str(
         datos.get("consulta") or construir_consulta(direccion, distrito))
     resultado["cache"] = bool(datos.get("cache"))
     return resultado
 
 
-def _geocodificar_heigit(direccion, distrito, clave=None):
+def _prioridad_geocodificacion(resultado):
+    rango = {
+        "validada": 3, "validada_aproximada": 2, "revisar": 1,
+    }.get(str((resultado or {}).get("estado") or ""), 0)
+    return (rango, len((resultado or {}).get("candidatos") or []))
+
+
+def _geocodificar_locationiq_flexible(direccion, distrito, clave=None,
+                                      permitir_aproximada=True):
+    """Prueba LocationIQ con la dirección original y luego simplificada."""
+    original = _geocodificar_locationiq(
+        direccion, distrito, clave=clave,
+        permitir_aproximada=permitir_aproximada)
+    if original.get("estado") == "validada":
+        return original
+    limpia = direccion_para_reintento(direccion)
+    if (not limpia
+            or normalizar_texto(limpia) == normalizar_texto(direccion)):
+        return original
+    try:
+        reintento = _geocodificar_locationiq(
+            limpia, distrito, clave=clave,
+            permitir_aproximada=permitir_aproximada)
+    except ErrorMaps:
+        return original
+    if _prioridad_geocodificacion(reintento) > _prioridad_geocodificacion(original):
+        reintento["consulta_principal"] = original.get("consulta") or ""
+        reintento["direccion_reintento"] = limpia
+        reintento["estado_con_direccion_original"] = original.get("estado") or ""
+        return reintento
+    return original
+
+
+def _geocodificar_heigit(direccion, distrito, clave=None,
+                         permitir_aproximada=True):
     direccion = str(direccion or "").strip()
     distrito = str(distrito or "").strip()
     if not direccion:
@@ -1042,8 +1153,9 @@ def _geocodificar_heigit(direccion, distrito, clave=None):
         # geocodificador alternativo. Si tampoco está disponible, se conserva
         # el error original de Photon.
         try:
-            alternativo = _geocodificar_locationiq(
-                direccion, distrito, clave=clave)
+            alternativo = _geocodificar_locationiq_flexible(
+                direccion, distrito, clave=clave,
+                permitir_aproximada=permitir_aproximada)
         except ErrorMaps:
             raise error_photon
         alternativo["consulta_principal"] = consulta
@@ -1057,8 +1169,9 @@ def _geocodificar_heigit(direccion, distrito, clave=None):
     resultado["cache"] = bool(datos.get("cache"))
     if resultado["estado"] != "validada" and datos.get("locationiq_configurada"):
         try:
-            alternativo = _geocodificar_locationiq(
-                direccion, distrito, clave=clave)
+            alternativo = _geocodificar_locationiq_flexible(
+                direccion, distrito, clave=clave,
+                permitir_aproximada=permitir_aproximada)
         except ErrorMaps as error_alt:
             resultado["locationiq_consultado"] = True
             resultado["locationiq_error"] = str(error_alt)[:300]
@@ -1066,7 +1179,7 @@ def _geocodificar_heigit(direccion, distrito, clave=None):
         alternativo["consulta_principal"] = consulta
         alternativo["proveedor_principal"] = "photon"
         alternativo["estado_principal"] = resultado["estado"]
-        if alternativo["estado"] == "validada":
+        if alternativo["estado"] in ("validada", "validada_aproximada"):
             return alternativo
         # Si Photon no aportó candidatos, se muestran los de LocationIQ aunque
         # estén pendientes de revisión.

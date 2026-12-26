@@ -463,6 +463,8 @@ class PlanificacionDespachoApp:
         self.tabla.tag_configure("advertencia", background="#fff4df")
         self.tabla.tag_configure(
             "ubicacion_revisar", background="#ffd6d6", foreground="#9b1c1c")
+        self.tabla.tag_configure(
+            "ubicacion_aproximada", background="#fff3cd", foreground="#7a4b00")
 
         scroll_y = ttk.Scrollbar(tabla_frame, orient="vertical", command=self.tabla.yview)
         scroll_x = ttk.Scrollbar(tabla_frame, orient="horizontal", command=self.tabla.xview)
@@ -755,6 +757,7 @@ class PlanificacionDespachoApp:
         sin_movil = 0
         sin_contacto = 0
         ubic_revisar = 0
+        ubic_aproximada = 0
         for r in filas:
             iid = str(r["id"])
             self._filas_por_iid[iid] = r
@@ -773,6 +776,9 @@ class PlanificacionDespachoApp:
             if str(r.get("ubicacion_estado") or "") == "revisar":
                 tags = ("ubicacion_revisar",)
                 ubic_revisar += 1
+            elif str(r.get("ubicacion_estado") or "") == "validada_aproximada":
+                tags = ("ubicacion_aproximada",)
+                ubic_aproximada += 1
             self.tabla.insert(
                 "", "end", iid=iid,
                 values=(
@@ -806,9 +812,10 @@ class PlanificacionDespachoApp:
         self.lbl_resumen.configure(
             text="Pedidos: %d   ·   Asignados: %d   ·   Sin móvil: %d   ·   "
                  "Móviles de despacho: %d   ·   Sin contacto: %d   ·   "
-                 "Ubicación por revisar: %d"
+                 "Ubicación por revisar: %d   ·   Ubicación aproximada: %d"
                  % (len(filas), len(filas) - sin_movil, sin_movil,
-                    len(self._moviles_despacho), sin_contacto, ubic_revisar)
+                    len(self._moviles_despacho), sin_contacto, ubic_revisar,
+                    ubic_aproximada)
         )
         self.lbl_cantidad_items.configure(
             text="Mostrando: %d pedido%s" % (
@@ -1776,6 +1783,15 @@ class PlanificacionDespachoApp:
                          "tiempos pueden variar." % int(ruta.get("revisar") or 0),
                     font=("Arial", 10, "bold"), text_color="#9a6700"
                 ).pack(anchor="w", padx=16, pady=(0, 4))
+            if (ruta.get("aproximadas") or 0) > 0:
+                ctk.CTkLabel(
+                    win,
+                    text="⚠ %d dirección(es) tienen ubicación aproximada "
+                         "(calle y distrito, sin número de puerta); los "
+                         "tiempos pueden variar." %
+                         int(ruta.get("aproximadas") or 0),
+                    font=("Arial", 10, "bold"), text_color="#9a6700"
+                ).pack(anchor="w", padx=16, pady=(0, 4))
 
             marco_tabla = tk.Frame(win, background="#ffffff")
             marco_tabla.pack(fill="both", expand=True, padx=14, pady=(4, 8))
@@ -1793,6 +1809,8 @@ class PlanificacionDespachoApp:
                             stretch=(c in ("cliente", "distrito")))
             tree.tag_configure("revisar", background="#fff3cd",
                                foreground="#7a4b00")
+            tree.tag_configure("ubicacion_aproximada", background="#fff3cd",
+                               foreground="#7a4b00")
             sy = ttk.Scrollbar(marco_tabla, orient="vertical", command=tree.yview)
             tree.configure(yscrollcommand=sy.set)
             tree.pack(side="left", fill="both", expand=True)
@@ -1807,8 +1825,11 @@ class PlanificacionDespachoApp:
                     bultos.get(idp, 0),
                     p.get("hora_cita"), p.get("llegada"),
                     p.get("inicio_entrega"), "%s min" % p.get("viaje_min"),
-                    "Revisar" if p.get("revisar") else "OK",
-                ), tags=("revisar",) if p.get("revisar") else ())
+                    "Aprox." if p.get("aproximada") else (
+                        "Revisar" if p.get("revisar") else "OK"),
+                ), tags=(
+                    ("ubicacion_aproximada",) if p.get("aproximada")
+                    else (("revisar",) if p.get("revisar") else ())))
 
             pie = ctk.CTkFrame(win, fg_color="transparent")
             pie.pack(fill="x", padx=16, pady=(0, 10))
@@ -2010,7 +2031,7 @@ class PlanificacionDespachoApp:
                       if p.get("fecha_entrega")
                       and str(p.get("estado") or "") not in excluidos
                       and str(p.get("ubicacion_estado") or "").strip().lower()
-                      == "validada"]
+                      in ("validada", "validada_aproximada")]
         if not pendientes:
             messagebox.showinfo(
                 "Autoasignación",
@@ -2178,7 +2199,7 @@ class PlanificacionDespachoApp:
                           and str(p.get("estado") or "") not in excluidos]
             pend = [p for p in candidatos
                     if str(p.get("ubicacion_estado") or "").strip().lower()
-                    == "validada"]
+                    in ("validada", "validada_aproximada")]
             excluidos_ubicacion = len(candidatos) - len(pend)
             if not pend:
                 messagebox.showinfo(
@@ -4129,7 +4150,8 @@ class PlanificacionDespachoApp:
             h = google_maps.hash_consulta(consulta)
             res = db.obtener_cache_geocodificacion(h)
             if (not res
-                    or (str(res.get("estado") or "") == "revisar"
+                    or (str(res.get("estado") or "") in (
+                            "revisar", "sin_resultado")
                         and res.get("version_correccion")
                         != geoia.VERSION_CORRECCION)):
                 res = geoia.geocodificar_con_correccion(
@@ -4170,6 +4192,20 @@ class PlanificacionDespachoApp:
                     "Pedido creado",
                     "Pedido %s creado correctamente.\nUbicación: validada."
                     % numero, parent=self.winfo_toplevel())
+            elif est == "validada_aproximada":
+                try:
+                    self.lbl_estado.configure(
+                        text="Pedido %s creado; ubicación validada de forma "
+                             "aproximada (calle/distrito, sin número)." % numero,
+                        text_color="#a04000")
+                except Exception:
+                    pass
+                messagebox.showinfo(
+                    "Pedido creado",
+                    "Pedido %s creado.\n\nUbicación: validada de forma "
+                    "aproximada porque el geocodificador no devolvió el número "
+                    "de puerta. Verifica el pin antes de asignarlo." % numero,
+                    parent=self.winfo_toplevel())
             else:
                 try:
                     self.lbl_estado.configure(
@@ -4287,7 +4323,8 @@ class PlanificacionDespachoApp:
 
             def tarea(estado):
                 estado["res"] = google_maps.geocodificar(
-                    "Av. Del Ejército 1324", "Magdalena del Mar", clave)
+                    "Av. Del Ejército 1324", "Magdalena del Mar", clave,
+                    permitir_aproximada=False)
 
             def fin(estado):
                 if estado.get("error"):
@@ -4399,8 +4436,8 @@ class PlanificacionDespachoApp:
             total = len(pendientes) + len(puntos)
             estado["total"] = total
             estado["progreso"] = 0
-            conteo = {"validada": 0, "revisar": 0,
-                      "sin_resultado": 0, "error": 0}
+            conteo = {"validada": 0, "validada_aproximada": 0,
+                      "revisar": 0, "sin_resultado": 0, "error": 0}
             corregidas = 0
             base_ok = 0
             for i, p in enumerate(pendientes, start=1):
@@ -4410,7 +4447,8 @@ class PlanificacionDespachoApp:
                     h = google_maps.hash_consulta(consulta)
                     res = db.obtener_cache_geocodificacion(h)
                     if (not res or (
-                            str(res.get("estado") or "") == "revisar"
+                            str(res.get("estado") or "") in (
+                                "revisar", "sin_resultado")
                             and res.get("version_correccion")
                             != geoia.VERSION_CORRECCION)):
                         res = geoia.geocodificar_con_correccion(
@@ -4436,12 +4474,13 @@ class PlanificacionDespachoApp:
                         p.get("direccion"), p.get("distrito"))
                     h = google_maps.hash_consulta(consulta)
                     res = db.obtener_cache_geocodificacion(h)
-                    if (not res or (
-                            str(res.get("estado") or "") == "revisar"
-                            and res.get("version_correccion")
-                            != geoia.VERSION_CORRECCION)):
+                    if (not res
+                            or str(res.get("estado") or "") != "validada"
+                            or res.get("version_correccion")
+                            != geoia.VERSION_CORRECCION):
                         res = geoia.geocodificar_con_correccion(
-                            p.get("direccion"), p.get("distrito"), clave)
+                            p.get("direccion"), p.get("distrito"), clave,
+                            permitir_aproximada=False)
                         db.guardar_cache_geocodificacion(h, consulta, res)
                     if res.get("estado") == "validada":
                         if db.guardar_geocodificacion_punto(p["id"], res):
@@ -4489,16 +4528,21 @@ class PlanificacionDespachoApp:
             base_ok = estado.get("base_ok") or 0
             base_total = estado.get("base_total") or 0
             texto = (
-                "Validadas: %d\nPor revisar: %d\nSin resultado: %d\nErrores: %d\n"
+                "Validadas exactas: %d\nValidadas aproximadas: %d\n"
+                "Por revisar: %d\nSin resultado: %d\nErrores: %d\n"
                 "Correcciones automáticas aplicadas: %d\n"
                 "Punto de partida validado: %d de %d"
-                % (c.get("validada", 0), c.get("revisar", 0),
+                % (c.get("validada", 0), c.get("validada_aproximada", 0),
+                   c.get("revisar", 0),
                    c.get("sin_resultado", 0), c.get("error", 0),
                    estado.get("corregidas", 0),
                    base_ok, base_total))
             self.lbl_estado.configure(
-                text="Geocodificación terminada: %d validadas, %d por revisar."
-                     % (c.get("validada", 0), c.get("revisar", 0)),
+                text="Geocodificación terminada: %d exactas, %d aproximadas, "
+                     "%d por revisar."
+                     % (c.get("validada", 0),
+                        c.get("validada_aproximada", 0),
+                        c.get("revisar", 0)),
                 text_color="#1e7c2b")
             messagebox.showinfo(
                 "Geocodificación terminada", texto,
@@ -4712,10 +4756,13 @@ class PlanificacionDespachoApp:
             if columna == "trayecto":
                 return str(t.get("resumen") or "").lower()
             if columna == "aviso":
-                return sum(
-                    1 for p in (r.get("paradas") or [])
-                    if str(p.get("ubicacion_estado") or "").strip().lower()
-                    == "revisar")
+                estados = [
+                    str(p.get("ubicacion_estado") or "").strip().lower()
+                    for p in (r.get("paradas") or [])
+                ]
+                return (
+                    2 * estados.count("revisar")
+                    + estados.count("validada_aproximada"))
             return ""
 
         def pintar():
@@ -4745,7 +4792,16 @@ class PlanificacionDespachoApp:
                     1 for p in (r.get("paradas") or [])
                     if str(p.get("ubicacion_estado") or "").strip().lower()
                     == "revisar")
-                aviso = ("⚠ %d por revisar" % revisar) if revisar else "OK"
+                aproximadas = sum(
+                    1 for p in (r.get("paradas") or [])
+                    if str(p.get("ubicacion_estado") or "").strip().lower()
+                    == "validada_aproximada")
+                avisos = []
+                if revisar:
+                    avisos.append("%d por revisar" % revisar)
+                if aproximadas:
+                    avisos.append("%d aprox." % aproximadas)
+                aviso = ("⚠ " + " · ".join(avisos)) if avisos else "OK"
                 visibles.append((indice, viaje, aviso))
             if orden_columna:
                 visibles.sort(
@@ -5576,7 +5632,8 @@ class PlanificacionDespachoApp:
                 text="Seleccione la fecha y el móvil y pulse «🧭 Calcular rutas».\n\n"
                      "· La ruta empieza y termina en la tienda central.\n"
                      "· Solo se incluyen pedidos asignados y todavía no entregados.\n"
-                     "· Las ubicaciones marcadas «revisar» se incluyen, pero se avisan.\n"
+                     "· Las ubicaciones «revisar» se incluyen y se avisan; "
+                     "las aproximadas usan calle/distrito, sin número.\n"
                      "· Se consume cuota de OpenRouteService por la matriz de tiempos.",
                 font=("Arial", 11), justify="left", text_color="#34495e"
             ).pack(anchor="w", padx=18, pady=18)
@@ -5825,6 +5882,15 @@ class PlanificacionDespachoApp:
                          % int(r.get("revisar") or 0),
                     font=("Arial", 10, "bold"), text_color="#9a6700"
                 ).pack(anchor="w", padx=14, pady=(0, 3))
+            if (r.get("aproximadas") or 0) > 0:
+                ctk.CTkLabel(
+                    card,
+                    text="⚠ %d dirección(es) tienen ubicación aproximada "
+                         "(calle y distrito, sin número de puerta): los tiempos "
+                         "son referenciales. Confirma el pin antes de salir." %
+                         int(r.get("aproximadas") or 0),
+                    font=("Arial", 10, "bold"), text_color="#9a6700"
+                ).pack(anchor="w", padx=14, pady=(0, 3))
 
             contenedor = tk.Frame(card, background="#ffffff")
             contenedor.pack(fill="x", padx=12, pady=(3, 10))
@@ -5841,6 +5907,8 @@ class PlanificacionDespachoApp:
                 tree.column(col, width=ancho, anchor="w",
                             stretch=(col in ("cliente", "distrito")))
             tree.tag_configure("revisar", background="#fff3cd", foreground="#7a4b00")
+            tree.tag_configure("ubicacion_aproximada", background="#fff3cd",
+                               foreground="#7a4b00")
             sb = ttk.Scrollbar(contenedor, orient="vertical", command=tree.yview)
             tree.configure(yscrollcommand=sb.set)
             tree.pack(side="left", fill="x", expand=True)
@@ -5853,8 +5921,11 @@ class PlanificacionDespachoApp:
                     x.get("llegada"), x.get("inicio_entrega"),
                     "%s min" % x.get("viaje_min"),
                     "%s min" % x.get("espera_min"),
-                    "Revisar" if x.get("revisar") else "OK",
-                ), tags=("revisar",) if x.get("revisar") else ())
+                    "Aprox." if x.get("aproximada") else (
+                        "Revisar" if x.get("revisar") else "OK"),
+                ), tags=(
+                    ("ubicacion_aproximada",) if x.get("aproximada")
+                    else (("revisar",) if x.get("revisar") else ())))
         ctk.CTkLabel(
             cont,
             text="El orden mostrado es la secuencia calculada. La salida es la más "
@@ -6387,6 +6458,7 @@ class PlanificacionDespachoApp:
         ub = pedido.get("ubicacion") or {}
         estado_ub = {
             "validada": "Validada", "revisar": "Por revisar",
+            "validada_aproximada": "Validada aproximada (calle/distrito)",
             "sin_resultado": "Sin resultado", "pendiente": "Pendiente",
             "error": "Error de geocodificación",
         }.get(str(ub.get("estado") or "pendiente"), str(ub.get("estado") or "pendiente"))
@@ -6633,6 +6705,14 @@ class PlanificacionDespachoApp:
                             candidato.get("precision") or "",
                             sufijo_proveedor),
                     text_color="#1e7c2b")
+            elif r.get("estado") == "validada_aproximada":
+                lbl_geo.configure(
+                    text="⚠ Ubicación aproximada: coincide calle y distrito, "
+                         "pero el proveedor no devolvió el número de puerta. "
+                         "Revisa el pin antes de guardar: %s%s" % (
+                             candidato.get("direccion_normalizada") or "",
+                             sufijo_proveedor),
+                    text_color="#a04000")
             else:
                 lbl_geo.configure(
                     text="⚠ El geocodificador devolvió una ubicación no confirmada: %s · %s%s. "
