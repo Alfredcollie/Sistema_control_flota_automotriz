@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
-"""Cliente de Google Maps para Planificación de Despacho.
+"""Cliente de mapas para Planificación de Despacho.
 
-La clave se lee, en orden:
-  1) variable de entorno GOOGLE_MAPS_API_KEY
-  2) llavero del sistema (servicio ControlFlota)
-  3) config_local.json -> google_maps_api_key (compatibilidad)
+Por defecto usa OpenRouteService (matriz) y Photon (geocodificación) a través
+de la API propia en Render. Esa API guarda ORS_API_KEY en su entorno. En el
+escritorio solo se guarda el token de servicio MAPAS_API_TOKEN en el llavero
+del sistema; no se escribe en el código ni se registra en los logs.
 
-La ventana de configuración guarda la clave en el llavero. No se reescribe en
-el código ni se registra en los logs.
+La rama histórica de Google Maps queda disponible únicamente si se configura
+FLOTA_MAPAS_MOTOR=google. El valor por defecto es "heigit".
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -30,7 +31,10 @@ except Exception:
 
 
 SERVICIO_LLAVERO = "ControlFlota"
-CLAVE_LLAVERO = "GOOGLE_MAPS_API_KEY"
+CLAVE_LLAVERO = "MAPAS_API_TOKEN"
+MOTOR_MAPAS = os.environ.get("FLOTA_MAPAS_MOTOR", "heigit").strip().lower() or "heigit"
+URL_API_MAPAS = os.environ.get(
+    "FLOTA_MAPAS_API_URL", "https://api-flota-blackcube.onrender.com").rstrip("/")
 URL_GEOCODING = "https://maps.googleapis.com/maps/api/geocode/json"
 TIMEOUT_GEOCODING = 15
 URL_RUTAS_MATRIZ = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
@@ -65,14 +69,14 @@ def _leer_config():
 
 
 def obtener_clave(config=None):
-    """Devuelve (clave, origen) o ('', '').
+    """Devuelve (token de la API de mapas, origen) o ('', '').
 
-    La clave de Google Maps no se guarda en config_local.json: solo se lee del
-    entorno o del llavero protegido del sistema operativo.
+    El token no se guarda en config_local.json: solo se lee del entorno o del
+    llavero protegido del sistema operativo.
     """
-    clave = str(os.environ.get("GOOGLE_MAPS_API_KEY", "") or "").strip()
+    clave = str(os.environ.get("MAPAS_API_TOKEN", "") or "").strip()
     if clave:
-        return clave, "variable de entorno GOOGLE_MAPS_API_KEY"
+        return clave, "variable de entorno MAPAS_API_TOKEN"
     if keyring is not None:
         try:
             valor = keyring.get_password(SERVICIO_LLAVERO, CLAVE_LLAVERO)
@@ -86,16 +90,16 @@ def obtener_clave(config=None):
 def guardar_clave(clave):
     clave = str(clave or "").strip()
     if not clave:
-        raise ErrorMaps("La clave de Google Maps está vacía.")
+        raise ErrorMaps("El token de la API de mapas está vacío.")
     if keyring is None:
         raise ErrorMaps(
             "No está disponible el llavero del sistema (keyring). "
-            "No se guardará la clave en texto plano.")
+            "No se guardará el token en texto plano.")
     try:
         keyring.set_password(SERVICIO_LLAVERO, CLAVE_LLAVERO, clave)
     except Exception as e:
         raise ErrorMaps(
-            "No se pudo guardar la clave en el llavero del sistema: %s" % e)
+            "No se pudo guardar el token en el llavero del sistema: %s" % e)
     return True
 
 
@@ -440,6 +444,8 @@ def geocodificar(direccion, distrito, clave=None, _permitir_fallback=True):
     Devuelve un dict con estado 'validada', 'revisar' o 'sin_resultado'.
     No acepta automáticamente resultados aproximados ni de distrito distinto.
     """
+    if MOTOR_MAPAS != "google":
+        return _geocodificar_heigit(direccion, distrito, clave=clave)
     if not str(direccion or "").strip():
         raise ErrorMaps("La dirección está vacía.")
     if not str(distrito or "").strip():
@@ -594,6 +600,12 @@ def estimar_demora_matriz_minutos(num_puntos):
         return 0
     if n <= 0:
         return 0
+    if MOTOR_MAPAS != "google":
+        # ORS permite 40 solicitudes de matriz por minuto. Cada bloque tiene
+        # como máximo 59x59 puntos. Para los volúmenes normales (<= 200
+        # pedidos) son 16 solicitudes: no hay espera por límite de tasa.
+        llamadas = int(math.ceil(n / 59.0)) ** 2
+        return max(0, int(math.ceil(llamadas / 40.0)) - 1)
     elementos = n * n
     if elementos <= LIMITE_ELEMENTOS_MATRIZ_MINUTO:
         return 0
@@ -701,6 +713,8 @@ def matriz_rutas(origenes, destinos, clave=None, departure_time=None):
     ``2026-12-23T08:00:00-05:00``); si no se envía, Google usa el tráfico
     actual. Una fecha pasada no debe enviarse.
     """
+    if MOTOR_MAPAS != "google":
+        return _matriz_rutas_heigit(origenes, destinos, clave=clave)
     clave = str(clave or "").strip() or obtener_clave()[0]
     if not clave:
         raise ErrorMaps(
@@ -788,4 +802,180 @@ def matriz_rutas(origenes, destinos, clave=None, departure_time=None):
                     }
                 except Exception:
                     continue
+    return matriz
+
+
+# =========================================================
+# API PROPIA EN RENDER — OPENROUTESERVICE + PHOTON
+# =========================================================
+def _api_mapas_url():
+    base = os.environ.get("FLOTA_MAPAS_API_URL", "").strip() or URL_API_MAPAS
+    return base.rstrip("/")
+
+
+def _detalle_error_api_mapas(texto):
+    try:
+        datos = json.loads(texto or "")
+    except Exception:
+        return str(texto or "")[:300]
+    detalle = datos.get("detail") if isinstance(datos, dict) else datos
+    if isinstance(detalle, list):
+        return "; ".join(str(x) for x in detalle[:4])[:400]
+    return str(detalle or texto or "")[:400]
+
+
+def _api_mapas_post(ruta, payload, clave=None, timeout=120):
+    """Llama al proxy de mapas de Render con el token de servicio."""
+    token = str(clave or "").strip() or obtener_clave()[0]
+    if not token:
+        raise ErrorMaps(
+            "No hay token de la API de mapas configurado. Vuelva a guardarlo "
+            "en Configuración General → Motor de mapas.")
+    url = _api_mapas_url() + ruta
+    req = urllib.request.Request(
+        url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Mapas-Token": token,
+            "User-Agent": "ControlFlota-Despacho/2.0",
+        })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as respuesta:
+            cuerpo = respuesta.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        detalle = ""
+        try:
+            detalle = e.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        mensaje = _detalle_error_api_mapas(detalle)
+        if e.code == 401:
+            raise ErrorMaps(
+                "La API de mapas rechazó el token. Vuelva a guardarlo en "
+                "Configuración General → Motor de mapas.")
+        if e.code in (429, 503):
+            raise ErrorMaps(
+                "El servicio de mapas no tiene cuota disponible ahora. "
+                "Puede esperar unos minutos o usar la estimación local. " +
+                mensaje)
+        raise ErrorMaps(
+            "La API de mapas respondió HTTP %s: %s"
+            % (e.code, mensaje or "sin detalle"))
+    except Exception as e:
+        raise ErrorMaps(
+            "No se pudo conectar con la API de mapas (%s): %s"
+            % (_api_mapas_url(), e))
+    try:
+        datos = json.loads(cuerpo)
+    except Exception:
+        raise ErrorMaps("La API de mapas devolvió una respuesta no válida.")
+    if not isinstance(datos, dict) or not datos.get("ok"):
+        raise ErrorMaps("La API de mapas no confirmó la operación.")
+    return datos
+
+
+def _geocodificar_heigit(direccion, distrito, clave=None):
+    direccion = str(direccion or "").strip()
+    distrito = str(distrito or "").strip()
+    if not direccion:
+        raise ErrorMaps("La dirección está vacía.")
+    if not distrito:
+        raise ErrorMaps("El distrito está vacío.")
+    consulta = construir_consulta(direccion, distrito)
+    datos = _api_mapas_post(
+        "/despacho/mapas/geocodificar",
+        {"direccion": direccion, "distrito": distrito, "limite": 5},
+        clave=clave, timeout=45)
+    resultados = datos.get("resultados") or []
+    candidatos = []
+    for r in resultados[:5]:
+        try:
+            lat = float(r.get("lat"))
+            lng = float(r.get("lng"))
+        except Exception:
+            continue
+        formateada = str(r.get("direccion_normalizada") or "").strip()
+        distrito_det = str(r.get("distrito_detectado") or "").strip()
+        coincide = _distrito_coincide(distrito, distrito_det, formateada)
+        tokens_in = _tokens_calle(direccion)
+        tokens_out = _tokens_calle(" ".join(
+            [formateada, str(r.get("calle") or ""),
+             str(r.get("nombre") or "")]))
+        calle_ok = (not tokens_in) or bool(tokens_in & tokens_out)
+        nums_in = _numeros_calle(direccion)
+        nums_out = _numeros_calle(" ".join(
+            [str(r.get("numero") or ""), formateada]))
+        numero_ok = (not nums_in) or bool(nums_in & nums_out)
+        confiable = bool(coincide and calle_ok and numero_ok)
+        candidato = {
+            "lat": lat,
+            "lng": lng,
+            "place_id": r.get("place_id") or "",
+            "direccion_normalizada": formateada,
+            "distrito_detectado": distrito_det,
+            "precision": r.get("precision") or "APPROXIMATE",
+            "partial_match": not (calle_ok and numero_ok),
+            "distrito_coincide": coincide,
+            "confiable": confiable,
+            "torre_verificada": False,
+            "componentes": r.get("componentes") or {},
+            "proveedor": "photon",
+        }
+        candidatos.append(candidato)
+    elegido = next((c for c in candidatos if c["confiable"]), None)
+    estado = "validada" if elegido else ("revisar" if candidatos else "sin_resultado")
+    if estado == "validada":
+        mensaje = "Dirección validada con Photon."
+    elif estado == "revisar":
+        mensaje = ("Photon devolvió una coincidencia que requiere revisión "
+                   "manual.")
+    else:
+        mensaje = "Photon no encontró la dirección."
+    return {
+        "consulta": consulta,
+        "estado": estado,
+        "elegido": elegido,
+        "candidatos": candidatos,
+        "mensaje": mensaje,
+        "proveedor": "photon",
+        "cache": bool(datos.get("cache")),
+    }
+
+
+def _punto_lista(punto):
+    if not punto or len(punto) != 2:
+        raise ErrorMaps("Coordenada inválida para el cálculo de matriz.")
+    try:
+        lat, lng = float(punto[0]), float(punto[1])
+    except Exception:
+        raise ErrorMaps("Coordenada no numérica para el cálculo de matriz.")
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        raise ErrorMaps("Coordenada no finita para el cálculo de matriz.")
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        raise ErrorMaps("Coordenada fuera de rango para el cálculo de matriz.")
+    return [round(lat, 6), round(lng, 6)]
+
+
+def _matriz_rutas_heigit(origenes, destinos, clave=None):
+    """Matriz por OpenRouteService mediante la API de Render.
+
+    ORS calcula tiempos sin tráfico en vivo. La API divide automáticamente
+    los cálculos en bloques de hasta 3,500 pares.
+    """
+    if not origenes or not destinos:
+        return []
+    orig = [_punto_lista(p) for p in origenes]
+    dest = [_punto_lista(p) for p in destinos]
+    datos = _api_mapas_post(
+        "/despacho/mapas/matriz",
+        {"origenes": orig, "destinos": dest},
+        clave=clave, timeout=600)
+    matriz = datos.get("matriz")
+    if not isinstance(matriz, list) or len(matriz) != len(origenes):
+        raise ErrorMaps("La API de mapas devolvió una matriz incompleta.")
+    for fila in matriz:
+        if not isinstance(fila, list) or len(fila) != len(destinos):
+            raise ErrorMaps("La API de mapas devolvió una fila incompleta.")
     return matriz

@@ -4034,7 +4034,7 @@ class ControlGeneralEventos:
                                      text_color="gray", justify="left", wraplength=820, anchor="w")
         lbl_ia_estado.pack(anchor="w", padx=15, pady=(2, 0))
 
-        # ---------- GOOGLE MAPS (CLAVE EN EL LLAVERO DEL SISTEMA) ----------
+        # ---------- MOTOR DE MAPAS (TOKEN EN EL LLAVERO DEL SISTEMA) ----------
         try:
             import despacho_maps as _dm_maps
             _maps_configurada, _maps_origen = _dm_maps.clave_configurada()
@@ -4046,22 +4046,23 @@ class ControlGeneralEventos:
             border_width=1, border_color="#9ccf9c")
         f_maps.pack(fill="x", padx=10, pady=10, ipady=10)
         ctk.CTkLabel(
-            f_maps, text="🗺 Google Maps (Planificación de Despacho)",
+            f_maps, text="🗺 Motor de mapas (Planificación de Despacho)",
             font=("Arial", 14, "bold"), text_color="#1f538d"
         ).pack(anchor="w", padx=15, pady=(10, 2))
         ctk.CTkLabel(
             f_maps,
-            text="Clave para geocodificar direcciones y calcular rutas. Se guarda "
+            text="Token para geocodificar direcciones y calcular rutas con "
+                 "OpenRouteService a través de la API en Render. Se guarda "
                  "cifrada en el llavero del sistema operativo (Windows Credential "
                  "Manager / macOS Keychain); no se escribe en config_local.json ni "
                  "en el código y no se muestra por seguridad. Déjala vacía para "
-                 "conservar la clave actual.",
+                 "conservar el token actual.",
             font=("Arial", 10, "italic"), text_color="#5d6d7e",
             justify="left", wraplength=820).pack(anchor="w", padx=15, pady=(0, 8))
         f_maps_row = ctk.CTkFrame(f_maps, fg_color="transparent")
         f_maps_row.pack(fill="x", padx=15, pady=4)
         ctk.CTkLabel(
-            f_maps_row, text="Clave API (GOOGLE_MAPS_API_KEY):",
+            f_maps_row, text="Token de la API de mapas (MAPAS_API_TOKEN):",
             font=("Arial", 11, "bold"), width=220, anchor="w"
         ).pack(side="left")
         ent_google_maps_key = ctk.CTkEntry(
@@ -4084,8 +4085,8 @@ class ControlGeneralEventos:
         def _probar_maps():
             if _dm_maps is None:
                 messagebox.showerror(
-                    "Google Maps",
-                    "No se pudo cargar el módulo de Google Maps.",
+                    "Motor de mapas",
+                    "No se pudo cargar el módulo de mapas.",
                     parent=v_conf)
                 return
             clave = ent_google_maps_key.get().strip()
@@ -4093,12 +4094,12 @@ class ControlGeneralEventos:
                 clave, _origen = _dm_maps.obtener_clave()
             if not clave:
                 messagebox.showwarning(
-                    "Google Maps",
-                    "Escriba la clave API de Google Maps o configure una primero.",
+                    "Motor de mapas",
+                    "Escriba el token de la API de mapas o configure uno primero.",
                     parent=v_conf)
                 return
             lbl_maps_estado.configure(
-                text="⏳ Probando la clave de Google Maps...",
+                text="⏳ Probando el token de la API de mapas...",
                 text_color="#1f538d")
             try:
                 v_conf.update_idletasks()
@@ -4113,10 +4114,10 @@ class ControlGeneralEventos:
                     ok = r.get("estado") == "validada"
                     e = r.get("elegido") or {}
                     if ok:
-                        detalle = "Clave válida. Google respondió: %s" % (
+                        detalle = "Token válido. El motor respondió: %s" % (
                             e.get("direccion_normalizada") or "dirección encontrada")
                     else:
-                        detalle = "Google respondió: %s. %s" % (
+                        detalle = "El motor respondió: %s. %s" % (
                             r.get("estado") or "sin resultado",
                             r.get("mensaje") or "")
                 except Exception as e:
@@ -4132,7 +4133,7 @@ class ControlGeneralEventos:
                         pass
                     if not ok:
                         messagebox.showerror(
-                            "Google Maps", detalle, parent=v_conf)
+                            "Motor de mapas", detalle, parent=v_conf)
 
                 try:
                     v_conf.after(0, mostrar)
@@ -4147,9 +4148,9 @@ class ControlGeneralEventos:
         ).pack(side="left", padx=4)
         lbl_maps_estado = ctk.CTkLabel(
             f_maps,
-            text=("✅ Clave configurada en el llavero del sistema"
+            text=("✅ Token configurado en el llavero del sistema"
                   if _maps_configurada else
-                  "No hay clave de Google Maps configurada."),
+                  "No hay token de la API de mapas configurado."),
             font=("Arial", 10, "bold"),
             text_color="#1e7c2b" if _maps_configurada else "#c0392b",
             justify="left", wraplength=820, anchor="w")
@@ -5468,8 +5469,8 @@ class ControlGeneralEventos:
                     _dm_maps_guardar.guardar_clave(clave_maps_nueva)
                 except Exception as e:
                     messagebox.showerror(
-                        "Google Maps",
-                        "No se pudo guardar la clave en el llavero del sistema:\n%s" % e,
+                        "Motor de mapas",
+                        "No se pudo guardar el token en el llavero del sistema:\n%s" % e,
                         parent=v_conf)
                     return
 

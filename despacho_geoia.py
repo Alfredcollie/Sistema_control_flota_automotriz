@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """Geocodificación de despacho con corrección automática y aprendizaje.
 
-Cuando Google no da un pin confiable, prueba variantes de tipo de vía
-(Jirón/Avenida/Calle/Pasaje) y, si tampoco funciona, pide sugerencias a
-Gemini. Toda sugerencia debe ser validada por Google; solo entonces se
-guarda como corrección aprendida para esa dirección.
+En el motor actual (Photon a través de la API de Render) se hace una sola
+consulta por dirección y lo dudoso queda para revisión manual. La rama
+histórica de Google conserva los reintentos de variantes de tipo de vía y las
+sugerencias de Gemini, que solo se usan si se activa explícitamente
+FLOTA_MAPAS_MOTOR=google.
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ _NO_CALLE = re.compile(
 
 # Se incrementa cuando cambia el criterio de corrección; los resultados
 # revisados guardados con una versión anterior se vuelven a intentar.
-VERSION_CORRECCION = 4
+VERSION_CORRECCION = 5
 
 
 def _variantes_tipo_via(direccion):
@@ -151,6 +152,14 @@ def geocodificar_con_correccion(direccion, distrito, clave=None, usar_ia=True):
     """
     direccion = str(direccion or "").strip()
     distrito = str(distrito or "").strip()
+    if getattr(gm, "MOTOR_MAPAS", "google") != "google":
+        # Con OpenRouteService/Photon no se hacen reintentos masivos ni
+        # validaciones inversas de Google. Una sola consulta por dirección:
+        # si no hay confianza suficiente, queda para revisión manual.
+        resultado = gm.geocodificar(direccion, distrito, clave)
+        resultado["version_correccion"] = VERSION_CORRECCION
+        resultado["correccion_automatica_intentada"] = False
+        return resultado
     if not direccion or not distrito:
         return gm.geocodificar(direccion, distrito, clave)
 

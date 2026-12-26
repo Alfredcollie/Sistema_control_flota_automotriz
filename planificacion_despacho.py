@@ -345,6 +345,12 @@ class PlanificacionDespachoApp:
             text_color="#1f538d"
         )
         self.lbl_resumen.pack(anchor="w", padx=20, pady=(4, 2))
+        self.lbl_atribucion_mapas = ctk.CTkLabel(
+            self.parent_frame,
+            text="Mapas: © OpenRouteService by HeiGIT · Datos © OpenStreetMap contributors",
+            font=("Arial", 8), text_color="#7f8c8d"
+        )
+        self.lbl_atribucion_mapas.pack(anchor="w", padx=20, pady=(0, 2))
 
         # El pie se reserva ANTES de la tabla y con side="bottom". Así los
         # botones inferiores nunca quedan fuera de la ventana cuando la tabla
@@ -1749,7 +1755,7 @@ class PlanificacionDespachoApp:
             except Exception:
                 pass
             lbl_estado_local.configure(
-                text="⏳ Consultando tiempos con Routes API y optimizando la ruta...",
+                text="⏳ Consultando tiempos con OpenRouteService y optimizando la ruta...",
                 text_color="#1f538d")
             trafico = rutas.hora_para_trafico(fecha_obj, datos)
             try:
@@ -2064,12 +2070,11 @@ class PlanificacionDespachoApp:
             aviso_cuota = ""
             if minutos_espera > 0:
                 aviso_cuota = (
-                    "\n\nGoogle Routes API permite 3,000 elementos por minuto. "
-                    "La matriz de %d puntos requiere %d elementos; se respetará "
-                    "la cuota automáticamente y el cálculo puede tardar "
-                    "aproximadamente %d minuto(s)."
-                    % (puntos_matriz, puntos_matriz * puntos_matriz,
-                       minutos_espera))
+                    "\n\nOpenRouteService permite 40 solicitudes de matriz por minuto. "
+                    "La matriz de %d puntos se dividirá en bloques de hasta 3,500 "
+                    "pares; se respetará la cuota automáticamente y el cálculo "
+                    "puede tardar aproximadamente %d minuto(s)."
+                    % (puntos_matriz, minutos_espera))
             if not messagebox.askyesno(
                     "Asignación automática",
                     "Se reasignarán TODOS los %d pedidos pendientes del %s "
@@ -2158,7 +2163,7 @@ class PlanificacionDespachoApp:
                 mostrar_propuesta(estado["res"], datos, fecha_obj)
 
             # El sondeo por defecto dura unos 10 minutos; la matriz puede
-            # necesitar más por la cuota de Routes API. Se amplía con margen.
+            # necesitar más por la cuota del motor de mapas. Se amplía con margen.
             max_intentos_auto = max(
                 5000, (minutos_espera + 20) * 500)
             ejecutar_en_hilo(
@@ -3891,7 +3896,7 @@ class PlanificacionDespachoApp:
         if not clave:
             messagebox.showinfo(
                 "Pedido creado",
-                "Pedido %s creado. No hay clave de Google Maps configurada; "
+                "Pedido %s creado. No hay token de la API de mapas configurado; "
                 "la ubicación queda pendiente para geocodificar." % numero,
                 parent=self.winfo_toplevel())
             return
@@ -3964,12 +3969,12 @@ class PlanificacionDespachoApp:
             self.winfo_toplevel(), tarea, al_terminar=terminar)
 
     # ------------------------------------------------------------------
-    # Google Maps: clave y geocodificación
+        # Motor de mapas: token de la API de Render y geocodificación
     # ------------------------------------------------------------------
     def _abrir_config_maps(self):
         configurada, origen = google_maps.clave_configurada()
         win = ctk.CTkToplevel(self.winfo_toplevel())
-        win.title("Google Maps")
+        win.title("Motor de mapas")
         self._ajustar_ventana(win, 680, 430, minimo_ancho=620, minimo_alto=380)
         try:
             win.transient(self.winfo_toplevel())
@@ -3977,15 +3982,15 @@ class PlanificacionDespachoApp:
         except Exception:
             pass
         ctk.CTkLabel(
-            win, text="GOOGLE MAPS",
+            win, text="MOTOR DE MAPAS · OPENROUTESERVICE",
             font=("Arial", 16, "bold"), text_color="#1f538d"
         ).pack(anchor="w", padx=16, pady=(14, 2))
         ctk.CTkLabel(
             win,
-            text="La clave se guarda en el llavero del sistema y en la "
-                 "configuración local como respaldo, no en el código. "
-                 "Habilite Geocoding API, Routes API y Maps JavaScript API, "
-                 "con restricciones y facturación controlada.",
+            text="La geocodificación usa Photon y la matriz usa "
+                 "OpenRouteService, a través de la API propia en Render. "
+                 "El token de servicio se guarda en el llavero del sistema, "
+                 "no en el código. Los tiempos no incluyen tráfico en vivo.",
             font=("Arial", 10), text_color="#6c757d",
             justify="left", wraplength=630
         ).pack(anchor="w", padx=16, pady=(0, 8))
@@ -3999,21 +4004,21 @@ class PlanificacionDespachoApp:
             ok, fuente = google_maps.clave_configurada()
             if ok:
                 lbl_estado.configure(
-                    text="Clave configurada (" + (fuente or "llavero") +
-                         "). No hace falta escribirla de nuevo.",
+                    text="Token configurado (" + (fuente or "llavero") +
+                         "). No hace falta escribirlo de nuevo.",
                     text_color="#1e7c2b")
             else:
                 lbl_estado.configure(
-                    text="No hay clave de Google Maps configurada.",
+                    text="No hay token de la API de mapas configurado.",
                     text_color="#c0392b")
 
         reflejar_estado()
         lbl_clave = ctk.CTkLabel(
-            win, text="API Key (escribe una nueva solo si deseas cambiarla):",
+            win, text="Token de la API de mapas (escribe uno nuevo solo si deseas cambiarlo):",
             font=("Arial", 10, "bold"))
         lbl_clave.pack(anchor="w", padx=16, pady=(8, 2))
         ent_clave = ctk.CTkEntry(win, width=620, show="•",
-                                 placeholder_text="Déjala vacía si ya está guardada")
+                                 placeholder_text="Déjalo vacío si ya está guardado")
         ent_clave.pack(anchor="w", padx=16, pady=(0, 6))
         if configurada:
             # Si ya hay clave, no mostramos el campo hasta que se pida cambiarla.
@@ -4031,12 +4036,12 @@ class PlanificacionDespachoApp:
                 if google_maps.obtener_clave()[0]:
                     messagebox.showinfo(
                         "Clave ya guardada",
-                        "Ya hay una clave de Google Maps guardada. No hace falta "
-                        "guardarla de nuevo; puedes usar Probar.",
+                        "Ya hay un token de mapas guardado. No hace falta "
+                        "guardarlo de nuevo; puedes usar Probar.",
                         parent=win)
                 else:
                     messagebox.showwarning(
-                        "Falta la clave", "Pegue la API Key de Google Maps.",
+                        "Falta el token", "Pegue el token de la API de mapas.",
                         parent=win)
                 return
             try:
@@ -4044,8 +4049,8 @@ class PlanificacionDespachoApp:
                 ent_clave.delete(0, "end")
                 reflejar_estado()
                 messagebox.showinfo(
-                    "Clave guardada",
-                    "La clave quedó guardada. No hace falta volver a escribirla.",
+                    "Token guardado",
+                    "El token quedó guardado. No hace falta volver a escribirlo.",
                     parent=win)
             except Exception as e:
                 messagebox.showerror("No se pudo guardar", str(e), parent=win)
@@ -4056,7 +4061,7 @@ class PlanificacionDespachoApp:
                 clave, _origen = google_maps.obtener_clave()
             if not clave:
                 messagebox.showwarning(
-                    "Falta la clave", "Pegue la API Key de Google Maps.", parent=win)
+                    "Falta el token", "Pegue el token de la API de mapas.", parent=win)
                 return
             lbl_prueba.configure(text="Probando con la dirección de la tienda central...")
 
@@ -4088,7 +4093,7 @@ class PlanificacionDespachoApp:
         def eliminar():
             if not messagebox.askyesno(
                     "Eliminar clave",
-                    "¿Eliminar la clave de Google Maps del llavero?", parent=win):
+                    "¿Eliminar el token de la API de mapas del llavero?", parent=win):
                 return
             google_maps.eliminar_clave()
             reflejar_estado()
@@ -4110,7 +4115,7 @@ class PlanificacionDespachoApp:
                 pass
 
         btn_cambiar = ctk.CTkButton(
-            pie, text="Cambiar API Key", width=140, height=30,
+            pie, text="Cambiar token", width=140, height=30,
             fg_color="#5d6d7e", hover_color="#4d5d6e",
             command=mostrar_clave)
         if configurada:
@@ -4122,7 +4127,7 @@ class PlanificacionDespachoApp:
         ctk.CTkButton(pie, text="🔎 Probar", width=105, height=30,
                       fg_color="#2980b9", hover_color="#1f618d",
                       command=probar).pack(side="left", padx=(6, 0))
-        ctk.CTkButton(pie, text="🗑 Eliminar clave", width=145, height=30,
+        ctk.CTkButton(pie, text="🗑 Eliminar token", width=145, height=30,
                       fg_color="#c0392b", hover_color="#922b21",
                       command=eliminar).pack(side="left", padx=(6, 0))
         ctk.CTkButton(pie, text="Cerrar", width=95, height=30,
@@ -4139,9 +4144,9 @@ class PlanificacionDespachoApp:
         clave, _origen = google_maps.obtener_clave()
         if not clave:
             messagebox.showwarning(
-                "Google Maps no configurado",
-                "Configure la API Key de Google Maps en Configuración "
-                "General del programa Flota, sección «Google Maps».",
+                "Motor de mapas no configurado",
+                "Configure el token de la API de mapas en Configuración "
+                "General del programa Flota, sección «Motor de mapas».",
                 parent=self.winfo_toplevel())
             return
         pendientes = db.listar_pedidos_para_geocodificar()
@@ -4155,8 +4160,8 @@ class PlanificacionDespachoApp:
             return
         if not messagebox.askyesno(
                 "Geocodificar direcciones",
-                "Se consultarán %d dirección(es) en Google Maps.\n\n"
-                "Esto puede consumir cuota o facturación de Google Maps. "
+                "Se consultarán %d dirección(es) mediante OpenRouteService.\n\n"
+                "Esto consume la cuota gratuita de mapas. "
                 "¿Continuar?" % (len(pendientes) + len(puntos)),
                 parent=self.winfo_toplevel()):
             return
@@ -4167,7 +4172,7 @@ class PlanificacionDespachoApp:
         except Exception:
             pass
         self.lbl_estado.configure(
-            text="⏳ Geocodificando direcciones en Google Maps...",
+            text="⏳ Geocodificando direcciones con OpenRouteService...",
             text_color="#1f538d")
 
         def tarea(estado):
@@ -4257,7 +4262,7 @@ class PlanificacionDespachoApp:
                     text="Error geocodificando: " + str(estado["error"]),
                     text_color="#c0392b")
                 messagebox.showerror(
-                    "Error de Google Maps", str(estado["error"]),
+                    "Error del motor de mapas", str(estado["error"]),
                     parent=self.winfo_toplevel())
                 return
             c = estado.get("conteo") or {}
@@ -4720,7 +4725,7 @@ class PlanificacionDespachoApp:
                 if dato:
                     eta = (datetime.now() + timedelta(
                         seconds=int(dato.get("duration_sec") or 0))).strftime("%H:%M")
-                    eta_txt = "ETA aprox. con tráfico actual: %s" % eta
+                    eta_txt = "ETA estimada por el motor de mapas: %s" % eta
             except Exception:
                 eta_txt = ""
             if not eta_txt:
@@ -4821,8 +4826,8 @@ class PlanificacionDespachoApp:
             etiqueta = "%s · %s" % (
                 ruta.get("placa") or "Unidad", viaje_txt)
             if not messagebox.askyesno(
-                    "Recalcular ruta con el tráfico actual",
-                    "¿Recalcular la ruta %s con el tráfico de este momento?\n\n"
+                    "Recalcular ruta",
+                    "¿Recalcular la ruta %s con los tiempos actuales del motor?\n\n"
                     "Se mantiene la hora de salida programada (%s) y se "
                     "reoptimiza el orden de las mismas paradas.\n\n"
                     "Se mostrará la comparación antes de aplicar."
@@ -4831,7 +4836,7 @@ class PlanificacionDespachoApp:
                 return
             self._calculando_ruta = True
             lbl_estado.configure(
-                text="⏳ Consultando Google Routes API con el tráfico actual...",
+                text="⏳ Consultando tiempos con OpenRouteService...",
                 text_color="#1f538d")
 
             def tarea(estado):
@@ -4864,8 +4869,8 @@ class PlanificacionDespachoApp:
             if antes == despues:
                 messagebox.showinfo(
                     "Recalcular ruta",
-                    "La ruta %s ya está en el mejor orden con el tráfico "
-                    "de este momento; no hay cambios para aplicar." % etiqueta,
+                    "La ruta %s ya está en el mejor orden con los tiempos "
+                    "del motor; no hay cambios para aplicar." % etiqueta,
                     parent=win)
                 return
             lineas = [
@@ -4879,7 +4884,7 @@ class PlanificacionDespachoApp:
                 "Distancia: %.2f km" % float(antes.get("distancia_km") or 0),
                 "Orden: " + " → ".join(antes.get("orden") or []),
                 "",
-                "CON EL TRÁFICO ACTUAL",
+                "CON LOS TIEMPOS ACTUALES",
                 "Regreso: %s   ·   Duración: %d min   ·   Carga: %d min"
                 % (despues.get("regreso") or "—",
                    int(despues.get("duracion_min") or 0),
@@ -4912,7 +4917,7 @@ class PlanificacionDespachoApp:
             try:
                 registrar_auditoria(
                     self.usuario_activo, "Planificación de Despacho",
-                    "Recalculó con tráfico actual la ruta %s: %s → %s"
+                    "Recalculó con los tiempos actuales la ruta %s: %s → %s"
                     % (etiqueta, antes.get("regreso") or "—",
                        despues.get("regreso") or "—"))
             except Exception:
@@ -5171,7 +5176,7 @@ class PlanificacionDespachoApp:
             pass
 
     # ------------------------------------------------------------------
-    # Planificación de rutas con Google Routes API (tiempo con tráfico)
+    # Planificación de rutas con OpenRouteService (tiempo base de la red)
     # ------------------------------------------------------------------
     def _cerrar_planificador_rutas(self):
         if self._calculando_ruta:
@@ -5209,9 +5214,9 @@ class PlanificacionDespachoApp:
         clave, _origen = google_maps.obtener_clave()
         if not clave:
             messagebox.showwarning(
-                "Google Maps no configurado",
-                "Configure la API Key de Google Maps en Configuración "
-                "General del programa Flota, sección «Google Maps».",
+                "Motor de mapas no configurado",
+                "Configure el token de la API de mapas en Configuración "
+                "General del programa Flota, sección «Motor de mapas».",
                 parent=self.winfo_toplevel())
             return
         pedidos = db.listar_pedidos_para_ruta()
@@ -5248,7 +5253,7 @@ class PlanificacionDespachoApp:
 
         win = ctk.CTkToplevel(self.winfo_toplevel())
         self._ruta_win = win
-        win.title("Planificación de rutas con tráfico")
+        win.title("Planificación de rutas")
         self._ajustar_ventana(win, 1280, 760, minimo_ancho=1040, minimo_alto=620)
         try:
             win.transient(self.winfo_toplevel())
@@ -5257,12 +5262,12 @@ class PlanificacionDespachoApp:
         win.protocol("WM_DELETE_WINDOW", self._cerrar_planificador_rutas)
 
         ctk.CTkLabel(
-            win, text="🗺 PLANIFICACIÓN DE RUTAS CON TRÁFICO",
+            win, text="🗺 PLANIFICACIÓN DE RUTAS",
             font=("Arial", 17, "bold"), text_color="#d35400"
         ).pack(anchor="w", padx=16, pady=(12, 2))
         ctk.CTkLabel(
             win,
-            text="Routes API calcula los tiempos de viaje. La salida se calcula "
+            text="OpenRouteService calcula los tiempos de viaje (sin tráfico en vivo). La salida se calcula "
                  "hacia atrás para ubicar las entregas dentro de la jornada "
                  "flexible. Las horas del archivo son solo referencia, no una "
                  "obligación. Para llegar a la primera entrega, el móvil puede "
@@ -5327,7 +5332,7 @@ class PlanificacionDespachoApp:
         ctk.CTkLabel(
             pie,
             text="Hora ref. = hora del archivo, solo referencia en jornada flexible · "
-                 "Llega = ETA de Routes API · Entrega = inicio de descarga. "
+                 "Llega = ETA del motor de mapas · Entrega = inicio de descarga. "
                  "La ruta es una propuesta; no guarda ni modifica pedidos.",
             font=("Arial", 9, "italic"), text_color="#6c757d"
         ).pack(side="left")
@@ -5351,7 +5356,7 @@ class PlanificacionDespachoApp:
                      "· La ruta empieza y termina en la tienda central.\n"
                      "· Solo se incluyen pedidos asignados y todavía no entregados.\n"
                      "· Las ubicaciones marcadas «revisar» se incluyen, pero se avisan.\n"
-                     "· Se consume cuota de Routes API por la matriz de tiempos.",
+                     "· Se consume cuota de OpenRouteService por la matriz de tiempos.",
                 font=("Arial", 11), justify="left", text_color="#34495e"
             ).pack(anchor="w", padx=18, pady=18)
 
@@ -5409,16 +5414,16 @@ class PlanificacionDespachoApp:
                 return
             elementos = sum((len(g["paradas"]) + 1) ** 2 for g in grupos)
             texto = (
-                "Se consultará Google Routes API para %d ruta(s) y %d parada(s).\n"
+                "Se consultará OpenRouteService para %d ruta(s) y %d parada(s).\n"
                 "Matriz aproximada: %d elementos.\n\n"
                 "Puede consumir cuota o facturación de Google Maps."
                 % (len(grupos), len(sel), elementos))
             if fecha_obj is not None and fecha_obj < datetime.now().date():
                 texto += (
-                    "\n\n⚠ La fecha ya pasó: Routes API usará el tráfico actual "
-                    "como referencia, no el tráfico de esa fecha.")
+                    "\n\n⚠ La fecha ya pasó: se usarán los tiempos base "
+                    "actuales del motor, no los de esa fecha.")
             if not messagebox.askyesno(
-                    "Calcular rutas con Routes API", texto, parent=win):
+                    "Calcular rutas con OpenRouteService", texto, parent=win):
                 return
 
             self._calculando_ruta = True
@@ -5427,13 +5432,13 @@ class PlanificacionDespachoApp:
             except Exception:
                 pass
             self._ruta_lbl_estado.configure(
-                text="⏳ Calculando ruta(s) con Routes API...",
+                text="⏳ Calculando ruta(s) con OpenRouteService...",
                 text_color="#1f538d")
             for w in self._ruta_resultados.winfo_children():
                 w.destroy()
             ctk.CTkLabel(
                 self._ruta_resultados,
-                text="Consultando tiempos con tráfico y optimizando la secuencia...",
+                text="Consultando tiempos y optimizando la secuencia...",
                 font=("Arial", 11), text_color="#1f538d"
             ).pack(anchor="w", padx=18, pady=18)
 
@@ -5560,13 +5565,13 @@ class PlanificacionDespachoApp:
             resumen = (
                 "Tiempo con carga: %s min (máx. %s min)  ·  "
                 "Duración con regreso: %d min  ·  Distancia: %.1f km  ·  "
-                "Tráfico: %s  ·  Jornada: %s a %s  ·  Servicio: %s min"
+                "Tiempo base: %s  ·  Jornada: %s a %s  ·  Servicio: %s min"
                 % (r.get("carga_min", 0),
                    r.get("limite_carga_min") or 120,
                    int(r.get("duracion_min") or 0),
                    float(r.get("distancia_km") or 0),
-                   "previsto con Routes API" if r.get("trafico_previsto")
-                   else "actual de referencia",
+                   "sin tráfico en vivo" if r.get("trafico_previsto")
+                   else "del motor de mapas",
                    r.get("jornada_inicio") or "08:00",
                    r.get("jornada_fin") or "20:00",
                    r.get("servicio")))
@@ -6362,7 +6367,7 @@ class PlanificacionDespachoApp:
             candidato = r.get("elegido") or ((r.get("candidatos") or [None])[0])
             if not candidato:
                 lbl_geo.configure(
-                    text="Google no encontró la dirección. Intenta escribirla más completa.",
+                    text="El geocodificador no encontró la dirección. Intenta escribirla más completa.",
                     text_color="#c0392b")
                 return
             ent_lat.delete(0, "end")
@@ -6377,7 +6382,7 @@ class PlanificacionDespachoApp:
                     text_color="#1e7c2b")
             else:
                 lbl_geo.configure(
-                    text="⚠ Google devolvió una ubicación no confirmada: %s · %s. "
+                    text="⚠ El geocodificador devolvió una ubicación no confirmada: %s · %s. "
                          "Revísala en Google Maps antes de guardar."
                          % (candidato.get("direccion_normalizada") or "",
                             candidato.get("precision") or ""),

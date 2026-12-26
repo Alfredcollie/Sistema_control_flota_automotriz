@@ -130,7 +130,7 @@ def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
     matriz = rutas._matriz_de_tiempo(
         inicio, paradas_norm, clave=clave, departure_time=departure_time)
     if not matriz or len(matriz) < len(pedidos) + 1:
-        raise ErrorAuto("Routes API no devolvió la matriz de tiempos.")
+        raise ErrorAuto("El motor de mapas no devolvió la matriz de tiempos.")
     viaje = [[None if x is None else int(x["duration_sec"]) for x in fila]
              for fila in matriz]
     distancias = [[0 if x is None else int(x.get("distance_m") or 0)
