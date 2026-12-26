@@ -516,6 +516,12 @@ def _planificar_autoasignacion_intento(
                 break
 
     sin_asignar = resultado["sin_asignar"]
+    matriz_estimada = any(
+        bool(r.get("matriz_estimada")) for r in resultado["rutas"])
+    motivo_estimacion = next((
+        str(r.get("motivo_estimacion") or "")
+        for r in resultado["rutas"] if r.get("matriz_estimada")
+    ), "")
     return {
         "ok": True,
         "fecha": fecha if fecha is not None else fecha_real,
@@ -530,6 +536,8 @@ def _planificar_autoasignacion_intento(
         "max_optimo_min": int(max_optimo_min),
         "max_permitido_min": int(max_permitido_min),
         "separacion_salidas_min": int(separacion_salidas_min),
+        "matriz_estimada": matriz_estimada,
+        "motivo_estimacion": motivo_estimacion,
         "inicio": rutas._hhmm(inicio_seg),
         "unidades": [
             {"id": e["id"], "placa": e["placa"], "viajes": e["viajes"]}

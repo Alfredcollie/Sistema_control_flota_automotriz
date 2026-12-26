@@ -68,6 +68,7 @@ def quitar_pedido_de_ruta(id_pedido, usuario=None):
             "ok": True, "numero_pedido": numero, "ruta": descripcion_ruta,
             "ruta_eliminada": True, "paradas_restantes": 0,
             "placa": ruta.get("placa") or "",
+            "matriz_estimada": False, "motivo_estimacion": "",
         }
 
     datos = db.listar_pedidos_para_ruta(ids_pedido=ids_restantes)
@@ -126,4 +127,6 @@ def quitar_pedido_de_ruta(id_pedido, usuario=None):
         "carga_min": nueva.get("carga_min") or 0,
         "distancia_km": nueva.get("distancia_km") or 0,
         "id_ruta": nueva.get("id_ruta"),
+        "matriz_estimada": bool(nueva.get("matriz_estimada")),
+        "motivo_estimacion": str(nueva.get("motivo_estimacion") or ""),
     }

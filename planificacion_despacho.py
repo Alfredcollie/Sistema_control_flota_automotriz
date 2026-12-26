@@ -1008,7 +1008,8 @@ class PlanificacionDespachoApp:
         metros = dato.get("m")
         if metros is None:
             return "—"
-        return "%.1f km" % (float(metros) / 1000.0)
+        prefijo = "≈ " if dato.get("estimado_local") else ""
+        return "%s%.1f km" % (prefijo, float(metros) / 1000.0)
 
     def _texto_ruta_tabla(self, r):
         if r.get("ruta_id") is None:
@@ -1100,6 +1101,8 @@ class PlanificacionDespachoApp:
                     self._distancias_principales[clave] = {
                         "m": (celda or {}).get("distance_m"),
                         "s": (celda or {}).get("duration_sec"),
+                        "estimado_local": bool(
+                            (celda or {}).get("estimado_local")),
                     }
             base_actual = self._coords_punto_principal()
             for iid, r in list(self._filas_por_iid.items()):
@@ -1724,6 +1727,19 @@ class PlanificacionDespachoApp:
                          carga, float(ruta.get("distancia_km") or 0)),
                 font=("Arial", 11), text_color="#4d5656"
             ).pack(anchor="w", padx=16, pady=(0, 4))
+            if ruta.get("matriz_estimada"):
+                motivo_local = str(
+                    ruta.get("motivo_estimacion") or "").strip()
+                texto_local = (
+                    "⚠ Tiempos estimados localmente con Haversine: no son "
+                    "tiempos reales de OpenRouteService ni incluyen tráfico. "
+                    "La ruta es solo referencial; revísala antes de usarla.")
+                if motivo_local:
+                    texto_local += " Motivo: " + motivo_local
+                ctk.CTkLabel(
+                    win, text=texto_local, font=("Arial", 10, "bold"),
+                    text_color="#9a6700", justify="left", wraplength=1040
+                ).pack(anchor="w", padx=16, pady=(0, 4))
             if excede:
                 caja = ctk.CTkFrame(win, fg_color="#fff1f0", corner_radius=8,
                                     border_width=2, border_color="#c0392b")
@@ -2358,6 +2374,20 @@ class PlanificacionDespachoApp:
                     font=("Arial", 10, "bold"), text_color="#a04000",
                     justify="left", wraplength=1140
                 ).pack(anchor="w", padx=16, pady=(0, 4))
+            if res.get("matriz_estimada"):
+                motivo_local = str(
+                    res.get("motivo_estimacion") or "").strip()
+                texto_local = (
+                    "⚠ Tiempos estimados localmente con Haversine porque el "
+                    "motor de mapas no respondió. No son tiempos reales de "
+                    "OpenRouteService ni incluyen tráfico; revisa la propuesta "
+                    "antes de aplicarla.")
+                if motivo_local:
+                    texto_local += " Motivo: " + motivo_local
+                ctk.CTkLabel(
+                    win, text=texto_local, font=("Arial", 10, "bold"),
+                    text_color="#9a6700", justify="left", wraplength=1140
+                ).pack(anchor="w", padx=16, pady=(0, 4))
             exceden = sum(1 for r in rutas_res
                           if int(r.get("carga_min") or 0) > 120)
             ctk.CTkLabel(
@@ -2769,7 +2799,15 @@ class PlanificacionDespachoApp:
                         res.get("ruta") or etiqueta_ruta,
                         res.get("paradas_restantes") or 0,
                         res.get("salida") or "—", res.get("regreso") or "—"))
-            self.lbl_estado.configure(text=texto, text_color="#27ae60")
+            if res.get("matriz_estimada"):
+                texto += (
+                    "\n\n⚠ La ruta restante se recalculó con una estimación "
+                    "local Haversine porque el motor de mapas no respondió. "
+                    "No son tiempos reales de OpenRouteService ni incluyen "
+                    "tráfico; revísala antes de salir.")
+            self.lbl_estado.configure(
+                text=texto,
+                text_color="#a04000" if res.get("matriz_estimada") else "#27ae60")
             try:
                 registrar_auditoria(
                     self.usuario_activo, "Planificación de Despacho", texto)
@@ -4898,7 +4936,11 @@ class PlanificacionDespachoApp:
                 if dato:
                     eta = (datetime.now() + timedelta(
                         seconds=int(dato.get("duration_sec") or 0))).strftime("%H:%M")
-                    eta_txt = "ETA estimada por el motor de mapas: %s" % eta
+                    if dato.get("estimado_local"):
+                        eta_txt = ("ETA referencial por Haversine (sin ORS "
+                                   "ni tráfico): %s" % eta)
+                    else:
+                        eta_txt = "ETA estimada por el motor de mapas: %s" % eta
             except Exception:
                 eta_txt = ""
             if not eta_txt:
@@ -5072,6 +5114,11 @@ class PlanificacionDespachoApp:
                     "AVISO: la nueva ruta supera el objetivo de 120 min "
                     "con carga%s." %
                     (" y el máximo de 150 min" if carga > 150 else ""))
+            if (resultado.get("plan") or {}).get("matriz_estimada"):
+                lineas.extend(["", "⚠ AVISO: este recálculo usa una "
+                               "estimación local Haversine porque el motor de "
+                               "mapas no respondió. No son tiempos reales de "
+                               "OpenRouteService ni incluyen tráfico."])
             lineas.extend(["", "¿Aplicar la ruta recalculada?",
                            "Se mantiene la hora de salida programada."])
             if not messagebox.askyesno(
@@ -5384,14 +5431,6 @@ class PlanificacionDespachoApp:
                     return
             except Exception:
                 pass
-        clave, _origen = google_maps.obtener_clave()
-        if not clave:
-            messagebox.showwarning(
-                "Motor de mapas no configurado",
-                "Configure el token de la API de mapas en Configuración "
-                "General del programa Flota, sección «Motor de mapas».",
-                parent=self.winfo_toplevel())
-            return
         pedidos = db.listar_pedidos_para_ruta()
         if not pedidos:
             messagebox.showinfo(
@@ -5589,7 +5628,9 @@ class PlanificacionDespachoApp:
             texto = (
                 "Se consultará OpenRouteService para %d ruta(s) y %d parada(s).\n"
                 "Matriz aproximada: %d elementos.\n\n"
-                "Puede consumir cuota o facturación de Google Maps."
+                "Puede consumir cuota de OpenRouteService.\n"
+                "Si el servicio no responde, se usará una estimación local "
+                "Haversine y se avisará en los resultados."
                 % (len(grupos), len(sel), elementos))
             if fecha_obj is not None and fecha_obj < datetime.now().date():
                 texto += (
@@ -5698,6 +5739,20 @@ class PlanificacionDespachoApp:
             text="Cálculo terminado: %d viaje(s) en %d móvil(es), %d resultado(s)."
                  % (exitos, len(moviles), len(resultados)),
             text_color="#1e7c2b" if exitos == len(resultados) else "#a04000")
+        estimados_local = sum(
+            1 for item in resultados
+            if item.get("ok")
+            and (item.get("resultado") or {}).get("matriz_estimada"))
+        if estimados_local:
+            ctk.CTkLabel(
+                cont,
+                text="⚠ %d viaje(s) usaron una estimación local Haversine "
+                     "porque el motor de mapas no respondió. Son tiempos "
+                     "referenciales, no de OpenRouteService ni con tráfico; "
+                     "revisa antes de usarlos." % estimados_local,
+                font=("Arial", 10, "bold"), text_color="#9a6700",
+                justify="left", wraplength=1120
+            ).pack(anchor="w", padx=8, pady=(0, 6))
 
         for item in resultados:
             if not item.get("ok"):
@@ -5743,8 +5798,9 @@ class PlanificacionDespachoApp:
                    r.get("limite_carga_min") or 120,
                    int(r.get("duracion_min") or 0),
                    float(r.get("distancia_km") or 0),
-                   "sin tráfico en vivo" if r.get("trafico_previsto")
-                   else "del motor de mapas",
+                   ("estimación local Haversine" if r.get("matriz_estimada")
+                    else ("sin tráfico en vivo" if r.get("trafico_previsto")
+                          else "del motor de mapas")),
                    r.get("jornada_inicio") or "08:00",
                    r.get("jornada_fin") or "20:00",
                    r.get("servicio")))

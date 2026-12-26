@@ -558,6 +558,17 @@ def _planificar_con_matriz(matriz, paradas_originales, inicio, *,
             raise ErrorRuta("La primera parada indicada no es válida.")
     if len(matriz) < n + 1:
         raise ErrorRuta("La matriz de viaje no corresponde a las paradas.")
+    celdas_matriz = [
+        celda for fila in matriz for celda in fila
+        if isinstance(celda, dict)
+    ]
+    matriz_estimada = any(
+        bool(celda.get("estimado_local")) for celda in celdas_matriz)
+    motivo_estimacion = next((
+        str(celda.get("motivo_estimacion") or "")
+        for celda in celdas_matriz
+        if celda.get("estimado_local")
+    ), "")
     viaje = [[None if x is None else int(x["duration_sec"]) for x in fila]
              for fila in matriz]
     distancias = [[0 if x is None else int(x.get("distance_m") or 0)
@@ -631,6 +642,8 @@ def _planificar_con_matriz(matriz, paradas_originales, inicio, *,
         "paradas": detalle,
         "revisar": revisar,
         "metodo": "exacto" if n <= MAX_PARADAS_EXACTO else "heuristico",
+        "matriz_estimada": matriz_estimada,
+        "motivo_estimacion": motivo_estimacion,
         "modo_horario": (
             "flexible" if ventana_dia else
             ("tardio" if tarde_hasta_seg is not None else "exacto")),
@@ -754,6 +767,11 @@ def planificar_jornada(inicio, paradas, *, fecha=None,
         r["total_viajes"] = len(segmentos)
         r["limite_carga_min"] = int(max_carga_min)
         viajes.append(r)
+    matriz_estimada = any(bool(v.get("matriz_estimada")) for v in viajes)
+    motivo_estimacion = next((
+        str(v.get("motivo_estimacion") or "")
+        for v in viajes if v.get("matriz_estimada")
+    ), "")
     return {
         "ok": True,
         "fecha": fecha,
@@ -769,6 +787,8 @@ def planificar_jornada(inicio, paradas, *, fecha=None,
         "jornada_fin": _hhmm(ventana_dia[1]) if ventana_dia else "",
         "metodo": ("exacto" if n <= MAX_PARADAS_PARTICION
                    else "por_hora"),
+        "matriz_estimada": matriz_estimada,
+        "motivo_estimacion": motivo_estimacion,
     }
 
 

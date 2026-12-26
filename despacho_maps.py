@@ -39,6 +39,9 @@ URL_GEOCODING = "https://maps.googleapis.com/maps/api/geocode/json"
 TIMEOUT_GEOCODING = 15
 URL_RUTAS_MATRIZ = "https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix"
 TIMEOUT_RUTAS = 45
+HAVERSINE_RADIO_TIERRA_M = 6371008.8
+HAVERSINE_FACTOR_CALLE = 1.30
+HAVERSINE_VELOCIDAD_KMH = 24.0
 MATRIZ_LADO_MAX = 20
 # Google permite 3,000 elementos (orígenes × destinos) por minuto para
 # Compute Route Matrix. Se reserva un margen para no rozar el límite.
@@ -700,8 +703,74 @@ def _post_json(url, payload, headers, timeout=TIMEOUT_RUTAS):
         raise ErrorMaps("Respuesta no válida de Google Routes API.")
 
 
-def matriz_rutas(origenes, destinos, clave=None, departure_time=None):
-    """Devuelve la matriz de tiempo/distancia de Routes API con tráfico.
+def _distancia_haversine_m(lat1, lng1, lat2, lng2):
+    """Distancia en línea recta (metros) entre dos coordenadas."""
+    rad = math.radians
+    p1, p2 = rad(float(lat1)), rad(float(lat2))
+    dp = rad(float(lat2) - float(lat1))
+    dl = rad(float(lng2) - float(lng1))
+    a = (math.sin(dp / 2.0) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(dl / 2.0) ** 2)
+    return 2.0 * HAVERSINE_RADIO_TIERRA_M * math.asin(
+        min(1.0, math.sqrt(max(0.0, a))))
+
+
+def _matriz_rutas_haversine_local(origenes, destinos, motivo=""):
+    """Matriz de emergencia: distancia Haversine convertida a valores viales.
+
+    No es una ruta real ni usa tráfico: es una estimación local para poder
+    seguir trabajando si la API de mapas no responde. Cada celda queda marcada
+    con ``estimado_local`` para que la interfaz avise al usuario.
+    """
+    origenes = [_punto_lista(p) for p in origenes]
+    destinos = [_punto_lista(p) for p in destinos]
+    motivo = str(motivo or "No se pudo consultar la API de mapas.").strip()[:300]
+    filas = []
+    for lat1, lng1 in origenes:
+        fila = []
+        for lat2, lng2 in destinos:
+            recta = _distancia_haversine_m(lat1, lng1, lat2, lng2)
+            distancia = int(round(recta * HAVERSINE_FACTOR_CALLE))
+            if distancia <= 0:
+                duracion = 0
+                distancia = 0
+            else:
+                metros_por_segundo = HAVERSINE_VELOCIDAD_KMH * 1000.0 / 3600.0
+                duracion = max(1, int(round(distancia / metros_por_segundo)))
+            fila.append({
+                "duration_sec": duracion,
+                "distance_m": distancia,
+                "estimado_local": True,
+                "motivo_estimacion": motivo,
+            })
+        filas.append(fila)
+    return filas
+
+
+def matriz_rutas(origenes, destinos, clave=None, departure_time=None,
+                 permitir_estimacion_local=True):
+    """Devuelve la matriz de tiempo/distancia.
+
+    Primero consulta la API configurada (ORS+Photon por Render u Google Maps
+    según la rama histórica). Si falla y ``permitir_estimacion_local`` es
+    verdadero, devuelve una estimación Haversine marcada como local; no es
+    equivalente a tiempos reales de ruta.
+    """
+    if not origenes or not destinos:
+        return []
+    try:
+        return _matriz_rutas_remota(
+            origenes, destinos, clave=clave, departure_time=departure_time)
+    except ErrorMaps as e:
+        if not permitir_estimacion_local:
+            raise
+        return _matriz_rutas_haversine_local(
+            origenes, destinos, motivo=str(e))
+
+
+def _matriz_rutas_remota(origenes, destinos, clave=None,
+                         departure_time=None):
+    """Devuelve la matriz de tiempo/distancia de la API configurada.
 
     ``origenes`` y ``destinos`` son listas de (latitud, longitud). El
     resultado es una matriz [origen][destino] con:
