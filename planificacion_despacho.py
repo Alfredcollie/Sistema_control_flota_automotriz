@@ -409,6 +409,35 @@ class PlanificacionDespachoApp:
         self.lbl_atribucion_locationiq.bind(
             "<Button-1>", self._abrir_atribucion_locationiq)
 
+        leyenda_colores = ctk.CTkFrame(
+            self.parent_frame, fg_color="transparent")
+        leyenda_colores.pack(fill="x", padx=20, pady=(1, 4))
+        ctk.CTkLabel(
+            leyenda_colores, text="Colores de la tabla:",
+            font=("Arial", 9, "bold"), text_color="#34495e"
+        ).pack(side="left", padx=(0, 8))
+        for color, texto, borde in (
+            ("#fff3cd", "Ubicación aproximada (calle/distrito)", "#d6b656"),
+            ("#ffd6d6", "Ubicación por revisar", "#d98c8c"),
+            ("#f1f9f2", "Con móvil asignado", "#9bc5a4"),
+            ("#fff9e6", "Sin móvil asignado", "#c9b97a"),
+        ):
+            muestra = ctk.CTkFrame(
+                leyenda_colores, width=14, height=14, corner_radius=3,
+                fg_color=color, border_width=1, border_color=borde)
+            muestra.pack(side="left", padx=(0, 4))
+            muestra.pack_propagate(False)
+            ctk.CTkLabel(
+                leyenda_colores, text=texto, font=("Arial", 9),
+                text_color="#34495e"
+            ).pack(side="left", padx=(0, 14))
+        ctk.CTkLabel(
+            leyenda_colores,
+            text="La ubicación tiene prioridad sobre el color del móvil. "
+                 "«✓ completada» = dirección completada por Internet.",
+            font=("Arial", 8), text_color="#6c757d"
+        ).pack(side="left")
+
         # El pie se reserva ANTES de la tabla y con side="bottom". Así los
         # botones inferiores nunca quedan fuera de la ventana cuando la tabla
         # tiene muchos pedidos o la pantalla es de 1366x768.
