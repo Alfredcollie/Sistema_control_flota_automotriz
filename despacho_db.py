@@ -2351,6 +2351,110 @@ def actualizar_bultos_pedido(id_pedido, bultos, usuario=None, conn=None):
             liberar_conexion(conn)
 
 
+def mover_pedido_a_fecha(id_pedido, nueva_fecha, usuario=None, conn=None):
+    """Pasa un pedido de un día anterior a la fecha indicada.
+
+    Lo deja sin móvil, sin ruta activa y en estado Importado, conservando
+    los bultos. El llamador debe quitar primero el pedido de su ruta si la
+    tiene; aquí se rechaza si todavía queda alguna parada activa.
+    """
+    from conexion import conectar_db, liberar_conexion
+
+    try:
+        idp = int(id_pedido)
+    except Exception:
+        raise ValueError("El pedido seleccionado no es válido.")
+    if isinstance(nueva_fecha, datetime):
+        nueva = nueva_fecha.date()
+    elif isinstance(nueva_fecha, date):
+        nueva = nueva_fecha
+    else:
+        try:
+            nueva = date.fromisoformat(str(nueva_fecha or "").strip()[:10])
+        except Exception:
+            raise ValueError("La fecha de destino no es válida.")
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT numero_pedido, fecha_entrega, estado, id_vehiculo,
+                   COALESCE(bultos, 0)
+            FROM despacho_pedidos
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (idp,),
+        )
+        fila = cur.fetchone()
+        if not fila:
+            raise ValueError("El pedido ya no existe.")
+        numero, fecha_actual, estado_actual, id_vehiculo, bultos = fila
+        estado_actual = str(estado_actual or "").strip()
+        if estado_actual in ("Entregado", "Cancelado"):
+            raise ValueError(
+                "El pedido está en estado %s y no se puede pasar a hoy."
+                % estado_actual)
+        if isinstance(fecha_actual, datetime):
+            fecha_actual = fecha_actual.date()
+        if fecha_actual is None:
+            raise ValueError("El pedido no tiene fecha de entrega.")
+        if fecha_actual >= nueva:
+            raise ValueError(
+                "Solo se puede pasar a una fecha posterior; el pedido es del "
+                "%s." % fecha_actual.strftime("%d/%m/%Y"))
+        cur.execute(
+            """
+            SELECT r.id
+            FROM despacho_ruta_paradas s
+            JOIN despacho_rutas r ON r.id = s.id_ruta
+            WHERE s.id_pedido = %s AND r.estado = 'Activa'
+            LIMIT 1
+            """,
+            (idp,),
+        )
+        if cur.fetchone():
+            raise ValueError(
+                "El pedido sigue en una ruta activa. Primero quítalo de la "
+                "ruta y vuelve a intentar.")
+        cur.execute(
+            """
+            UPDATE despacho_pedidos
+            SET fecha_entrega = %s, id_vehiculo = NULL,
+                estado = 'Importado', actualizado_en = NOW(),
+                actualizado_por = %s
+            WHERE id = %s
+            """,
+            (nueva, usuario or "", idp),
+        )
+        if propia:
+            conn.commit()
+        return {
+            "id_pedido": idp,
+            "numero_pedido": numero,
+            "fecha_anterior": fecha_actual.isoformat(),
+            "fecha_nueva": nueva.isoformat(),
+            "estado_anterior": estado_actual,
+            "estado": "Importado",
+            "id_vehiculo_anterior": id_vehiculo,
+            "bultos": int(bultos or 0),
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
 def actualizar_bultos_varios(bultos_por_id, usuario=None, conn=None):
     """Guarda en una sola transacción los bultos cargados después de autoasignar."""
     from conexion import conectar_db, liberar_conexion

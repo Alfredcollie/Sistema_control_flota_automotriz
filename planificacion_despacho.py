@@ -1439,6 +1439,22 @@ class PlanificacionDespachoApp:
                 menu.add_command(
                     label="📄 Ver dirección original",
                     command=lambda f=fila: self._ver_direccion_original(f))
+            try:
+                fecha_ticket = datetime.strptime(
+                    str(p.get("fecha_entrega") or "")[:10],
+                    "%Y-%m-%d").date()
+            except Exception:
+                fecha_ticket = None
+            if fecha_ticket is not None and fecha_ticket < datetime.now().date():
+                if estado in ("Entregado", "Cancelado"):
+                    menu.add_command(
+                        label="No se puede pasar a hoy: pedido ya %s"
+                              % estado.lower(),
+                        state="disabled")
+                else:
+                    menu.add_command(
+                        label="📅 Pasar este ticket al día de hoy",
+                        command=lambda f=fila: self._mover_pedido_a_hoy(f))
             menu.add_separator()
             if p.get("id_vehiculo") is not None:
                 menu.add_command(
@@ -1490,6 +1506,131 @@ class PlanificacionDespachoApp:
             direccion=direccion,
             distrito=str(p.get("distrito") or ""),
             usar_coords=False)
+
+    def _mover_pedido_a_hoy(self, fila):
+        """Pasa un ticket de un día anterior al día actual y lo libera."""
+        if getattr(self, "_calculando_ruta", False):
+            messagebox.showwarning(
+                "Operación en curso",
+                "Espera a que termine la operación actual antes de mover un ticket.",
+                parent=self.winfo_toplevel())
+            return
+        p = self._filas_por_iid.get(fila) or {}
+        if not p:
+            return
+        try:
+            id_pedido = int(p.get("id"))
+        except Exception:
+            messagebox.showerror(
+                "Pasar ticket a hoy", "No se pudo identificar el pedido.",
+                parent=self.winfo_toplevel())
+            return
+        numero = str(p.get("numero_pedido") or id_pedido)
+        estado = str(p.get("estado") or "").strip()
+        if estado in ("Entregado", "Cancelado"):
+            messagebox.showwarning(
+                "Pasar ticket a hoy",
+                "El pedido %s está en estado %s y no se puede pasar."
+                % (numero, estado),
+                parent=self.winfo_toplevel())
+            return
+        try:
+            fecha_actual = datetime.strptime(
+                str(p.get("fecha_entrega") or "")[:10], "%Y-%m-%d").date()
+        except Exception:
+            messagebox.showerror(
+                "Pasar ticket a hoy", "El pedido no tiene una fecha válida.",
+                parent=self.winfo_toplevel())
+            return
+        hoy = datetime.now().date()
+        if fecha_actual >= hoy:
+            messagebox.showinfo(
+                "Pasar ticket a hoy",
+                "El pedido ya está en el día de hoy o en una fecha futura.",
+                parent=self.winfo_toplevel())
+            return
+        tiene_ruta = p.get("ruta_id") is not None
+        aviso_ruta = (
+            "\nSe quitará de su ruta actual y se recalculará la ruta restante."
+            if tiene_ruta else "")
+        if p.get("id_vehiculo") is not None:
+            aviso_movil = "\nQuedará sin móvil asignado."
+        else:
+            aviso_movil = ""
+        if not messagebox.askyesno(
+                "Pasar ticket al día de hoy",
+                "¿Pasar el pedido %s del %s al %s?%s%s\n\n"
+                "Quedará en estado Importado y se conservarán sus %d bulto(s).\n\n"
+                "La App solo muestra pedidos de hoy asignados y con bultos; "
+                "para verlo allí, vuelve a asignarlo hoy."
+                % (numero, _fecha_visible(fecha_actual), _fecha_visible(hoy),
+                   aviso_ruta, aviso_movil, int(p.get("bultos") or 0)),
+                parent=self.winfo_toplevel()):
+            return
+        self._calculando_ruta = True
+        try:
+            self.btn_quitar_ruta.configure(state="disabled")
+        except Exception:
+            pass
+        self.lbl_estado.configure(
+            text="⏳ Pasando el pedido %s al día de hoy..." % numero,
+            text_color="#1f538d")
+
+        def tarea(estado_tarea):
+            if tiene_ruta:
+                estado_tarea["retiro"] = quitar_pedido.quitar_pedido_de_ruta(
+                    id_pedido, usuario=self.usuario_activo)
+            estado_tarea["movido"] = db.mover_pedido_a_fecha(
+                id_pedido, hoy, usuario=self.usuario_activo)
+
+        def terminar(estado_tarea):
+            self._calculando_ruta = False
+            try:
+                self.btn_quitar_ruta.configure(state="normal")
+            except Exception:
+                pass
+            self.cargar_datos()
+            if estado_tarea.get("error"):
+                messagebox.showerror(
+                    "No se pudo pasar el ticket",
+                    str(estado_tarea["error"]),
+                    parent=self.winfo_toplevel())
+                return
+            res = estado_tarea.get("movido") or {}
+            retiro = estado_tarea.get("retiro") or {}
+            texto = (
+                "Pedido %s pasado al %s. Quedó sin móvil y sin ruta, en estado "
+                "Importado; se conservaron %d bulto(s)."
+                % (numero, _fecha_visible(hoy), int(res.get("bultos") or 0)))
+            if retiro:
+                if retiro.get("ruta_eliminada"):
+                    texto += (
+                        "\n\nLa ruta anterior quedó eliminada porque no tenía "
+                        "más paradas.")
+                else:
+                    texto += (
+                        "\n\nLa ruta anterior se recalculó; quedan %d parada(s)."
+                        % int(retiro.get("paradas_restantes") or 0))
+            if retiro.get("matriz_estimada"):
+                texto += (
+                    "\n\n⚠ La ruta restante se recalculó con una estimación "
+                    "local Haversine; revísala antes de salir.")
+            self.lbl_estado.configure(text=texto, text_color="#1e7c2b")
+            try:
+                registrar_auditoria(
+                    self.usuario_activo, "Planificación de Despacho",
+                    "Pasó el pedido %s del %s al %s; retiró móvil y ruta y "
+                    "lo reactivó a Importado, conservando %d bulto(s)."
+                    % (numero, _fecha_visible(fecha_actual),
+                       _fecha_visible(hoy), int(res.get("bultos") or 0)))
+            except Exception:
+                pass
+            messagebox.showinfo(
+                "Ticket pasado al día de hoy", texto,
+                parent=self.winfo_toplevel())
+
+        ejecutar_en_hilo(
+            self.winfo_toplevel(), tarea, al_terminar=terminar)
 
     def _cancelar_pedido(self, fila):
         p = self._filas_por_iid.get(fila) or {}
