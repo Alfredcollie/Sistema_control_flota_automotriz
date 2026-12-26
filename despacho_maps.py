@@ -185,6 +185,13 @@ def direccion_para_reintento(direccion):
     s = re.sub(r"(?i)\bAV\.?\b", "Avenida", s)
     s = re.sub(r"(?i)\bJR\.?\b", "Jirón", s)
     s = re.sub(r"(?i)\bPJE\.?\b", "Pasaje", s)
+    # El número de puerta se conserva, pero sin prefijos como «Nro. 214»,
+    # que algunos proveedores interpretan como nombre de lugar y devuelven
+    # un candidato equivocado.
+    s = re.sub(
+        r"(?i)\b(?:NRO\.?|N°|Nº|N\.°|N\.º|NUMERO|NÚMERO|NUM\.?|NÚM\.?|NO\.?)"
+        r"\s*(?=\d)", "", s)
+    s = re.sub(r"#\s*(?=\d)", "", s)
     s = _MARCAS_FIN_DIRECCION.split(s, maxsplit=1)[0]
     s = s.strip(" ,.;-/")
     return re.sub(r"\s+", " ", s)

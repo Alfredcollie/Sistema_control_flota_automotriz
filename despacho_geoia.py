@@ -26,7 +26,7 @@ _NO_CALLE = re.compile(
 
 # Se incrementa cuando cambia el criterio de corrección; los resultados
 # revisados guardados con una versión anterior se vuelven a intentar.
-VERSION_CORRECCION = 8
+VERSION_CORRECCION = 9
 
 
 def _variantes_tipo_via(direccion):
