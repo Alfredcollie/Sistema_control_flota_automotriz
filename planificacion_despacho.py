@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import tkinter as tk
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from tkinter import ttk, messagebox
 
@@ -71,6 +72,12 @@ def _hora_visible(valor):
         return excel.hora_visible(valor)
     except Exception:
         return str(valor)
+
+
+def _normalizar_texto_busqueda(valor):
+    texto = unicodedata.normalize("NFKD", str(valor or ""))
+    texto = "".join(ch for ch in texto if not unicodedata.combining(ch))
+    return " ".join(texto.casefold().split())
 
 
 def _fecha_hora_lima(valor):
@@ -163,6 +170,10 @@ class PlanificacionDespachoApp:
         self._valores_movil_bulk = ["— Seleccionar móvil —"]
         self._filtro_fecha_iso = datetime.now().date().isoformat()
         self._filtro_fecha_opciones = {}
+        self._pedidos_cache_sin_texto = None
+        self._cache_filtros_clave = None
+        self._fechas_orden_auto_cache = set()
+        self._busqueda_after_id = None
         self._combo_inline = None
         self._schema_ok = True
         self._schema_error = ""
@@ -238,10 +249,11 @@ class PlanificacionDespachoApp:
             placeholder_text="Buscar pedido, cliente, dirección, contacto..."
         )
         self.ent_buscar.pack(side="left", padx=(0, 6))
-        self.ent_buscar.bind("<Return>", lambda _e: self.cargar_datos())
+        self.ent_buscar.bind("<KeyRelease>", self._programar_busqueda_principal)
         ctk.CTkButton(
             barra, text="🔍 Buscar", width=90, height=32,
-            fg_color="#34495e", hover_color="#2c3e50", command=self.cargar_datos
+            fg_color="#34495e", hover_color="#2c3e50",
+            command=self._buscar_principal_ahora
         ).pack(side="left")
         self.btn_autoasignar = ctk.CTkButton(
             barra, text="🤖 Autoasignar", width=140, height=32,
@@ -490,13 +502,75 @@ class PlanificacionDespachoApp:
             self._filtro_fecha_iso = None
         self.cargar_datos()
 
-    def cargar_datos(self, texto_busqueda=None, automatico=False):
+    def _valores_busqueda_pedido(self, r):
+        """Texto plano de un pedido para buscar sin volver a consultar la base."""
+        movil = str(r.get("placa") or "")
+        if r.get("tipo_unidad"):
+            movil = (movil + " · " + str(r.get("tipo_unidad")).capitalize()).strip(" ·")
+        if not movil:
+            movil = " ".join(x for x in (
+                r.get("marca"), r.get("modelo")) if x)
+        return " ".join(str(x or "") for x in (
+            r.get("numero_pedido"), _fecha_visible(r.get("fecha_entrega")),
+            _hora_visible(r.get("hora_comprometida")),
+            r.get("cliente_nombre"), _contacto(r), r.get("distrito"),
+            r.get("direccion"), r.get("referencia"),
+            str(r.get("lineas") or ""), str(r.get("unidades") or ""),
+            str(r.get("bultos") or ""), movil, self._texto_ruta_tabla(r),
+            r.get("estado") or "",
+            "ver foto" if str(r.get("id")) in self._foto_evento_por_pedido else "",
+        ))
+
+    def _filtrar_pedidos_por_texto(self, filas, texto_busqueda):
+        consulta = _normalizar_texto_busqueda(texto_busqueda)
+        if not consulta:
+            return list(filas)
+        return [
+            r for r in filas
+            if consulta in _normalizar_texto_busqueda(
+                self._valores_busqueda_pedido(r))
+        ]
+
+    def _cancelar_busqueda_principal(self):
+        if self._busqueda_after_id is None:
+            return
+        try:
+            self.parent_frame.after_cancel(self._busqueda_after_id)
+        except Exception:
+            pass
+        self._busqueda_after_id = None
+
+    def _programar_busqueda_principal(self, evento=None):
+        if getattr(evento, "keysym", "") in ("Return", "KP_Enter"):
+            self._buscar_principal_ahora()
+            return
+        self._cancelar_busqueda_principal()
+        try:
+            self._busqueda_after_id = self.parent_frame.after(
+                180, self._buscar_principal_ahora)
+        except Exception:
+            self._buscar_principal_ahora()
+
+    def _buscar_principal_ahora(self, _evento=None):
+        self._cancelar_busqueda_principal()
+        try:
+            if not self.parent_frame.winfo_exists():
+                return
+        except Exception:
+            return
+        self.cargar_datos(solo_busqueda=True)
+
+    def cargar_datos(self, texto_busqueda=None, automatico=False,
+                     solo_busqueda=False):
         """Carga la tabla; también es llamado por F5 desde el menú principal."""
         if not self._schema_ok:
             return
-        self._cargar_moviles_despacho()
+        if solo_busqueda and self._pedidos_cache_sin_texto is None:
+            solo_busqueda = False
         self._cerrar_combo_inline()
-        self._actualizar_opciones_filtro_fecha()
+        if not solo_busqueda:
+            self._cargar_moviles_despacho()
+            self._actualizar_opciones_filtro_fecha()
         if texto_busqueda is None:
             try:
                 texto_busqueda = self.ent_buscar.get().strip()
@@ -504,6 +578,7 @@ class PlanificacionDespachoApp:
                 texto_busqueda = ""
         filtro_movil = None
         filtro_tipo = None
+        usar_cache = False
         try:
             etiqueta_movil = self.cmb_filtro_movil.get()
             if etiqueta_movil != "Todas":
@@ -513,17 +588,35 @@ class PlanificacionDespachoApp:
                 filtro_tipo = "moto"
             elif tipo == "Auto":
                 filtro_tipo = "auto"
-            filas = db.listar_pedidos(
-                texto_busqueda=texto_busqueda,
-                id_vehiculo=filtro_movil,
-                tipo_unidad=filtro_tipo,
-            )
-            if self._filtro_fecha_iso:
-                filas = [
-                    r for r in filas
-                    if str(r.get("fecha_entrega") or "")[:10]
-                    == self._filtro_fecha_iso
-                ]
+            clave_filtro = (etiqueta_movil, tipo, self._filtro_fecha_iso)
+            usar_cache = bool(
+                solo_busqueda
+                and self._pedidos_cache_sin_texto is not None
+                and self._cache_filtros_clave == clave_filtro)
+            if usar_cache:
+                filas = list(self._pedidos_cache_sin_texto)
+                fechas_orden_auto = set(self._fechas_orden_auto_cache)
+            else:
+                filas = db.listar_pedidos(
+                    texto_busqueda="",
+                    id_vehiculo=filtro_movil,
+                    tipo_unidad=filtro_tipo,
+                )
+                if self._filtro_fecha_iso:
+                    filas = [
+                        r for r in filas
+                        if str(r.get("fecha_entrega") or "")[:10]
+                        == self._filtro_fecha_iso
+                    ]
+                # Base local para buscar sin consultar Supabase en cada tecla.
+                self._pedidos_cache_sin_texto = list(filas)
+                self._cache_filtros_clave = clave_filtro
+                try:
+                    fechas_orden_auto = db.obtener_fechas_orden_ruta_auto()
+                except Exception:
+                    fechas_orden_auto = set()
+                self._fechas_orden_auto_cache = set(fechas_orden_auto)
+            filas = self._filtrar_pedidos_por_texto(filas, texto_busqueda)
             # En el escritorio: por fecha y, dentro de cada fecha, de menor a
             # mayor hora comprometida. La app Android sí puede ordenar por la
             # secuencia de la ruta asignada.
@@ -539,10 +632,6 @@ class PlanificacionDespachoApp:
                     str(r.get("numero_pedido") or ""),
                 )
             filas.sort(key=_clave_hora)
-            try:
-                fechas_orden_auto = db.obtener_fechas_orden_ruta_auto()
-            except Exception:
-                fechas_orden_auto = set()
             if fechas_orden_auto:
                 def _clave_pantalla(r):
                     f = str(r.get("fecha_entrega"))
@@ -577,15 +666,16 @@ class PlanificacionDespachoApp:
                                      parent=self.winfo_toplevel())
             return
 
-        fotos_por_pedido = {}
-        try:
-            for evento in db.listar_eventos_app(limite=2000):
-                id_pedido = evento.get("id_pedido")
-                if id_pedido and evento.get("tiene_foto") and id_pedido not in fotos_por_pedido:
-                    fotos_por_pedido[id_pedido] = evento["id"]
-        except Exception:
-            pass
-        self._foto_evento_por_pedido = fotos_por_pedido
+        if not usar_cache:
+            fotos_por_pedido = {}
+            try:
+                for evento in db.listar_eventos_app(limite=2000):
+                    id_pedido = evento.get("id_pedido")
+                    if id_pedido and evento.get("tiene_foto") and id_pedido not in fotos_por_pedido:
+                        fotos_por_pedido[id_pedido] = evento["id"]
+            except Exception:
+                pass
+            self._foto_evento_por_pedido = fotos_por_pedido
         if self._orden_principal_columna:
             try:
                 posiciones = {
@@ -1068,7 +1158,7 @@ class PlanificacionDespachoApp:
             self._orden_principal_columna = columna
             self._orden_principal_desc = False
         self._actualizar_encabezados_principal()
-        self.cargar_datos()
+        self.cargar_datos(solo_busqueda=True)
 
     def _cerrar_combo_inline(self):
         if self._combo_inline is None:
@@ -1916,9 +2006,9 @@ class PlanificacionDespachoApp:
                  "con otro; solo lo completa con otros distritos cuando ya no "
                  "quedan pedidos de ese distrito. Cada pedido se intenta "
                  "entregar entre 30 minutos antes y su hora comprometida "
-                 "exacta. Los pedidos con la misma dirección, distrito y hora "
-                 "salen juntos; si la dirección se repite con otra hora, se "
-                 "separan para respetar cada horario. Si con la ventana "
+                 "exacta. Los pedidos con la misma dirección y distrito salen "
+                 "juntos; si el grupo tiene horas distintas, todos usan la "
+                 "hora más tardía del grupo. Si con la ventana "
                  "horaria no se puede asignar a todos, se permite entregarlos "
                  "más tarde (nunca antes de los 30 minutos) y se avisa en la "
                  "propuesta. "

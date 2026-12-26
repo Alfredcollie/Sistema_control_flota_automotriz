@@ -965,7 +965,7 @@ def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
                    vp.tipo_unidad, COALESCE(p.bultos, 0),
                    u.latitud, u.longitud,
                    rt.ruta_id, rt.ruta_bloque, rt.ruta_viaje, rt.ruta_orden,
-                   u.estado, rt.ruta_salida
+                   u.estado, rt.ruta_salida, p.referencia
             FROM despacho_pedidos p
             LEFT JOIN (
                 SELECT id_pedido, COUNT(*) AS lineas, SUM(cantidad) AS unidades
@@ -1038,6 +1038,7 @@ def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
                 "ruta_viaje": r[22], "ruta_orden": r[23],
                 "ubicacion_estado": r[24] or "pendiente",
                 "ruta_salida": r[25] or "",
+                "referencia": r[26] or "",
             }
             for r in filas
         ]

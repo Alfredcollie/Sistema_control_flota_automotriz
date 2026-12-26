@@ -5,11 +5,12 @@ Reglas confirmadas:
 - AM = pedidos con hora de referencia antes de 12:00; PM = desde 12:00.
   El corte es una clasificación: no es un plazo rígido de entrega.
 - Se reasigna todo lo pendiente de la fecha entre las unidades habilitadas.
-- Se agrupa por distrito y se empieza por la dirección más cercana a la
-  central; cada viaje debe iniciar en su parada más cercana a la central.
-- Los pedidos con la misma dirección, distrito y hora solicitada son un
-  grupo indivisible y salen juntos. Si la dirección se repite con horas
-  distintas, se separan para respetar cada hora.
+- Se agrupa por distrito. Para respetar la hora, el siguiente viaje se elige
+  por la hora más temprana (desempate por cercanía a la central); dentro de
+  cada viaje la primera parada es la más cercana a la central.
+- Los pedidos con la misma dirección y distrito son un grupo indivisible y
+  salen juntos. Si el grupo tiene horas distintas, todos usan como hora
+  efectiva la hora más tardía de sus pedidos.
 - Cada viaje sale y vuelve a la tienda. El tiempo con carga (salida hasta
   terminar la última entrega) apunta a 120 minutos y nunca supera 150.
 - Una unidad puede hacer varios viajes: al regresar queda libre otra vez.
@@ -89,12 +90,12 @@ def _normalizar_texto(valor):
 
 
 def _clave_direccion(pedido):
-    """Clave para agrupar una misma dirección, distrito y hora solicitada."""
+    """Clave para agrupar una misma dirección dentro de su distrito."""
     direccion = _normalizar_texto(pedido.get("direccion"))
     distrito = _normalizar_texto(pedido.get("distrito"))
     if not direccion:
         return ("sin_direccion", distrito, str(pedido.get("id")))
-    return (distrito, direccion, _hora_pedido(pedido))
+    return (distrito, direccion)
 
 
 def _submatriz(matriz, indices):
@@ -188,11 +189,10 @@ def _planificar_autoasignacion_intento(
         tarde_hasta_seg=None):
     """Devuelve una propuesta de rutas para todos los pedidos de una fecha.
 
-    Los pedidos con la misma dirección, distrito y hora solicitada forman un
-    grupo indivisible. Si la dirección se repite con horas distintas, se
-    separan para respetar cada hora. Cada viaje comienza por su parada más
-    cercana a la central (menor tiempo de viaje) y el resto de paradas se
-    optimiza por duración.
+    Los pedidos con la misma dirección y distrito forman un grupo indivisible.
+    Si el grupo tiene horas distintas, todos usan la hora más tardía como hora
+    efectiva. Cada viaje comienza por su parada más cercana a la central
+    (menor tiempo de viaje) y el resto de paradas se optimiza por duración.
     """
     if not pedidos:
         raise ErrorAuto("No hay pedidos pendientes para asignar.")
@@ -251,14 +251,22 @@ def _planificar_autoasignacion_intento(
     for g, indices in enumerate(grupos):
         distrito = _normalizar_texto(pedidos[indices[0]].get("distrito"))
         distrito_g.append(distrito or "__sin_distrito_%d__" % g)
-    bloques_g = []
-    for indices in grupos:
-        bloques_g.append({
-            "AM" if _hora_pedido(pedidos[j]) < CORTE_AM else "PM"
-            for j in indices
-        })
-    mixtos = [g for g, bloques in enumerate(bloques_g)
-              if len(bloques) > 1]
+    # Para un grupo con horas distintas se usa la hora más tardía como hora
+    # efectiva de todos sus pedidos.
+    hora_g = [
+        max(_hora_pedido(pedidos[j]) for j in indices)
+        for indices in grupos
+    ]
+    bloques_g = [
+        {"AM" if hora_g[g] < CORTE_AM else "PM"}
+        for g in range(len(grupos))
+    ]
+    mixtos = []
+    pedidos_plan = [dict(p) for p in pedidos]
+    for g, indices in enumerate(grupos):
+        hora_txt = rutas._hhmm(hora_g[g])
+        for j in indices:
+            pedidos_plan[j]["hora_comprometida"] = hora_txt
 
     def _prioridad_central(indice):
         tiempo = viaje[0][indice + 1]
@@ -271,11 +279,6 @@ def _planificar_autoasignacion_intento(
         min(_prioridad_central(j) for j in indices)
         for indices in grupos
     ]
-    hora_g = [
-        min(_hora_pedido(pedidos[j]) for j in indices)
-        for indices in grupos
-    ]
-
     def plan_sub(indices, salida):
         inds = list(indices)
         # El optimizador recibe la primera parada fijada: la más cercana a
@@ -285,7 +288,7 @@ def _planificar_autoasignacion_intento(
             key=lambda k: (_prioridad_central(inds[k]), inds[k]))
         return rutas._planificar_con_matriz(
             _submatriz(matriz, inds),
-            [pedidos[j] for j in inds], inicio,
+            [pedidos_plan[j] for j in inds], inicio,
             tolerancia_antes_min=tolerancia_antes_min,
             servicio_min=servicio_min, salida_forzada=int(salida),
             ventana_dia=ventana, primera_parada=pos_primera,
@@ -308,8 +311,8 @@ def _planificar_autoasignacion_intento(
             # En la jornada flexible se conserva el criterio por cercanía.
             candidatos.sort(key=lambda g: (proximidad_g[g], g))
 
-        # Semilla: el grupo de dirección más cercano a la central que quepa
-        # solo en el máximo permitido.
+        # Semilla: el primer grupo que quepa según el orden vigente. En
+        # horario estricto primero manda la hora más temprana.
         semilla = None
         for g in candidatos:
             miembros = grupos[g]
