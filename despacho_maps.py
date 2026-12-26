@@ -6,6 +6,11 @@ de la API propia en Render. Esa API guarda ORS_API_KEY en su entorno. En el
 escritorio solo se guarda el token de servicio MAPAS_API_TOKEN en el llavero
 del sistema; no se escribe en el código ni se registra en los logs.
 
+La geocodificación intenta primero Photon. Si Photon no valida la dirección y
+la API informa que LocationIQ está configurado, se hace un reintento con
+LocationIQ. Si la matriz no puede consultarse y no hay respuesta de la API,
+se usan distancias Haversine marcadas como estimación local.
+
 La rama histórica de Google Maps queda disponible únicamente si se configura
 FLOTA_MAPAS_MOTOR=google. El valor por defecto es "heigit".
 """
@@ -945,21 +950,13 @@ def _api_mapas_post(ruta, payload, clave=None, timeout=120):
     return datos
 
 
-def _geocodificar_heigit(direccion, distrito, clave=None):
+def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
+                                         proveedor="photon"):
+    """Evalúa candidatos de Photon o LocationIQ con las mismas reglas."""
     direccion = str(direccion or "").strip()
     distrito = str(distrito or "").strip()
-    if not direccion:
-        raise ErrorMaps("La dirección está vacía.")
-    if not distrito:
-        raise ErrorMaps("El distrito está vacío.")
-    consulta = construir_consulta(direccion, distrito)
-    datos = _api_mapas_post(
-        "/despacho/mapas/geocodificar",
-        {"direccion": direccion, "distrito": distrito, "limite": 5},
-        clave=clave, timeout=45)
-    resultados = datos.get("resultados") or []
     candidatos = []
-    for r in resultados[:5]:
+    for r in (resultados or [])[:5]:
         try:
             lat = float(r.get("lat"))
             lng = float(r.get("lng"))
@@ -990,27 +987,95 @@ def _geocodificar_heigit(direccion, distrito, clave=None):
             "confiable": confiable,
             "torre_verificada": False,
             "componentes": r.get("componentes") or {},
-            "proveedor": "photon",
+            "proveedor": str(r.get("proveedor") or proveedor or "photon"),
         }
         candidatos.append(candidato)
     elegido = next((c for c in candidatos if c["confiable"]), None)
     estado = "validada" if elegido else ("revisar" if candidatos else "sin_resultado")
+    nombre_proveedor = (
+        "LocationIQ" if proveedor == "locationiq" else
+        ("Photon" if proveedor == "photon" else str(proveedor)))
     if estado == "validada":
-        mensaje = "Dirección validada con Photon."
+        mensaje = "Dirección validada con %s." % nombre_proveedor
     elif estado == "revisar":
-        mensaje = ("Photon devolvió una coincidencia que requiere revisión "
-                   "manual.")
+        mensaje = ("%s devolvió una coincidencia que requiere revisión "
+                   "manual." % nombre_proveedor)
     else:
-        mensaje = "Photon no encontró la dirección."
+        mensaje = "%s no encontró la dirección." % nombre_proveedor
     return {
-        "consulta": consulta,
         "estado": estado,
         "elegido": elegido,
         "candidatos": candidatos,
         "mensaje": mensaje,
-        "proveedor": "photon",
-        "cache": bool(datos.get("cache")),
+        "proveedor": proveedor,
     }
+
+
+def _geocodificar_locationiq(direccion, distrito, clave=None):
+    datos = _api_mapas_post(
+        "/despacho/mapas/geocodificar-locationiq",
+        {"direccion": direccion, "distrito": distrito, "limite": 5},
+        clave=clave, timeout=90)
+    resultado = _evaluar_resultados_geocodificacion(
+        direccion, distrito, datos.get("resultados") or [], "locationiq")
+    resultado["consulta"] = str(
+        datos.get("consulta") or construir_consulta(direccion, distrito))
+    resultado["cache"] = bool(datos.get("cache"))
+    return resultado
+
+
+def _geocodificar_heigit(direccion, distrito, clave=None):
+    direccion = str(direccion or "").strip()
+    distrito = str(distrito or "").strip()
+    if not direccion:
+        raise ErrorMaps("La dirección está vacía.")
+    if not distrito:
+        raise ErrorMaps("El distrito está vacío.")
+    consulta = construir_consulta(direccion, distrito)
+    try:
+        datos = _api_mapas_post(
+            "/despacho/mapas/geocodificar",
+            {"direccion": direccion, "distrito": distrito, "limite": 5},
+            clave=clave, timeout=45)
+    except ErrorMaps as error_photon:
+        # Si la API no puede consultar Photon, se intenta LocationIQ como
+        # geocodificador alternativo. Si tampoco está disponible, se conserva
+        # el error original de Photon.
+        try:
+            alternativo = _geocodificar_locationiq(
+                direccion, distrito, clave=clave)
+        except ErrorMaps:
+            raise error_photon
+        alternativo["consulta_principal"] = consulta
+        alternativo["proveedor_principal"] = "photon"
+        alternativo["error_photon"] = str(error_photon)[:300]
+        return alternativo
+
+    resultado = _evaluar_resultados_geocodificacion(
+        direccion, distrito, datos.get("resultados") or [], "photon")
+    resultado["consulta"] = consulta
+    resultado["cache"] = bool(datos.get("cache"))
+    if resultado["estado"] != "validada" and datos.get("locationiq_configurada"):
+        try:
+            alternativo = _geocodificar_locationiq(
+                direccion, distrito, clave=clave)
+        except ErrorMaps as error_alt:
+            resultado["locationiq_consultado"] = True
+            resultado["locationiq_error"] = str(error_alt)[:300]
+            return resultado
+        alternativo["consulta_principal"] = consulta
+        alternativo["proveedor_principal"] = "photon"
+        alternativo["estado_principal"] = resultado["estado"]
+        if alternativo["estado"] == "validada":
+            return alternativo
+        # Si Photon no aportó candidatos, se muestran los de LocationIQ aunque
+        # estén pendientes de revisión.
+        if (alternativo["estado"] == "revisar"
+                and resultado["estado"] != "revisar"):
+            return alternativo
+        resultado["locationiq_consultado"] = True
+        resultado["locationiq_estado"] = alternativo["estado"]
+    return resultado
 
 
 def _punto_lista(punto):

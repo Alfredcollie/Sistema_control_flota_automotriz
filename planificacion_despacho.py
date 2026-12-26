@@ -377,6 +377,15 @@ class PlanificacionDespachoApp:
             font=("Arial", 8), text_color="#7f8c8d"
         )
         self.lbl_atribucion_mapas.pack(anchor="w", padx=20, pady=(0, 2))
+        self.lbl_atribucion_locationiq = ctk.CTkLabel(
+            self.parent_frame,
+            text="Geocodificación alternativa: Search by LocationIQ.com",
+            font=("Arial", 8), text_color="#2980b9", cursor="hand2"
+        )
+        self.lbl_atribucion_locationiq.pack(
+            anchor="w", padx=20, pady=(0, 2))
+        self.lbl_atribucion_locationiq.bind(
+            "<Button-1>", self._abrir_atribucion_locationiq)
 
         # El pie se reserva ANTES de la tabla y con side="bottom". Así los
         # botones inferiores nunca quedan fuera de la ventana cuando la tabla
@@ -6450,6 +6459,17 @@ class PlanificacionDespachoApp:
                 d.get("categoria") or "",
                 "%g" % float(d.get("cantidad") or 0),
             ))
+    def _abrir_atribucion_locationiq(self, _evento=None):
+        import webbrowser
+        try:
+            webbrowser.open(
+                "https://locationiq.com/?ref=link-back", new=2)
+        except Exception as e:
+            messagebox.showwarning(
+                "LocationIQ",
+                "No se pudo abrir el enlace de atribución: %s" % e,
+                parent=self.winfo_toplevel())
+
     def _abrir_en_google_maps(self, direccion="", distrito="",
                               lat=None, lng=None, usar_coords=True):
         import webbrowser
@@ -6603,18 +6623,23 @@ class PlanificacionDespachoApp:
             ent_lat.insert(0, _coord(candidato.get("lat")))
             ent_lng.delete(0, "end")
             ent_lng.insert(0, _coord(candidato.get("lng")))
+            proveedor_geo = str(r.get("proveedor") or "").strip()
+            sufijo_proveedor = (
+                " · proveedor: " + proveedor_geo if proveedor_geo else "")
             if r.get("estado") == "validada":
                 lbl_geo.configure(
-                    text="✅ Encontrada: %s · precisión %s. Revisa el pin y guarda."
+                    text="✅ Encontrada: %s · precisión %s%s. Revisa el pin y guarda."
                          % (candidato.get("direccion_normalizada") or "",
-                            candidato.get("precision") or ""),
+                            candidato.get("precision") or "",
+                            sufijo_proveedor),
                     text_color="#1e7c2b")
             else:
                 lbl_geo.configure(
-                    text="⚠ El geocodificador devolvió una ubicación no confirmada: %s · %s. "
+                    text="⚠ El geocodificador devolvió una ubicación no confirmada: %s · %s%s. "
                          "Revísala en Google Maps antes de guardar."
                          % (candidato.get("direccion_normalizada") or "",
-                            candidato.get("precision") or ""),
+                            candidato.get("precision") or "",
+                            sufijo_proveedor),
                     text_color="#a04000")
 
         fila_geo = ctk.CTkFrame(dlg, fg_color="transparent")
