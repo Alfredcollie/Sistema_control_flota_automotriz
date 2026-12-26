@@ -1914,10 +1914,15 @@ class PlanificacionDespachoApp:
                  "de referencia antes de las 12:00) y PM (desde las 12:00). "
                  "Agrupa por distrito: termina un distrito antes de mezclarlo "
                  "con otro; solo lo completa con otros distritos cuando ya no "
-                 "quedan pedidos de ese distrito. Los pedidos con la misma "
-                 "dirección y distrito salen juntos en el mismo viaje; si esa "
-                 "dirección mezcla pedidos AM y PM, se evalúa su tiempo total "
-                 "en AM y en PM y se elige la opción más corta. Cada viaje "
+                 "quedan pedidos de ese distrito. Cada pedido se intenta "
+                 "entregar entre 30 minutos antes y su hora comprometida "
+                 "exacta. Los pedidos con la misma dirección, distrito y hora "
+                 "salen juntos; si la dirección se repite con otra hora, se "
+                 "separan para respetar cada horario. Si con la ventana "
+                 "horaria no se puede asignar a todos, se permite entregarlos "
+                 "más tarde (nunca antes de los 30 minutos) y se avisa en la "
+                 "propuesta. "
+                 "Cada viaje "
                  "comienza por la parada más cercana a la central (menor "
                  "tiempo de viaje) y el resto del recorrido se optimiza por "
                  "tiempo. Cada viaje apunta a 120 minutos con carga y nunca "
@@ -2104,7 +2109,7 @@ class PlanificacionDespachoApp:
                 "⏳ Calculando matriz de tiempos y agrupando por distrito "
                 "y dirección..."
                 + (" Puede tardar aproximadamente %d minuto(s) por la "
-                   "cuota de Google; no cierres esta ventana."
+                   "cuota de solicitudes; no cierres esta ventana."
                    % minutos_espera if minutos_espera > 0 else ""))
             lbl_estado.configure(text=texto_calculo, text_color="#1f538d")
             inicio_calculo = datetime.now()
@@ -2193,6 +2198,29 @@ class PlanificacionDespachoApp:
                          len(rutas_res)),
                 font=("Arial", 11, "bold"), text_color="#34495e"
             ).pack(anchor="w", padx=16, pady=(0, 4))
+            if not res.get("ventana_respetada", True):
+                fuera = res.get("fuera_de_hora") or []
+                ejemplos = []
+                for x in fuera[:10]:
+                    etiqueta = "tarde" if x.get("tipo") == "tarde" else "temprano"
+                    ejemplos.append("%s (%s %d min)" % (
+                        x.get("numero_pedido") or "", etiqueta,
+                        int(x.get("minutos") or 0)))
+                detalle_fuera = ""
+                if ejemplos:
+                    detalle_fuera = ": " + ", ".join(ejemplos)
+                    if len(fuera) > len(ejemplos):
+                        detalle_fuera += "…"
+                ctk.CTkLabel(
+                    win,
+                    text="⚠ No se pudo cumplir la hora de todos los pedidos. "
+                         "Se usó el respaldo con entrega más tarde para asignarlos; "
+                         "%d quedaron fuera de la ventana de 30 min antes / "
+                         "hora exacta%s. Revisa las horas antes de aplicar." % (
+                             len(fuera), detalle_fuera),
+                    font=("Arial", 10, "bold"), text_color="#a04000",
+                    justify="left", wraplength=1140
+                ).pack(anchor="w", padx=16, pady=(0, 4))
             exceden = sum(1 for r in rutas_res
                           if int(r.get("carga_min") or 0) > 120)
             ctk.CTkLabel(

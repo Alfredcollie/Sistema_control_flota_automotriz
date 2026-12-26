@@ -7,16 +7,20 @@ Reglas confirmadas:
 - Se reasigna todo lo pendiente de la fecha entre las unidades habilitadas.
 - Se agrupa por distrito y se empieza por la dirección más cercana a la
   central; cada viaje debe iniciar en su parada más cercana a la central.
-- Los pedidos con la misma dirección y distrito son un grupo indivisible:
-  salen juntos en el mismo viaje. Si el grupo mezcla AM y PM, se compara
-  su tiempo total de recorrido en AM y PM y se elige el menor.
+- Los pedidos con la misma dirección, distrito y hora solicitada son un
+  grupo indivisible y salen juntos. Si la dirección se repite con horas
+  distintas, se separan para respetar cada hora.
 - Cada viaje sale y vuelve a la tienda. El tiempo con carga (salida hasta
   terminar la última entrega) apunta a 120 minutos y nunca supera 150.
 - Una unidad puede hacer varios viajes: al regresar queda libre otra vez.
 - Las salidas se agrupan en tandas cada 30 minutos: en cada tanda pueden
   salir a la vez todas las unidades disponibles y la que regresa puede
   salir en otra tanda.
-- Los días y unidades son flexibles; no se usan horas exactas de cita.
+- Cada pedido se intenta servir entre 30 minutos antes de su hora
+  comprometida y esa hora exacta. Si no se puede asignar a todos con esa
+  ventana, se hace un segundo intento que permite llegar más tarde (nunca
+  antes de los 30 minutos) para asignarlos y se avisa que la hora no se
+  pudo respetar.
 
 El módulo no guarda por sí mismo: devuelve la propuesta. El escritorio la
 muestra y solo la guarda si el usuario la acepta.
@@ -33,6 +37,7 @@ import despacho_rutas as rutas
 MAX_OPTIMO_MIN = 120
 MAX_PERMITIDO_MIN = 150
 SEPARACION_SALIDAS_MIN = 30
+TOLERANCIA_ANTES_ESTRICTA_MIN = 30
 JORNADA_INICIO = 8 * 3600
 JORNADA_FIN = 20 * 3600
 CORTE_AM = 12 * 3600
@@ -84,12 +89,12 @@ def _normalizar_texto(valor):
 
 
 def _clave_direccion(pedido):
-    """Clave para agrupar una misma dirección dentro de su distrito."""
+    """Clave para agrupar una misma dirección, distrito y hora solicitada."""
     direccion = _normalizar_texto(pedido.get("direccion"))
     distrito = _normalizar_texto(pedido.get("distrito"))
     if not direccion:
         return ("sin_direccion", distrito, str(pedido.get("id")))
-    return (distrito, direccion)
+    return (distrito, direccion, _hora_pedido(pedido))
 
 
 def _submatriz(matriz, indices):
@@ -98,18 +103,96 @@ def _submatriz(matriz, indices):
 
 
 
+def _minutos_fuera_de_ventana(resultado, tolerancia_antes_min):
+    """Devuelve los pedidos cuya entrega quedó fuera de [hora-30, hora]."""
+    salida = []
+    tolerancia = max(0, int(tolerancia_antes_min)) * 60
+    for ruta in resultado.get("rutas") or []:
+        for parada in ruta.get("paradas") or []:
+            try:
+                cita = rutas._segundos_hora(parada.get("hora_cita"))
+                inicio = rutas._segundos_hora(parada.get("inicio_entrega"))
+            except Exception:
+                continue
+            diferencia = inicio - cita
+            if diferencia > 0:
+                salida.append({
+                    "numero_pedido": parada.get("numero_pedido"),
+                    "tipo": "tarde",
+                    "minutos": int(round(diferencia / 60.0)),
+                })
+            elif diferencia < -tolerancia:
+                salida.append({
+                    "numero_pedido": parada.get("numero_pedido"),
+                    "tipo": "temprano",
+                    "minutos": int(round((-diferencia) / 60.0)),
+                })
+    return salida
+
+
 def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
                               ahora=None, clave=None, departure_time=None,
                               servicio_min=5, max_optimo_min=MAX_OPTIMO_MIN,
                               max_permitido_min=MAX_PERMITIDO_MIN,
-                              separacion_salidas_min=SEPARACION_SALIDAS_MIN):
+                              separacion_salidas_min=SEPARACION_SALIDAS_MIN,
+                              tolerancia_antes_min=TOLERANCIA_ANTES_ESTRICTA_MIN):
+    """Respeta las horas y, si no alcanza, vuelve al plan flexible.
+
+    Primer intento: cada pedido se sirve entre ``hora_comprometida`` menos
+    30 minutos y su hora exacta, conservando todas las reglas de viaje.
+    Si queda alguno sin ruta, se hace un segundo intento que permite llegar
+    después de la hora (nunca antes de los 30 minutos); el resultado indica
+    que la hora no se pudo respetar.
+    """
+    kwargs = dict(fecha=fecha, ahora=ahora, clave=clave,
+                  departure_time=departure_time, servicio_min=servicio_min,
+                  max_optimo_min=max_optimo_min,
+                  max_permitido_min=max_permitido_min,
+                  separacion_salidas_min=separacion_salidas_min,
+                  tolerancia_antes_min=tolerancia_antes_min)
+    estricto = _planificar_autoasignacion_intento(
+        inicio, pedidos, unidades, ventana_dia=None, **kwargs)
+    estricto["modo_asignacion"] = "horario_estricto"
+    estricto["ventana_respetada"] = (
+        not estricto.get("sin_asignar")
+        and not _minutos_fuera_de_ventana(estricto, tolerancia_antes_min))
+    estricto["tolerancia_antes_min"] = int(tolerancia_antes_min)
+    estricto["fuera_de_hora"] = _minutos_fuera_de_ventana(
+        estricto, tolerancia_antes_min)
+    if estricto["ventana_respetada"]:
+        return estricto
+
+    faltaron = [p.get("numero_pedido") for p in estricto.get("sin_asignar") or []]
+    flexible = _planificar_autoasignacion_intento(
+        inicio, pedidos, unidades, ventana_dia=None,
+        tarde_hasta_seg=JORNADA_FIN, **kwargs)
+    flexible["modo_asignacion"] = "tardio_por_hora"
+    flexible["ventana_respetada"] = (
+        not flexible.get("sin_asignar")
+        and not _minutos_fuera_de_ventana(flexible, tolerancia_antes_min))
+    flexible["tolerancia_antes_min"] = int(tolerancia_antes_min)
+    flexible["faltaron_en_estricto"] = faltaron
+    flexible["fuera_de_hora"] = _minutos_fuera_de_ventana(
+        flexible, tolerancia_antes_min)
+    return flexible
+
+
+def _planificar_autoasignacion_intento(
+        inicio, pedidos, unidades, *, fecha=None,
+        ahora=None, clave=None, departure_time=None,
+        servicio_min=5, max_optimo_min=MAX_OPTIMO_MIN,
+        max_permitido_min=MAX_PERMITIDO_MIN,
+        separacion_salidas_min=SEPARACION_SALIDAS_MIN,
+        ventana_dia=None,
+        tolerancia_antes_min=TOLERANCIA_ANTES_ESTRICTA_MIN,
+        tarde_hasta_seg=None):
     """Devuelve una propuesta de rutas para todos los pedidos de una fecha.
 
-    Los pedidos con la misma dirección y distrito forman un grupo indivisible.
-    Se agrupa por distrito y, si un grupo mezcla AM/PM, se comparan ambos
-    turnos para escoger el de menor tiempo total de recorrido. Cada viaje
-    comienza por su parada más cercana a la central (menor tiempo de viaje)
-    y el resto de paradas se optimiza por duración.
+    Los pedidos con la misma dirección, distrito y hora solicitada forman un
+    grupo indivisible. Si la dirección se repite con horas distintas, se
+    separan para respetar cada hora. Cada viaje comienza por su parada más
+    cercana a la central (menor tiempo de viaje) y el resto de paradas se
+    optimiza por duración.
     """
     if not pedidos:
         raise ErrorAuto("No hay pedidos pendientes para asignar.")
@@ -122,11 +205,13 @@ def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
            for p in pedidos):
         raise ErrorAuto("Los pedidos seleccionados no son todos de la misma fecha.")
 
-    # La ventana flexible es de jornada completa: AM/PM solo clasifica.
-    ventana = (JORNADA_INICIO, JORNADA_FIN)
+    # En el intento estricto, cada pedido debe servirse entre 30 minutos
+    # antes y la hora comprometida. El respaldo conserva ese mínimo y solo
+    # amplía la hora máxima permitida.
+    ventana = ventana_dia
     paradas_norm = rutas._paradas_base(
-        pedidos, rutas.TOLERANCIA_ANTES_MIN, servicio_min,
-        ventana_dia=ventana)
+        pedidos, tolerancia_antes_min, servicio_min,
+        ventana_dia=ventana, tarde_hasta_seg=tarde_hasta_seg)
     matriz = rutas._matriz_de_tiempo(
         inicio, paradas_norm, clave=clave, departure_time=departure_time)
     if not matriz or len(matriz) < len(pedidos) + 1:
@@ -186,6 +271,10 @@ def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
         min(_prioridad_central(j) for j in indices)
         for indices in grupos
     ]
+    hora_g = [
+        min(_hora_pedido(pedidos[j]) for j in indices)
+        for indices in grupos
+    ]
 
     def plan_sub(indices, salida):
         inds = list(indices)
@@ -197,9 +286,10 @@ def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
         return rutas._planificar_con_matriz(
             _submatriz(matriz, inds),
             [pedidos[j] for j in inds], inicio,
-            tolerancia_antes_min=rutas.TOLERANCIA_ANTES_MIN,
+            tolerancia_antes_min=tolerancia_antes_min,
             servicio_min=servicio_min, salida_forzada=int(salida),
-            ventana_dia=ventana, primera_parada=pos_primera)
+            ventana_dia=ventana, primera_parada=pos_primera,
+            tarde_hasta_seg=tarde_hasta_seg)
 
     def armar_viaje(restantes, salida, max_pedidos=0,
                     zona_obligatoria=None):
@@ -211,7 +301,12 @@ def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
                        if distrito_g[g] == zona_obligatoria]
             if propios:
                 candidatos = propios
-        candidatos.sort(key=lambda g: (proximidad_g[g], g))
+        if ventana is None:
+            # En horario estricto, atender primero la hora más temprana.
+            candidatos.sort(key=lambda g: (hora_g[g], proximidad_g[g], g))
+        else:
+            # En la jornada flexible se conserva el criterio por cercanía.
+            candidatos.sort(key=lambda g: (proximidad_g[g], g))
 
         # Semilla: el grupo de dirección más cercano a la central que quepa
         # solo en el máximo permitido.
@@ -378,8 +473,8 @@ def planificar_autoasignacion(inicio, pedidos, unidades, *, fecha=None,
             sum(1 for bloque in asignacion.values() if bloque == "PM"),
         )
 
-    # Un grupo de una misma dirección que mezcla AM y PM es indivisible:
-    # se evalúa su turno y se queda con el de menor tiempo total de recorrido.
+    # La hora forma parte de la clave de dirección, así que normalmente no
+    # hay grupos mixtos. Se conserva la rama para compatibilidad.
     if not mixtos:
         asignacion_mixta = {}
         grupos_por_bloque = _bloques_para(asignacion_mixta)

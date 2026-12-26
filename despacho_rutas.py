@@ -84,7 +84,7 @@ def _coordenada(valor):
 
 
 def _paradas_base(paradas, tolerancia_antes_min, servicio_min,
-                  ventana_dia=None):
+                  ventana_dia=None, tarde_hasta_seg=None):
     """Normaliza las paradas y sus ventanas de tiempo."""
     salida = []
     tolerancia = max(0, int(tolerancia_antes_min)) * 60
@@ -109,6 +109,10 @@ def _paradas_base(paradas, tolerancia_antes_min, servicio_min,
         else:
             objetivo = objetivo_original
             temprano = max(0, objetivo - tolerancia)
+        if tarde_hasta_seg is not None:
+            # Respaldo de AutoAsignar: conserva la hora mínima de llegada,
+            # pero permite entregar más tarde si no alcanzó la hora exacta.
+            objetivo = max(objetivo, int(tarde_hasta_seg))
         salida.append({
             "indice": i,
             "lat": lat,
@@ -537,12 +541,13 @@ def _planificar_con_matriz(matriz, paradas_originales, inicio, *,
                            tolerancia_antes_min=TOLERANCIA_ANTES_MIN,
                            servicio_min=SERVICIO_MIN,
                            salida_forzada=None, ventana_dia=None,
-                           primera_parada=None):
+                           primera_parada=None, tarde_hasta_seg=None):
     """Parte pura del planificador (la usa también para pruebas)."""
     if not paradas_originales:
         raise ErrorRuta("No hay paradas pendientes para planificar.")
     paradas = _paradas_base(paradas_originales, tolerancia_antes_min,
-                            servicio_min, ventana_dia=ventana_dia)
+                            servicio_min, ventana_dia=ventana_dia,
+                            tarde_hasta_seg=tarde_hasta_seg)
     n = len(paradas)
     if primera_parada is not None:
         try:
@@ -626,9 +631,13 @@ def _planificar_con_matriz(matriz, paradas_originales, inicio, *,
         "paradas": detalle,
         "revisar": revisar,
         "metodo": "exacto" if n <= MAX_PARADAS_EXACTO else "heuristico",
-        "modo_horario": "flexible" if ventana_dia else "exacto",
+        "modo_horario": (
+            "flexible" if ventana_dia else
+            ("tardio" if tarde_hasta_seg is not None else "exacto")),
         "jornada_inicio": _hhmm(ventana_dia[0]) if ventana_dia else "",
-        "jornada_fin": _hhmm(ventana_dia[1]) if ventana_dia else "",
+        "jornada_fin": (
+            _hhmm(ventana_dia[1]) if ventana_dia else
+            (_hhmm(tarde_hasta_seg) if tarde_hasta_seg is not None else "")),
     }
 
 
