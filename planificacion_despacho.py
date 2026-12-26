@@ -105,6 +105,13 @@ def _direccion_es_complementada(pedido):
 FILTROS_ENTREGA_PRINCIPAL = (
     "Todos", "Entregados", "Por entregar", "Asignados sin entregar",
 )
+FILTROS_UBICACION_PRINCIPAL = (
+    "Todas", "Por revisar", "Sin resultado / pendiente",
+    "Aproximada", "Validada exacta",
+)
+FILTROS_ASIGNACION_PRINCIPAL = (
+    "Todas", "Con móvil asignado", "Sin móvil asignado",
+)
 
 
 def _fecha_hora_lima(valor):
@@ -387,6 +394,27 @@ class PlanificacionDespachoApp:
             command=lambda _v=None: self._buscar_principal_ahora())
         self.cmb_filtro_entrega.set("Todos")
         self.cmb_filtro_entrega.pack(side="left")
+
+        barra4 = ctk.CTkFrame(self.parent_frame, fg_color="transparent")
+        barra4.pack(fill="x", padx=15, pady=(0, 4))
+        ctk.CTkLabel(
+            barra4, text="Ubicación:", font=("Arial", 10, "bold")
+        ).pack(side="left", padx=(0, 4))
+        self.cmb_filtro_ubicacion = ctk.CTkOptionMenu(
+            barra4, values=list(FILTROS_UBICACION_PRINCIPAL),
+            width=215, height=30,
+            command=lambda _v=None: self.cargar_datos())
+        self.cmb_filtro_ubicacion.set("Todas")
+        self.cmb_filtro_ubicacion.pack(side="left", padx=(0, 12))
+        ctk.CTkLabel(
+            barra4, text="Asignación:", font=("Arial", 10, "bold")
+        ).pack(side="left", padx=(0, 4))
+        self.cmb_filtro_asignacion = ctk.CTkOptionMenu(
+            barra4, values=list(FILTROS_ASIGNACION_PRINCIPAL),
+            width=195, height=30,
+            command=lambda _v=None: self.cargar_datos())
+        self.cmb_filtro_asignacion.set("Todas")
+        self.cmb_filtro_asignacion.pack(side="left")
 
         self.lbl_resumen = ctk.CTkLabel(
             self.parent_frame, text="", font=("Arial", 10, "bold"),
@@ -691,6 +719,8 @@ class PlanificacionDespachoApp:
                 texto_busqueda = ""
         filtro_movil = None
         filtro_tipo = None
+        filtro_ubicacion = "Todas"
+        filtro_asignacion = "Todas"
         usar_cache = False
         try:
             etiqueta_movil = self.cmb_filtro_movil.get()
@@ -701,7 +731,17 @@ class PlanificacionDespachoApp:
                 filtro_tipo = "moto"
             elif tipo == "Auto":
                 filtro_tipo = "auto"
-            clave_filtro = (etiqueta_movil, tipo, self._filtro_fecha_iso)
+            try:
+                filtro_ubicacion = self.cmb_filtro_ubicacion.get()
+            except Exception:
+                filtro_ubicacion = "Todas"
+            try:
+                filtro_asignacion = self.cmb_filtro_asignacion.get()
+            except Exception:
+                filtro_asignacion = "Todas"
+            clave_filtro = (
+                etiqueta_movil, tipo, self._filtro_fecha_iso,
+                filtro_ubicacion, filtro_asignacion)
             usar_cache = bool(
                 solo_busqueda
                 and self._pedidos_cache_sin_texto is not None
@@ -721,6 +761,34 @@ class PlanificacionDespachoApp:
                         if str(r.get("fecha_entrega") or "")[:10]
                         == self._filtro_fecha_iso
                     ]
+                if filtro_ubicacion == "Por revisar":
+                    filas = [
+                        r for r in filas
+                        if str(r.get("ubicacion_estado") or "").strip().lower()
+                        == "revisar"]
+                elif filtro_ubicacion == "Sin resultado / pendiente":
+                    filas = [
+                        r for r in filas
+                        if str(r.get("ubicacion_estado") or "").strip().lower()
+                        in ("sin_resultado", "pendiente", "error")]
+                elif filtro_ubicacion == "Aproximada":
+                    filas = [
+                        r for r in filas
+                        if str(r.get("ubicacion_estado") or "").strip().lower()
+                        == "validada_aproximada"]
+                elif filtro_ubicacion == "Validada exacta":
+                    filas = [
+                        r for r in filas
+                        if str(r.get("ubicacion_estado") or "").strip().lower()
+                        == "validada"]
+                if filtro_asignacion == "Con móvil asignado":
+                    filas = [
+                        r for r in filas
+                        if r.get("id_vehiculo") is not None]
+                elif filtro_asignacion == "Sin móvil asignado":
+                    filas = [
+                        r for r in filas
+                        if r.get("id_vehiculo") is None]
                 # Base local para buscar sin consultar Supabase en cada tecla.
                 self._pedidos_cache_sin_texto = list(filas)
                 self._cache_filtros_clave = clave_filtro
