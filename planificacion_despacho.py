@@ -80,6 +80,11 @@ def _normalizar_texto_busqueda(valor):
     return " ".join(texto.casefold().split())
 
 
+FILTROS_ENTREGA_PRINCIPAL = (
+    "Todos", "Entregados", "Por entregar", "Asignados sin entregar",
+)
+
+
 def _fecha_hora_lima(valor):
     """Muestra una marca de tiempo de Supabase en hora de Lima."""
     if not valor:
@@ -351,6 +356,15 @@ class PlanificacionDespachoApp:
             command=lambda _v=None: self._cambiar_filtro_fecha())
         self.cmb_filtro_fecha.set("Hoy")
         self.cmb_filtro_fecha.pack(side="left")
+        ctk.CTkLabel(
+            barra3, text="Entrega:", font=("Arial", 10, "bold")
+        ).pack(side="left", padx=(12, 4))
+        self.cmb_filtro_entrega = ctk.CTkOptionMenu(
+            barra3, values=list(FILTROS_ENTREGA_PRINCIPAL),
+            width=190, height=30,
+            command=lambda _v=None: self._buscar_principal_ahora())
+        self.cmb_filtro_entrega.set("Todos")
+        self.cmb_filtro_entrega.pack(side="left")
 
         self.lbl_resumen = ctk.CTkLabel(
             self.parent_frame, text="", font=("Arial", 10, "bold"),
@@ -521,6 +535,28 @@ class PlanificacionDespachoApp:
             "ver foto" if str(r.get("id")) in self._foto_evento_por_pedido else "",
         ))
 
+    def _filtrar_pedidos_por_entrega(self, filas, filtro):
+        """Filtra en memoria por estado de entrega y asignación."""
+        if not filtro or filtro == "Todos":
+            return list(filas)
+        cerrados = {"Entregado", "Cancelado"}
+        salida = []
+        for r in filas:
+            estado = str(r.get("estado") or "").strip()
+            if filtro == "Entregados":
+                conservar = estado == "Entregado"
+            elif filtro == "Por entregar":
+                conservar = estado not in cerrados
+            elif filtro == "Asignados sin entregar":
+                conservar = (
+                    r.get("id_vehiculo") is not None
+                    and estado not in cerrados)
+            else:
+                conservar = True
+            if conservar:
+                salida.append(r)
+        return salida
+
     def _filtrar_pedidos_por_texto(self, filas, texto_busqueda):
         consulta = _normalizar_texto_busqueda(texto_busqueda)
         if not consulta:
@@ -616,6 +652,8 @@ class PlanificacionDespachoApp:
                 except Exception:
                     fechas_orden_auto = set()
                 self._fechas_orden_auto_cache = set(fechas_orden_auto)
+            filas = self._filtrar_pedidos_por_entrega(
+                filas, self.cmb_filtro_entrega.get())
             filas = self._filtrar_pedidos_por_texto(filas, texto_busqueda)
             # En el escritorio: por fecha y, dentro de cada fecha, de menor a
             # mayor hora comprometida. La app Android sí puede ordenar por la
