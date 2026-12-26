@@ -388,6 +388,11 @@ class PlanificacionDespachoApp:
             text_color="#6c757d"
         )
         self.lbl_estado.pack(side="left")
+        self.lbl_cantidad_items = ctk.CTkLabel(
+            self.pie_frame, text="Mostrando: 0 pedidos",
+            font=("Arial", 10, "bold"), text_color="#1f538d"
+        )
+        self.lbl_cantidad_items.pack(side="left", padx=(14, 0))
         self.btn_historial_inferior = ctk.CTkButton(
             self.pie_frame, text="🧾 Historial de importaciones", width=180, height=26,
             font=("Arial", 10), fg_color="#5d6d7e", hover_color="#4d5d6e",
@@ -795,6 +800,10 @@ class PlanificacionDespachoApp:
                  "Ubicación por revisar: %d"
                  % (len(filas), len(filas) - sin_movil, sin_movil,
                     len(self._moviles_despacho), sin_contacto, ubic_revisar)
+        )
+        self.lbl_cantidad_items.configure(
+            text="Mostrando: %d pedido%s" % (
+                len(filas), "" if len(filas) == 1 else "s")
         )
         if not self._moviles_despacho:
             self.lbl_estado.configure(
@@ -3309,6 +3318,10 @@ class PlanificacionDespachoApp:
                 text="Mostrando: %d de %d pedidos   ·   Bultos: %d   ·   Sin asignar: %d"
                 % (mostrados, len(asignados), total_bultos,
                    datos.get("sin_asignar") or 0))
+            lbl_cantidad_movil.configure(
+                text="Mostrando: %d pedido%s" % (
+                    mostrados, "" if mostrados == 1 else "s")
+            )
 
         combo_abierto = {"w": None}
 
@@ -3687,9 +3700,12 @@ class PlanificacionDespachoApp:
         ent_buscar_local.bind("<KeyRelease>", lambda _e: pintar())
         ent_buscar_local.bind("<Return>", lambda _e: pintar())
         win.protocol("WM_DELETE_WINDOW", lambda: (cerrar_combo_local(), win.destroy()))
-        pintar()
         pie = ctk.CTkFrame(win, fg_color="transparent")
         pie.pack(fill="x", padx=16, pady=(0, 10))
+        lbl_cantidad_movil = ctk.CTkLabel(
+            pie, text="Mostrando: 0 pedidos", font=("Arial", 10, "bold"),
+            text_color="#1f538d")
+        lbl_cantidad_movil.pack(side="left", padx=(0, 12))
         ctk.CTkButton(
             pie, text="🖨️ PDF para chofer", width=190, height=34,
             font=("Arial", 11, "bold"), fg_color="#1f6f8b",
@@ -3698,6 +3714,7 @@ class PlanificacionDespachoApp:
         ctk.CTkButton(pie, text="Cerrar", width=100, height=34,
                       fg_color="#7f8c8d", hover_color="#5d6d7e",
                       command=win.destroy).pack(side="right")
+        pintar()
         try:
             win.focus_force()
         except Exception:
