@@ -3275,6 +3275,111 @@ def guardar_geocodificacion_punto(id_punto, resultado, conn=None):
             liberar_conexion(conn)
 
 
+def guardar_punto_partida_principal(direccion, distrito, latitud, longitud,
+                                    nombre=None, conn=None):
+    """Crea o actualiza el punto de partida principal activo.
+
+    Si existe un punto principal, conserva su nombre salvo que se indique
+    ``nombre``. Si no hay puntos activos, crea uno nuevo. Al final deja como
+    principal únicamente el punto actualizado.
+    """
+    from conexion import conectar_db, liberar_conexion
+
+    direccion = str(direccion or "").strip()
+    distrito = str(distrito or "").strip()
+    if not direccion:
+        raise ValueError("La dirección de la central es obligatoria.")
+    if not distrito:
+        raise ValueError("El distrito de la central es obligatorio.")
+    try:
+        lat = float(latitud)
+        lng = float(longitud)
+    except Exception:
+        raise ValueError("Las coordenadas de la central no son válidas.")
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        raise ValueError("Las coordenadas de la central están fuera de rango.")
+
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        cur = conn.cursor()
+        # Mismo orden que usan las rutas para encontrar la central efectiva.
+        cur.execute(
+            """
+            SELECT id, es_principal
+            FROM despacho_puntos_partida
+            WHERE activo = TRUE
+            ORDER BY es_principal DESC, id
+            """
+        )
+        filas = cur.fetchall()
+        id_punto = filas[0][0] if filas else None
+        for fila in filas:
+            if fila[1]:
+                id_punto = fila[0]
+        if id_punto is not None:
+            if nombre is not None:
+                cur.execute(
+                    """
+                    UPDATE despacho_puntos_partida
+                    SET nombre = %s, direccion = %s, distrito = %s,
+                        latitud = %s, longitud = %s, es_principal = TRUE,
+                        actualizado_en = NOW()
+                    WHERE id = %s
+                    """,
+                    (str(nombre).strip() or "Tienda central", direccion,
+                     distrito, lat, lng, id_punto),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE despacho_puntos_partida
+                    SET direccion = %s, distrito = %s, latitud = %s,
+                        longitud = %s, es_principal = TRUE,
+                        actualizado_en = NOW()
+                    WHERE id = %s
+                    """,
+                    (direccion, distrito, lat, lng, id_punto),
+                )
+        else:
+            cur.execute(
+                """
+                INSERT INTO despacho_puntos_partida
+                    (nombre, direccion, distrito, latitud, longitud,
+                     es_principal, activo)
+                VALUES (%s, %s, %s, %s, %s, TRUE, TRUE)
+                RETURNING id
+                """,
+                (str(nombre or "Tienda central").strip() or "Tienda central",
+                 direccion, distrito, lat, lng),
+            )
+            id_punto = cur.fetchone()[0]
+        cur.execute(
+            """
+            UPDATE despacho_puntos_partida
+            SET es_principal = FALSE, actualizado_en = NOW()
+            WHERE activo = TRUE AND id <> %s AND es_principal = TRUE
+            """,
+            (id_punto,),
+        )
+        if propia:
+            conn.commit()
+        return id_punto
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
 def contar_estado_ubicaciones(conn=None):
     from conexion import conectar_db, liberar_conexion
 

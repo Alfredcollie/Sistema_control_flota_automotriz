@@ -4156,6 +4156,252 @@ class ControlGeneralEventos:
             justify="left", wraplength=820, anchor="w")
         lbl_maps_estado.pack(anchor="w", padx=15, pady=(2, 0))
 
+        # -------- CENTRAL / PUNTO DE PARTIDA DE LA DISTRIBUCIÓN --------
+        try:
+            import despacho_db as _dm_db_central
+            _puntos_central = _dm_db_central.listar_puntos_partida()
+        except Exception:
+            _dm_db_central = None
+            _puntos_central = []
+        _punto_central = None
+        for _pt_central in _puntos_central:
+            if _punto_central is None or _pt_central.get("es_principal"):
+                _punto_central = _pt_central
+        _central_dir_orig = str(
+            (_punto_central or {}).get("direccion") or "").strip()
+        _central_dist_orig = str(
+            (_punto_central or {}).get("distrito") or "").strip()
+        _central_tiene_coords = bool(
+            _punto_central
+            and _punto_central.get("latitud") is not None
+            and _punto_central.get("longitud") is not None)
+
+        f_central = ctk.CTkFrame(
+            f_scroll, corner_radius=10, fg_color="#eef6ff",
+            border_width=1, border_color="#9bc7ef")
+        f_central.pack(fill="x", padx=10, pady=10, ipady=10)
+        ctk.CTkLabel(
+            f_central,
+            text="📍 Central / punto de partida de la distribución",
+            font=("Arial", 14, "bold"), text_color="#1f538d"
+        ).pack(anchor="w", padx=15, pady=(10, 2))
+        ctk.CTkLabel(
+            f_central,
+            text="Es la dirección desde la que salen y regresan las rutas y "
+                 "desde la que se mide la cercanía a la central. La usan "
+                 "AutoAsignar, la planificación y el recálculo de rutas. Se "
+                 "guarda en la base de despacho; no cambia el domicilio fiscal. "
+                 "Para cambiarla, pulsa «Comprobar dirección» y después "
+                 "«Guardar Todos los Cambios».",
+            font=("Arial", 10, "italic"), text_color="#5d6d7e",
+            justify="left", wraplength=820
+        ).pack(anchor="w", padx=15, pady=(0, 8))
+        f_central_dir = ctk.CTkFrame(f_central, fg_color="transparent")
+        f_central_dir.pack(fill="x", padx=15, pady=4)
+        ctk.CTkLabel(
+            f_central_dir, text="Dirección de la central:",
+            font=("Arial", 11, "bold"), width=160, anchor="w"
+        ).pack(side="left")
+        ent_central_dir = ctk.CTkEntry(f_central_dir, width=640)
+        ent_central_dir.pack(side="left", padx=5, fill="x", expand=True)
+        ent_central_dir.insert(0, _central_dir_orig)
+        f_central_dist = ctk.CTkFrame(f_central, fg_color="transparent")
+        f_central_dist.pack(fill="x", padx=15, pady=4)
+        ctk.CTkLabel(
+            f_central_dist, text="Distrito:",
+            font=("Arial", 11, "bold"), width=160, anchor="w"
+        ).pack(side="left")
+        ent_central_dist = ctk.CTkEntry(f_central_dist, width=330)
+        ent_central_dist.pack(side="left", padx=5)
+        ent_central_dist.insert(0, _central_dist_orig)
+
+        estado_central = {"resultado": None, "comprobando": False}
+        if _punto_central and _central_tiene_coords:
+            try:
+                _lat_c = float(_punto_central.get("latitud"))
+                _lng_c = float(_punto_central.get("longitud"))
+                _texto_central_ini = (
+                    "✅ Central actual: %s — %s. Coordenadas: %.6f, %.6f"
+                    % (_central_dir_orig, _central_dist_orig, _lat_c, _lng_c))
+                _color_central_ini = "#1e7c2b"
+            except Exception:
+                _texto_central_ini = (
+                    "⚠ La central actual no tiene coordenadas válidas. "
+                    "Comprueba la dirección antes de guardar.")
+                _color_central_ini = "#a04000"
+        elif _punto_central:
+            _texto_central_ini = (
+                "⚠ La central actual no tiene coordenadas comprobadas. "
+                "Pulsa «Comprobar dirección» antes de guardar.")
+            _color_central_ini = "#a04000"
+        else:
+            _texto_central_ini = (
+                "⚠ No se encontró una central activa. Ingresa la dirección y "
+                "el distrito; se creará al guardar.")
+            _color_central_ini = "#a04000"
+        lbl_central_estado = ctk.CTkLabel(
+            f_central, text=_texto_central_ini,
+            font=("Arial", 10, "bold"), text_color=_color_central_ini,
+            justify="left", wraplength=820, anchor="w")
+        lbl_central_estado.pack(anchor="w", padx=15, pady=(4, 2))
+
+        def _invalidar_central(_evento=None):
+            resultado = estado_central.get("resultado")
+            if not resultado:
+                return
+            if (resultado.get("direccion") != ent_central_dir.get().strip()
+                    or resultado.get("distrito")
+                    != ent_central_dist.get().strip()):
+                estado_central["resultado"] = None
+                if not estado_central.get("comprobando"):
+                    lbl_central_estado.configure(
+                        text="⚠ La dirección cambió. Pulsa «Comprobar dirección» "
+                             "antes de guardar.",
+                        text_color="#a04000")
+
+        ent_central_dir.bind("<KeyRelease>", _invalidar_central)
+        ent_central_dist.bind("<KeyRelease>", _invalidar_central)
+
+        def _comprobar_central():
+            if estado_central.get("comprobando"):
+                return
+            direccion = ent_central_dir.get().strip()
+            distrito = ent_central_dist.get().strip()
+            if not direccion or not distrito:
+                messagebox.showwarning(
+                    "Central / punto de partida",
+                    "Escribe la dirección y el distrito de la central.",
+                    parent=v_conf)
+                return
+            if _dm_maps is None:
+                messagebox.showerror(
+                    "Central / punto de partida",
+                    "No se pudo cargar el módulo de mapas.",
+                    parent=v_conf)
+                return
+            clave = ent_google_maps_key.get().strip()
+            if not clave:
+                clave, _origen = _dm_maps.obtener_clave()
+            if not clave:
+                messagebox.showwarning(
+                    "Central / punto de partida",
+                    "No hay token de la API de mapas. Escríbelo en la sección "
+                    "«Motor de mapas» o guárdalo primero.",
+                    parent=v_conf)
+                return
+            estado_central["resultado"] = None
+            estado_central["comprobando"] = True
+            btn_central_check.configure(
+                state="disabled", text="⏳ Comprobando...")
+            lbl_central_estado.configure(
+                text="⏳ Comprobando la dirección con el motor de mapas...",
+                text_color="#1f538d")
+            try:
+                v_conf.update_idletasks()
+            except Exception:
+                pass
+
+            def tarea():
+                try:
+                    respuesta = _dm_maps.geocodificar(
+                        direccion, distrito, clave=clave,
+                        _permitir_fallback=False)
+                    error = ""
+                except Exception as e:
+                    respuesta = None
+                    error = str(e)
+
+                def mostrar():
+                    estado_central["comprobando"] = False
+                    try:
+                        if not v_conf.winfo_exists():
+                            return
+                    except Exception:
+                        return
+                    try:
+                        btn_central_check.configure(
+                            state="normal", text="🔎 Comprobar dirección")
+                    except Exception:
+                        pass
+                    if error:
+                        lbl_central_estado.configure(
+                            text="❌ No se pudo comprobar la dirección: %s" % error,
+                            text_color="#c0392b")
+                        messagebox.showerror(
+                            "Central / punto de partida",
+                            "No se pudo comprobar la dirección:\n%s" % error,
+                            parent=v_conf)
+                        return
+                    if (ent_central_dir.get().strip() != direccion
+                            or ent_central_dist.get().strip() != distrito):
+                        lbl_central_estado.configure(
+                            text="⚠ La dirección cambió mientras se comprobaba. "
+                                 "Pulsa «Comprobar dirección» otra vez.",
+                            text_color="#a04000")
+                        return
+                    estado = str(respuesta.get("estado") or "")
+                    elegido = respuesta.get("elegido") or {}
+                    if estado == "validada":
+                        try:
+                            lat = float(elegido.get("lat"))
+                            lng = float(elegido.get("lng"))
+                        except Exception:
+                            estado = "sin_coordenadas"
+                        else:
+                            normalizada = str(
+                                elegido.get("direccion_normalizada") or
+                                direccion).strip()
+                            estado_central["resultado"] = {
+                                "direccion": direccion,
+                                "distrito": distrito,
+                                "lat": lat,
+                                "lng": lng,
+                                "normalizada": normalizada,
+                            }
+                            lbl_central_estado.configure(
+                                text="✅ Dirección validada: %s · Coordenadas: "
+                                     "%.6f, %.6f. Pulsa «Guardar Todos los "
+                                     "Cambios» para aplicar." % (
+                                         normalizada, lat, lng),
+                                text_color="#1e7c2b")
+                            return
+                    if estado == "revisar":
+                        candidatos = respuesta.get("candidatos") or []
+                        candidato = (candidatos[0].get("direccion_normalizada")
+                                     or "") if candidatos else ""
+                        detalle = ("Photon devolvió una coincidencia que "
+                                   "requiere revisión manual.")
+                        if candidato:
+                            detalle += " Candidato: %s." % candidato
+                        lbl_central_estado.configure(
+                            text="⚠ Dirección no confirmada: " + detalle,
+                            text_color="#a04000")
+                    elif estado == "sin_coordenadas":
+                        lbl_central_estado.configure(
+                            text="❌ El motor marcó la dirección como validada, "
+                                 "pero no devolvió coordenadas. Prueba otra vez.",
+                            text_color="#c0392b")
+                    else:
+                        lbl_central_estado.configure(
+                            text="❌ No se encontró la dirección: %s. Escribe "
+                                 "una dirección y distrito más exactos." % (
+                                     respuesta.get("mensaje") or
+                                     "sin resultado"),
+                            text_color="#c0392b")
+
+                try:
+                    v_conf.after(0, mostrar)
+                except Exception:
+                    mostrar()
+
+            threading.Thread(target=tarea, daemon=True).start()
+
+        btn_central_check = ctk.CTkButton(
+            f_central_dist, text="🔎 Comprobar dirección", width=180, height=30,
+            font=("Arial", 10, "bold"), fg_color="#2980b9",
+            hover_color="#1f618d", command=_comprobar_central)
+        btn_central_check.pack(side="left", padx=(10, 0))
+
         def actualizar_tasas_regimen(choice):
             ent_igv.delete(0, tk.END); ent_renta_m.delete(0, tk.END); ent_renta_a.delete(0, tk.END)
             if "NRUS" in choice:
@@ -5471,6 +5717,48 @@ class ControlGeneralEventos:
                     messagebox.showerror(
                         "Motor de mapas",
                         "No se pudo guardar el token en el llavero del sistema:\n%s" % e,
+                        parent=v_conf)
+                    return
+
+            # La central se valida con el motor de mapas y se guarda en la
+            # base de despacho, no en config_local.json.
+            dir_central = ent_central_dir.get().strip()
+            distrito_central = ent_central_dist.get().strip()
+            if not dir_central or not distrito_central:
+                messagebox.showwarning(
+                    "Central / punto de partida",
+                    "Completa la dirección y el distrito de la central antes "
+                    "de guardar.",
+                    parent=v_conf)
+                return
+            cambio_central = (
+                dir_central != _central_dir_orig
+                or distrito_central != _central_dist_orig)
+            res_central = estado_central.get("resultado")
+            coincide_central = bool(
+                res_central
+                and res_central.get("direccion") == dir_central
+                and res_central.get("distrito") == distrito_central)
+            if (cambio_central or not _central_tiene_coords) and not coincide_central:
+                messagebox.showwarning(
+                    "Central / punto de partida",
+                    "Antes de guardar debes comprobar la dirección de la central "
+                    "con el botón «Comprobar dirección». Esto es obligatorio si "
+                    "la dirección cambió o si la central todavía no tiene "
+                    "coordenadas validadas.",
+                    parent=v_conf)
+                return
+            if coincide_central:
+                try:
+                    import despacho_db as _dm_db_guardar_central
+                    _dm_db_guardar_central.guardar_punto_partida_principal(
+                        dir_central, distrito_central,
+                        res_central.get("lat"), res_central.get("lng"))
+                except Exception as e:
+                    messagebox.showerror(
+                        "Central / punto de partida",
+                        "No se pudo guardar la dirección de la central; no se "
+                        "guardó ningún cambio de configuración:\n%s" % e,
                         parent=v_conf)
                     return
 
