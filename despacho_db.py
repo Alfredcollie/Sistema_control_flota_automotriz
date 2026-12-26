@@ -1481,21 +1481,30 @@ def listar_importaciones(limite=50, conn=None):
         cur = conn.cursor()
         cur.execute(
             """
-            SELECT id, archivo_nombre, usuario, fecha_carga, filas_detectadas,
-                   pedidos_detectados, pedidos_nuevos, pedidos_actualizados,
-                   pedidos_omitidos, pedidos_sin_cambios, estado
-            FROM despacho_importaciones
-            ORDER BY fecha_carga DESC, id DESC LIMIT %s
+        SELECT i.id, i.archivo_nombre, i.usuario, i.fecha_carga,
+               i.filas_detectadas, i.pedidos_detectados, i.pedidos_nuevos,
+               i.pedidos_actualizados, i.pedidos_omitidos,
+               i.pedidos_sin_cambios, i.estado,
+               COALESCE(string_agg(
+                   DISTINCT to_char(p.fecha_entrega, 'DD/MM/YYYY'),
+                   ', ' ORDER BY to_char(p.fecha_entrega, 'DD/MM/YYYY')
+               ), '') AS fechas_entrega
+        FROM despacho_importaciones i
+        LEFT JOIN despacho_pedidos p ON p.id_importacion = i.id
+        GROUP BY i.id
+        ORDER BY i.fecha_carga DESC, i.id DESC
+        LIMIT %s
             """,
             (int(limite),),
         )
         return [
             {
                 "id": r[0], "archivo": r[1], "usuario": r[2],
-                "fecha": r[3], "filas": r[4], "pedidos": r[5],
-                "nuevos": r[6], "actualizados": r[7], "omitidos": r[8],
-                "sin_cambios": r[9], "estado": r[10],
-            }
+            "fecha": r[3], "filas": r[4], "pedidos": r[5],
+            "nuevos": r[6], "actualizados": r[7], "omitidos": r[8],
+            "sin_cambios": r[9], "estado": r[10],
+            "fechas_entrega": r[11] or "",
+        }
             for r in cur.fetchall()
         ]
     except Exception:

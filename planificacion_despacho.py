@@ -6887,25 +6887,32 @@ class PlanificacionDespachoApp:
         except Exception:
             pass
         ctk.CTkLabel(win, text="HISTORIAL DE IMPORTACIONES",
-                     font=("Arial", 15, "bold"), text_color="#1f538d").pack(pady=(12, 8))
+                     font=("Arial", 15, "bold"), text_color="#1f538d").pack(pady=(12, 2))
+        ctk.CTkLabel(
+            win,
+            text="La fecha de carga es cuando se importó el archivo; "
+                 "la fecha de entrega es la del pedido.",
+            font=("Arial", 10), text_color="#6c757d"
+        ).pack(pady=(0, 8))
         marco = ctk.CTkFrame(win, fg_color="transparent")
         marco.pack(fill="both", expand=True, padx=15, pady=(0, 12))
         tabla = ttk.Treeview(
             marco, style="Despacho.Treeview",
-            columns=("fecha", "archivo", "usuario", "filas", "pedidos",
-                     "nuevos", "actualizados", "omitidos", "estado"),
+            columns=("carga", "entrega", "archivo", "usuario", "filas",
+                     "pedidos", "nuevos", "actualizados", "omitidos", "estado"),
             show="headings", height=12, selectmode="browse"
         )
         for clave, titulo_col, ancho, alin in (
-            ("fecha", "Fecha", 130, "center"),
-            ("archivo", "Archivo", 250, "w"),
-            ("usuario", "Usuario", 110, "w"),
-            ("filas", "Filas", 55, "center"),
-            ("pedidos", "Pedidos", 65, "center"),
-            ("nuevos", "Nuevos", 60, "center"),
+            ("carga", "Fecha de carga", 125, "center"),
+            ("entrega", "Fecha de entrega", 115, "center"),
+            ("archivo", "Archivo", 230, "w"),
+            ("usuario", "Usuario", 90, "w"),
+            ("filas", "Filas", 50, "center"),
+            ("pedidos", "Pedidos", 55, "center"),
+            ("nuevos", "Nuevos", 55, "center"),
             ("actualizados", "Actualizados", 85, "center"),
-            ("omitidos", "Omitidos", 65, "center"),
-            ("estado", "Estado", 100, "center"),
+            ("omitidos", "Omitidos", 55, "center"),
+            ("estado", "Estado", 90, "center"),
         ):
             tabla.heading(clave, text=titulo_col)
             tabla.column(clave, width=ancho, anchor=alin, stretch=False)
@@ -6916,6 +6923,7 @@ class PlanificacionDespachoApp:
         for im in imports:
             tabla.insert("", "end", iid=str(im.get("id")), values=(
                 _fecha_hora_lima(im.get("fecha")),
+                im.get("fechas_entrega") or "",
                 im.get("archivo") or "",
                 im.get("usuario") or "",
                 im.get("filas") or 0,
@@ -6941,7 +6949,7 @@ class PlanificacionDespachoApp:
                 return
             iid = seleccion[0]
             valores = tabla.item(iid, "values")
-            archivo = valores[1] if len(valores) > 1 else ""
+            archivo = valores[2] if len(valores) > 2 else ""
             if not messagebox.askyesno(
                     "Eliminar importación",
                     "¿Eliminar COMPLETAMENTE la importación de:\n\n%s\n\n"
