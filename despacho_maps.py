@@ -477,10 +477,12 @@ def geocodificar(direccion, distrito, clave=None, _permitir_fallback=True,
     """Geocodifica una dirección y valida el distrito.
 
     Devuelve un dict con estado 'validada', 'validada_aproximada', 'revisar'
-    o 'sin_resultado'. Exige distrito coincidente. LocationIQ puede marcar
-    ``validada_aproximada`` si coinciden distrito y calle, la dirección sí
-    traía número pero el proveedor no lo devuelve, y ``permitir_aproximada``
-    es verdadero.
+    o 'sin_resultado'. Exige distrito coincidente. Con
+    ``permitir_aproximada=True``, LocationIQ se acepta como ``validada`` si
+    coinciden distrito y calle y la dirección original trae número, aunque
+    el proveedor no devuelva ``house_number``; el candidato conserva la marca
+    ``numero_original_no_confirmado``. ``validada_aproximada`` queda para
+    casos sin número o correcciones aprendidas sin precisión de edificio.
     """
     if MOTOR_MAPAS != "google":
         return _geocodificar_heigit(
@@ -1091,15 +1093,20 @@ def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
             [str(r.get("numero") or ""), formateada]))
         numero_ok = (not nums_in) or bool(nums_in & nums_out)
         confiable = bool(coincide and calle_ok and numero_ok)
-        aproximada = bool(
+        aceptada_por_numero_original = bool(
             permitir_aproximada
             and proveedor == "locationiq"
             and coincide and calle_ok
             and bool(nums_in)
             and not str(r.get("numero") or "").strip()
             and _zona_lima_callao_valida(r.get("componentes") or {}))
-        if confiable:
-            aproximada = False
+        if aceptada_por_numero_original and not confiable:
+            confiable = True
+        # Con la regla del usuario, si coincide calle y distrito y la
+        # dirección original trae número, se acepta como validada aunque
+        # LocationIQ no devuelva house_number. Se conserva la marca para
+        # no presentarla como número confirmado por el proveedor.
+        aproximada = False
         candidato = {
             "lat": lat,
             "lng": lng,
@@ -1114,6 +1121,8 @@ def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
             "distrito_coincide": coincide,
             "confiable": bool(confiable or aproximada),
             "aproximada": aproximada,
+            "numero_original_no_confirmado": bool(
+                aceptada_por_numero_original and not numero_ok),
             "torre_verificada": False,
             "componentes": r.get("componentes") or {},
             "proveedor": str(r.get("proveedor") or proveedor or "photon"),
@@ -1135,7 +1144,13 @@ def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
         "LocationIQ" if proveedor == "locationiq" else
         ("Photon" if proveedor == "photon" else str(proveedor)))
     if estado == "validada":
-        mensaje = "Dirección validada con %s." % nombre_proveedor
+        if ((elegido or {}).get("numero_original_no_confirmado")):
+            mensaje = (
+                "Dirección validada con %s: coinciden calle, distrito y "
+                "número de la dirección original; el proveedor no devolvió "
+                "el número de puerta." % nombre_proveedor)
+        else:
+            mensaje = "Dirección validada con %s." % nombre_proveedor
     elif estado == "validada_aproximada":
         mensaje = (
             "Dirección validada de forma aproximada con %s: coinciden "
@@ -1153,6 +1168,8 @@ def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
         "mensaje": mensaje,
         "proveedor": proveedor,
         "aproximada": estado == "validada_aproximada",
+        "numero_original_no_confirmado": bool(
+            (elegido or {}).get("numero_original_no_confirmado")),
     }
     return _aplicar_direccion_completada(direccion, resultado)
 

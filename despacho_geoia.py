@@ -26,7 +26,7 @@ _NO_CALLE = re.compile(
 
 # Se incrementa cuando cambia el criterio de corrección; los resultados
 # revisados guardados con una versión anterior se vuelven a intentar.
-VERSION_CORRECCION = 9
+VERSION_CORRECCION = 10
 
 
 def _variantes_tipo_via(direccion):
@@ -163,7 +163,10 @@ def _resultado_correccion_aprendida(direccion, distrito, aprendida):
     if not completada:
         completada = corregida
     precision = str(aprendida.get("precision") or "").strip()
-    aproximada = precision not in ("ROOFTOP", "RANGE_INTERPOLATED", "MANUAL")
+    precision_exacta = precision in ("ROOFTOP", "RANGE_INTERPOLATED", "MANUAL")
+    aceptada_por_numero_original = bool(
+        not precision_exacta and calle and gm._numeros_calle(direccion))
+    aproximada = not precision_exacta and not aceptada_por_numero_original
     estado = "validada_aproximada" if aproximada else "validada"
     elegido = {
         "lat": lat, "lng": lng, "place_id": "",
@@ -174,6 +177,7 @@ def _resultado_correccion_aprendida(direccion, distrito, aprendida):
         "numero": "", "calle": calle, "nombre": "",
         "precision": precision or "APROXIMADA",
         "partial_match": aproximada,
+        "numero_original_no_confirmado": aceptada_por_numero_original,
         "distrito_coincide": True,
         "confiable": True, "aproximada": aproximada,
         "torre_verificada": True, "componentes": {},
@@ -185,11 +189,16 @@ def _resultado_correccion_aprendida(direccion, distrito, aprendida):
     resultado = {
         "estado": estado, "elegido": elegido, "candidatos": [elegido],
         "mensaje": (
-            "Dirección validada mediante una corrección aprendida."
-            if estado == "validada" else
+            "Dirección validada mediante una corrección aprendida: "
+            "coinciden calle, distrito y número de la dirección original; "
+            "el proveedor no confirmó el número de puerta."
+            if aceptada_por_numero_original else
+            ("Dirección validada mediante una corrección aprendida."
+             if estado == "validada" else
             "Dirección validada de forma aproximada mediante una "
-            "corrección aprendida."),
+            "corrección aprendida.")),
         "proveedor": "aprendida", "aproximada": aproximada,
+        "numero_original_no_confirmado": aceptada_por_numero_original,
         "direccion_completada": completada,
         "complementada": elegido["complementada"],
         "consulta": "%s, %s" % (direccion, distrito),

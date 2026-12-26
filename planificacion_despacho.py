@@ -107,7 +107,7 @@ FILTROS_ENTREGA_PRINCIPAL = (
 )
 FILTROS_UBICACION_PRINCIPAL = (
     "Todas", "Por revisar", "Sin resultado / pendiente",
-    "Aproximada", "Validada exacta",
+    "Aproximada", "Validada",
 )
 FILTROS_ASIGNACION_PRINCIPAL = (
     "Todas", "Con móvil asignado", "Sin móvil asignado",
@@ -776,7 +776,7 @@ class PlanificacionDespachoApp:
                         r for r in filas
                         if str(r.get("ubicacion_estado") or "").strip().lower()
                         == "validada_aproximada"]
-                elif filtro_ubicacion == "Validada exacta":
+                elif filtro_ubicacion == "Validada":
                     filas = [
                         r for r in filas
                         if str(r.get("ubicacion_estado") or "").strip().lower()
@@ -4702,7 +4702,7 @@ class PlanificacionDespachoApp:
             base_ok = estado.get("base_ok") or 0
             base_total = estado.get("base_total") or 0
             texto = (
-                "Validadas exactas: %d\nValidadas aproximadas: %d\n"
+                "Validadas: %d\nValidadas aproximadas: %d\n"
                 "Por revisar: %d\nSin resultado: %d\nErrores: %d\n"
                 "Correcciones automáticas aplicadas: %d\n"
                 "Punto de partida validado: %d de %d"
@@ -4712,7 +4712,7 @@ class PlanificacionDespachoApp:
                    estado.get("corregidas", 0),
                    base_ok, base_total))
             self.lbl_estado.configure(
-                text="Geocodificación terminada: %d exactas, %d aproximadas, "
+                text="Geocodificación terminada: %d validadas, %d aproximadas, "
                      "%d por revisar."
                      % (c.get("validada", 0),
                         c.get("validada_aproximada", 0),
