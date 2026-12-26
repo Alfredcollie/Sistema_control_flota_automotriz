@@ -1363,6 +1363,10 @@ class PlanificacionDespachoApp:
             menu.add_command(
                 label="👁 Ver contenido de pedido",
                 command=self.abrir_detalle)
+            if _direccion_visible_pedido(p):
+                menu.add_command(
+                    label="🔎 Buscar dirección en Google Maps",
+                    command=lambda f=fila: self._buscar_direccion_en_google(f))
             if _direccion_es_complementada(p):
                 menu.add_command(
                     label="📄 Ver dirección original",
@@ -1403,6 +1407,21 @@ class PlanificacionDespachoApp:
         messagebox.showinfo(
             "Dirección original", texto,
             parent=self.winfo_toplevel())
+
+    def _buscar_direccion_en_google(self, fila):
+        p = self._filas_por_iid.get(fila) or {}
+        if not p:
+            return
+        direccion = _direccion_visible_pedido(p)
+        if not direccion:
+            messagebox.showwarning(
+                "Google Maps", "El pedido no tiene una dirección para buscar.",
+                parent=self.winfo_toplevel())
+            return
+        self._abrir_en_google_maps(
+            direccion=direccion,
+            distrito=str(p.get("distrito") or ""),
+            usar_coords=False)
 
     def _cancelar_pedido(self, fila):
         p = self._filas_por_iid.get(fila) or {}
