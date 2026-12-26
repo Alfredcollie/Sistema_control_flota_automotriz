@@ -80,6 +80,28 @@ def _normalizar_texto_busqueda(valor):
     return " ".join(texto.casefold().split())
 
 
+def _direccion_completada_pedido(pedido):
+    pedido = pedido or {}
+    ub = pedido.get("ubicacion") or {}
+    return str(
+        pedido.get("direccion_completada")
+        or ub.get("direccion_completada") or "").strip()
+
+
+def _direccion_visible_pedido(pedido):
+    return (_direccion_completada_pedido(pedido)
+            or str((pedido or {}).get("direccion") or "").strip())
+
+
+def _direccion_es_complementada(pedido):
+    original = str((pedido or {}).get("direccion") or "").strip()
+    completada = _direccion_completada_pedido(pedido)
+    return bool(
+        original and completada
+        and google_maps.normalizar_texto(original)
+        != google_maps.normalizar_texto(completada))
+
+
 FILTROS_ENTREGA_PRINCIPAL = (
     "Todos", "Entregados", "Por entregar", "Asignados sin entregar",
 )
@@ -544,7 +566,8 @@ class PlanificacionDespachoApp:
             r.get("numero_pedido"), _fecha_visible(r.get("fecha_entrega")),
             _hora_visible(r.get("hora_comprometida")),
             r.get("cliente_nombre"), _contacto(r), r.get("distrito"),
-            r.get("direccion"), r.get("referencia"),
+            r.get("direccion"), r.get("direccion_completada"),
+            r.get("referencia"),
             str(r.get("lineas") or ""), str(r.get("unidades") or ""),
             str(r.get("bultos") or ""), movil, self._texto_ruta_tabla(r),
             r.get("estado") or "",
@@ -758,6 +781,7 @@ class PlanificacionDespachoApp:
         sin_contacto = 0
         ubic_revisar = 0
         ubic_aproximada = 0
+        dir_completadas = 0
         for r in filas:
             iid = str(r["id"])
             self._filas_por_iid[iid] = r
@@ -772,6 +796,10 @@ class PlanificacionDespachoApp:
                 sin_movil += 1
             if not (r.get("contacto_nombre") or r.get("contacto_telefono")):
                 sin_contacto += 1
+            direccion_mostrada = _direccion_visible_pedido(r)
+            if _direccion_es_complementada(r):
+                direccion_mostrada += "  ·  ✓ completada"
+                dir_completadas += 1
             tags = ("sin_movil",) if not r.get("placa") else ("con_movil",)
             if str(r.get("ubicacion_estado") or "") == "revisar":
                 tags = ("ubicacion_revisar",)
@@ -788,7 +816,7 @@ class PlanificacionDespachoApp:
                     r.get("cliente_nombre") or "",
                     _contacto(r),
                     r.get("distrito") or "",
-                    r.get("direccion") or "",
+                    direccion_mostrada,
                     r.get("lineas") or 0,
                     ("%g" % float(r.get("unidades") or 0)),
                     str(r.get("bultos") or 0),
@@ -813,9 +841,10 @@ class PlanificacionDespachoApp:
             text="Pedidos: %d   ·   Asignados: %d   ·   Sin móvil: %d   ·   "
                  "Móviles de despacho: %d   ·   Sin contacto: %d   ·   "
                  "Ubicación por revisar: %d   ·   Ubicación aproximada: %d"
+                 "   ·   Direcciones completadas: %d"
                  % (len(filas), len(filas) - sin_movil, sin_movil,
                     len(self._moviles_despacho), sin_contacto, ubic_revisar,
-                    ubic_aproximada)
+                    ubic_aproximada, dir_completadas)
         )
         self.lbl_cantidad_items.configure(
             text="Mostrando: %d pedido%s" % (
@@ -1290,6 +1319,10 @@ class PlanificacionDespachoApp:
             menu.add_command(
                 label="👁 Ver contenido de pedido",
                 command=self.abrir_detalle)
+            if _direccion_es_complementada(p):
+                menu.add_command(
+                    label="📄 Ver dirección original",
+                    command=lambda f=fila: self._ver_direccion_original(f))
             menu.add_separator()
             if p.get("id_vehiculo") is not None:
                 menu.add_command(
@@ -1312,6 +1345,20 @@ class PlanificacionDespachoApp:
                     pass
         except Exception:
             pass
+
+    def _ver_direccion_original(self, fila):
+        p = self._filas_por_iid.get(fila) or {}
+        if not p:
+            return
+        original = str(p.get("direccion") or "").strip()
+        completada = _direccion_completada_pedido(p)
+        texto = "Dirección original registrada:\n\n%s" % (original or "—")
+        if completada:
+            texto += ("\n\nDirección completada que usa el sistema:\n\n%s"
+                      % completada)
+        messagebox.showinfo(
+            "Dirección original", texto,
+            parent=self.winfo_toplevel())
 
     def _cancelar_pedido(self, fila):
         p = self._filas_por_iid.get(fila) or {}
@@ -4150,10 +4197,8 @@ class PlanificacionDespachoApp:
             h = google_maps.hash_consulta(consulta)
             res = db.obtener_cache_geocodificacion(h)
             if (not res
-                    or (str(res.get("estado") or "") in (
-                            "revisar", "sin_resultado")
-                        and res.get("version_correccion")
-                        != geoia.VERSION_CORRECCION)):
+                    or res.get("version_correccion")
+                    != geoia.VERSION_CORRECCION):
                 res = geoia.geocodificar_con_correccion(
                     direccion, distrito, clave)
                 db.guardar_cache_geocodificacion(h, consulta, res)
@@ -4446,11 +4491,9 @@ class PlanificacionDespachoApp:
                         p.get("direccion"), p.get("distrito"))
                     h = google_maps.hash_consulta(consulta)
                     res = db.obtener_cache_geocodificacion(h)
-                    if (not res or (
-                            str(res.get("estado") or "") in (
-                                "revisar", "sin_resultado")
-                            and res.get("version_correccion")
-                            != geoia.VERSION_CORRECCION)):
+                    if (not res
+                            or res.get("version_correccion")
+                            != geoia.VERSION_CORRECCION):
                         res = geoia.geocodificar_con_correccion(
                             p.get("direccion"), p.get("distrito"), clave)
                         db.guardar_cache_geocodificacion(h, consulta, res)
@@ -6466,6 +6509,17 @@ class PlanificacionDespachoApp:
             estado_ub += " (pin manual)"
         if ub.get("precision"):
             estado_ub += " · " + str(ub.get("precision"))
+        dir_original = str(pedido.get("direccion") or "").strip()
+        dir_completada = _direccion_completada_pedido(pedido)
+        if _direccion_es_complementada(pedido):
+            campos_direccion = [
+                ("Dirección (completada por Internet)", dir_completada),
+                ("Dirección original (registrada)", dir_original),
+            ]
+        else:
+            campos_direccion = [
+                ("Dirección", dir_original or dir_completada),
+            ]
         campos = [
             ("Nro Pedido", pedido.get("numero_pedido")),
             ("Fecha de entrega", _fecha_visible(pedido.get("fecha_entrega"))),
@@ -6475,7 +6529,7 @@ class PlanificacionDespachoApp:
             ("Código cliente", pedido.get("cliente_codigo")),
             ("Nombre de contacto", pedido.get("contacto_nombre")),
             ("Teléfono", pedido.get("contacto_telefono")),
-            ("Dirección", pedido.get("direccion")),
+        ] + campos_direccion + [
             ("Distrito", pedido.get("distrito")),
             ("Referencia", pedido.get("referencia")),
             ("Estado", pedido.get("estado")),

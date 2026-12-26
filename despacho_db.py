@@ -150,6 +150,7 @@ DDL = (
         id_pedido BIGINT PRIMARY KEY REFERENCES despacho_pedidos(id)
             ON DELETE CASCADE,
         direccion_normalizada TEXT,
+        direccion_completada TEXT,
         latitud NUMERIC(12, 8),
         longitud NUMERIC(12, 8),
         place_id TEXT,
@@ -215,6 +216,8 @@ DDL = (
     "ALTER TABLE despacho_rutas ADD COLUMN IF NOT EXISTS viaje_num INTEGER",
     "ALTER TABLE despacho_vehiculo_perfil ADD COLUMN IF NOT EXISTS "
     "max_pedidos_viaje INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE despacho_ubicaciones ADD COLUMN IF NOT EXISTS "
+    "direccion_completada TEXT",
     """
     CREATE TABLE IF NOT EXISTS despacho_ruta_paradas (
         id BIGSERIAL PRIMARY KEY,
@@ -965,7 +968,8 @@ def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
                    vp.tipo_unidad, COALESCE(p.bultos, 0),
                    u.latitud, u.longitud,
                    rt.ruta_id, rt.ruta_bloque, rt.ruta_viaje, rt.ruta_orden,
-                   u.estado, rt.ruta_salida, p.referencia
+                   u.estado, rt.ruta_salida, p.referencia,
+                   u.direccion_completada
             FROM despacho_pedidos p
             LEFT JOIN (
                 SELECT id_pedido, COUNT(*) AS lineas, SUM(cantidad) AS unidades
@@ -994,6 +998,7 @@ def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
                     p.numero_pedido ILIKE %s OR
                     COALESCE(p.cliente_nombre, '') ILIKE %s OR
                     COALESCE(p.direccion, '') ILIKE %s OR
+                    COALESCE(u.direccion_completada, '') ILIKE %s OR
                     COALESCE(p.distrito, '') ILIKE %s OR
                     COALESCE(p.contacto_nombre, '') ILIKE %s OR
                     COALESCE(p.contacto_telefono, '') ILIKE %s OR
@@ -1001,7 +1006,7 @@ def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
                 )
             """
             patron = "%" + texto_busqueda + "%"
-            params.extend([patron] * 7)
+            params.extend([patron] * 8)
         if id_vehiculo is not None:
             try:
                 filtro = int(id_vehiculo)
@@ -1039,6 +1044,7 @@ def listar_pedidos(texto_busqueda="", limite=2000, conn=None,
                 "ubicacion_estado": r[24] or "pendiente",
                 "ruta_salida": r[25] or "",
                 "referencia": r[26] or "",
+                "direccion_completada": r[27] or "",
             }
             for r in filas
         ]
@@ -1246,7 +1252,7 @@ def cargar_pedido(id_pedido, conn=None):
             """
             SELECT latitud, longitud, direccion_normalizada, distrito_detectado,
                    precision, estado, COALESCE(pin_manual, FALSE),
-                   validado_por, validado_en
+                   validado_por, validado_en, direccion_completada
             FROM despacho_ubicaciones
             WHERE id_pedido = %s
             """,
@@ -1263,6 +1269,7 @@ def cargar_pedido(id_pedido, conn=None):
                 "pin_manual": bool(u[6]),
                 "validado_por": u[7] or "",
                 "validado_en": u[8],
+                "direccion_completada": u[9] or "",
             }
         else:
             pedido["ubicacion"] = {}
@@ -1298,7 +1305,8 @@ def listar_pedidos_para_ruta(conn=None, ids_pedido=None):
                    p.distrito, p.direccion, p.estado, p.id_vehiculo,
                    f.placa, u.estado, u.latitud, u.longitud,
                    u.direccion_normalizada, u.precision,
-                   COALESCE(u.pin_manual, FALSE), COALESCE(p.bultos, 0)
+                   COALESCE(u.pin_manual, FALSE), COALESCE(p.bultos, 0),
+                   u.direccion_completada
             FROM despacho_pedidos p
             LEFT JOIN flota_vehiculos f ON f.id = p.id_vehiculo
             LEFT JOIN despacho_ubicaciones u ON u.id_pedido = p.id
@@ -1335,6 +1343,7 @@ def listar_pedidos_para_ruta(conn=None, ids_pedido=None):
                 "direccion_normalizada": r[14], "precision": r[15],
                 "pin_manual": bool(r[16]),
                 "bultos": int(r[17] or 0),
+                "direccion_completada": r[18] or "",
             }
             for r in cur.fetchall()
         ]
@@ -1394,7 +1403,7 @@ def listar_rutas_activas_para_recorrido(conn=None):
                    p.cliente_nombre, p.contacto_nombre, p.contacto_telefono,
                    p.hora_comprometida, p.referencia, COALESCE(p.bultos, 0),
                    p.distrito, s.llegada, s.fin_entrega, p.observaciones,
-                   p.estado
+                   p.estado, u.direccion_completada
             FROM despacho_ruta_paradas s
             JOIN despacho_pedidos p ON p.id = s.id_pedido
             LEFT JOIN despacho_ubicaciones u ON u.id_pedido = s.id_pedido
@@ -1409,7 +1418,10 @@ def listar_rutas_activas_para_recorrido(conn=None):
                 continue
             ruta["paradas"].append({
                 "orden": s[1], "id_pedido": int(s[2]),
-                "numero_pedido": s[3], "direccion": s[4] or "",
+                "numero_pedido": s[3],
+                "direccion": s[19] or s[4] or "",
+                "direccion_original": s[4] or "",
+                "direccion_completada": s[19] or "",
                 "latitud": s[5], "longitud": s[6],
                 "ubicacion_estado": s[7] or "pendiente",
                 "cliente_nombre": s[8] or "",
@@ -2882,6 +2894,7 @@ def guardar_validacion_manual_ubicacion(id_pedido, direccion, distrito,
                 estado = 'validada',
                 componentes = '{}'::jsonb,
                 place_id = NULL,
+                direccion_completada = NULL,
                 pin_manual = TRUE,
                 validado_por = EXCLUDED.validado_por,
                 validado_en = NOW(),
@@ -3171,14 +3184,15 @@ def guardar_geocodificacion_pedido(id_pedido, resultado, conn=None):
         cur.execute(
             """
             INSERT INTO despacho_ubicaciones
-                (id_pedido, direccion_normalizada, latitud, longitud, place_id,
-                 distrito_detectado, precision, estado, componentes, pin_manual,
-                 validado_en, actualizado_en)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, FALSE,
+                (id_pedido, direccion_normalizada, direccion_completada,
+                 latitud, longitud, place_id, distrito_detectado, precision,
+                 estado, componentes, pin_manual, validado_en, actualizado_en)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, FALSE,
                     CASE WHEN %s IN ('validada', 'validada_aproximada')
                          THEN NOW() ELSE NULL END, NOW())
             ON CONFLICT (id_pedido) DO UPDATE SET
                 direccion_normalizada = EXCLUDED.direccion_normalizada,
+                direccion_completada = EXCLUDED.direccion_completada,
                 latitud = EXCLUDED.latitud,
                 longitud = EXCLUDED.longitud,
                 place_id = EXCLUDED.place_id,
@@ -3193,6 +3207,7 @@ def guardar_geocodificacion_pedido(id_pedido, resultado, conn=None):
             (
                 int(id_pedido),
                 elegido.get("direccion_normalizada") or None,
+                elegido.get("direccion_completada") or "",
                 elegido.get("lat"), elegido.get("lng"),
                 elegido.get("place_id") or None,
                 elegido.get("distrito_detectado") or None,

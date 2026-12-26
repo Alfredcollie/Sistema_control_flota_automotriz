@@ -163,6 +163,10 @@ _MARCAS_FIN_DIRECCION = re.compile(
     r"ALTURA|ESQUINA|ESQ|CRUCE|CUADRA|CDRA)\b",
     flags=re.IGNORECASE,
 )
+_MARCAS_UNIDAD = re.compile(
+    r"\b(?:TORRE|EDIFICIO|EDIF|CONDOMINIO|BLOCK|BLOQUE|MZ|MANZANA|LOTE)\b",
+    flags=re.IGNORECASE,
+)
 
 
 def direccion_para_reintento(direccion):
@@ -992,6 +996,54 @@ def _zona_lima_callao_valida(componentes):
     return True
 
 
+def _sufijo_con_numero(direccion):
+    """Devuelve el número y todo lo que sigue (dpto., interior, etc.)."""
+    texto = str(direccion or "").strip()
+    if not texto:
+        return ""
+    base = _MARCAS_FIN_DIRECCION.split(texto, maxsplit=1)[0]
+    unidad = _MARCAS_UNIDAD.search(base)
+    if unidad and re.search(r"\d", base[:unidad.start()]):
+        base = base[:unidad.start()]
+    base = base.strip(" ,.;-/")
+    coincide = re.search(
+        r"(\d+[A-Za-z]?(?:-[A-Za-z0-9]+)?)\s*$", base)
+    if not coincide:
+        return ""
+    return texto[coincide.start():].strip(" ,.;-/")
+
+
+def _componer_direccion_completada(direccion, candidato):
+    """Calle oficial del geocodificador + número/dpto. de la dirección original."""
+    calle = str((candidato or {}).get("calle") or "").strip(" ,.;-/")
+    sufijo = _sufijo_con_numero(direccion)
+    if not calle or not sufijo:
+        return ""
+    return re.sub(r"\s+", " ", "%s %s" % (calle, sufijo)).strip(" ,.;-/")
+
+
+def _es_direccion_complementada(direccion, completada):
+    return bool(
+        completada
+        and normalizar_texto(completada) != normalizar_texto(direccion))
+
+
+def _aplicar_direccion_completada(direccion, resultado):
+    """Recalcula la dirección completada usando el texto original completo."""
+    elegido = (resultado or {}).get("elegido") or None
+    completada = (
+        _componer_direccion_completada(direccion, elegido)
+        if elegido else "")
+    if elegido is not None:
+        elegido["direccion_completada"] = completada
+        elegido["complementada"] = _es_direccion_complementada(
+            direccion, completada)
+    resultado["direccion_completada"] = completada
+    resultado["complementada"] = bool(
+        elegido and elegido.get("complementada"))
+    return resultado
+
+
 def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
                                          proveedor="photon",
                                          permitir_aproximada=True):
@@ -1007,10 +1059,8 @@ def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
             continue
         formateada = str(r.get("direccion_normalizada") or "").strip()
         distrito_det = str(r.get("distrito_detectado") or "").strip()
-        coincide = _distrito_coincide(distrito, distrito_det, formateada)
-        if proveedor == "locationiq":
-            coincide = _distrito_coincide_estricto(
-                distrito, distrito_det, formateada)
+        coincide = _distrito_coincide_estricto(
+            distrito, distrito_det, formateada)
         tokens_in = _tokens_calle(direccion)
         tokens_out = _tokens_calle(" ".join(
             [formateada, str(r.get("calle") or ""),
@@ -1076,7 +1126,7 @@ def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
                    "manual." % nombre_proveedor)
     else:
         mensaje = "%s no encontró la dirección." % nombre_proveedor
-    return {
+    resultado = {
         "estado": estado,
         "elegido": elegido,
         "candidatos": candidatos,
@@ -1084,6 +1134,7 @@ def _evaluar_resultados_geocodificacion(direccion, distrito, resultados,
         "proveedor": proveedor,
         "aproximada": estado == "validada_aproximada",
     }
+    return _aplicar_direccion_completada(direccion, resultado)
 
 
 def _geocodificar_locationiq(direccion, distrito, clave=None,
@@ -1127,6 +1178,7 @@ def _geocodificar_locationiq_flexible(direccion, distrito, clave=None,
     except ErrorMaps:
         return original
     if _prioridad_geocodificacion(reintento) > _prioridad_geocodificacion(original):
+        reintento = _aplicar_direccion_completada(direccion, reintento)
         reintento["consulta_principal"] = original.get("consulta") or ""
         reintento["direccion_reintento"] = limpia
         reintento["estado_con_direccion_original"] = original.get("estado") or ""

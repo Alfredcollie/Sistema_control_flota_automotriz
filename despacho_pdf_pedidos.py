@@ -188,7 +188,9 @@ def _bloque_pedido(parada, numero, st):
     cliente = parada.get("cliente_nombre") or ""
     contacto = parada.get("contacto_nombre") or ""
     telefono = parada.get("contacto_telefono") or ""
-    direccion = parada.get("direccion") or ""
+    direccion = (parada.get("direccion_completada")
+                 or parada.get("direccion") or "")
+    direccion_original = parada.get("direccion_original") or ""
     distrito = parada.get("distrito") or ""
     referencia = parada.get("referencia") or ""
 
@@ -213,10 +215,20 @@ def _bloque_pedido(parada, numero, st):
     direccion_txt = _safe(direccion) or "—"
     if distrito:
         direccion_txt += " &nbsp;·&nbsp; " + _safe(distrito)
+    direccion_cambio = bool(
+        direccion_original.strip().casefold()
+        and direccion_original.strip().casefold()
+        != direccion.strip().casefold())
+    etiqueta_direccion = "Dirección (completada)" if direccion_cambio else "Dirección"
     filas.append([_parrafo(
-        "<b>Dirección:</b> %s" % direccion_txt, st["dato"]),
+        "<b>%s:</b> %s" % (etiqueta_direccion, direccion_txt), st["dato"]),
         "", ""])
     spans.append((0, len(filas) - 1, 2, len(filas) - 1))
+    if direccion_cambio:
+        filas.append([_parrafo(
+            "<b>Dirección original (registrada):</b> %s"
+            % _safe(direccion_original), st["nota"]), "", ""])
+        spans.append((0, len(filas) - 1, 2, len(filas) - 1))
     if referencia:
         filas.append([_parrafo(
             "<b>Referencia:</b> %s" % _safe(referencia), st["dato"]), "", ""])
