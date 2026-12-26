@@ -3154,6 +3154,22 @@ def guardar_correccion_aprendida(direccion_original, distrito,
     direccion_corregida = str(direccion_corregida or "").strip()
     if not direccion_original or not distrito or not direccion_corregida:
         raise ValueError("La dirección original, el distrito y la corrección son obligatorios.")
+    # Una corrección solo se aprende si la dirección corregida pertenece
+    # realmente al mismo distrito. El geocodificador ya exige coincidencia
+    # estricta de distrito para aceptar un candidato.
+    from despacho_maps import geocodificar as geocodificar_maps
+    try:
+        validacion = geocodificar_maps(
+            direccion_corregida, distrito, permitir_aproximada=True)
+    except Exception as e:
+        raise ValueError(
+            "No se pudo validar la dirección corregida con el distrito: %s" % e)
+    if (str(validacion.get("estado") or "") not in (
+            "validada", "validada_aproximada")
+            or not validacion.get("elegido")):
+        raise ValueError(
+            "La dirección corregida no pertenece al distrito %s o no se pudo "
+            "confirmar con el geocodificador." % distrito)
     propia = conn is None
     if propia:
         conn = conectar_db(silencioso=True)

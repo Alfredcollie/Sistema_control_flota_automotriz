@@ -6684,8 +6684,9 @@ class PlanificacionDespachoApp:
             "Dirección original:\n%s\n\n"
             "Escribe la dirección correcta. Se aplicará automáticamente a "
             "futuros pedidos con la misma dirección original y distrito. "
-            "No cambia la dirección original ni el pin."
-            % (original or "—"),
+            "Se verificará que pertenezca al distrito %s. No cambia la "
+            "dirección original ni el pin."
+            % (original or "—", distrito),
             initialvalue=actual,
             parent=self.winfo_toplevel())
         if nueva is None:
