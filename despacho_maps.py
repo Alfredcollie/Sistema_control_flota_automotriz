@@ -164,7 +164,8 @@ _MARCAS_FIN_DIRECCION = re.compile(
     flags=re.IGNORECASE,
 )
 _MARCAS_UNIDAD = re.compile(
-    r"\b(?:TORRE|EDIFICIO|EDIF|CONDOMINIO|BLOCK|BLOQUE|MZ|MANZANA|LOTE)\b",
+    r"\b(?:TORRE|EDIFICIO|EDIF|CONDOMINIO|BLOCK|BLOQUE|MZ|MANZANA|LOTE|"
+    r"CHALET|CASA)\b",
     flags=re.IGNORECASE,
 )
 
@@ -996,11 +997,11 @@ def _zona_lima_callao_valida(componentes):
     return True
 
 
-def _sufijo_con_numero(direccion):
-    """Devuelve el número y todo lo que sigue (dpto., interior, etc.)."""
+def _partes_direccion_numero(direccion):
+    """Devuelve (calle, sufijo con número y todo lo que sigue)."""
     texto = str(direccion or "").strip()
     if not texto:
-        return ""
+        return "", ""
     base = _MARCAS_FIN_DIRECCION.split(texto, maxsplit=1)[0]
     unidad = _MARCAS_UNIDAD.search(base)
     if unidad and re.search(r"\d", base[:unidad.start()]):
@@ -1009,8 +1010,20 @@ def _sufijo_con_numero(direccion):
     coincide = re.search(
         r"(\d+[A-Za-z]?(?:-[A-Za-z0-9]+)?)\s*$", base)
     if not coincide:
-        return ""
-    return texto[coincide.start():].strip(" ,.;-/")
+        return "", ""
+    calle = base[:coincide.start()].strip(" ,.;-/")
+    sufijo = texto[coincide.start():].strip(" ,.;-/")
+    return calle, sufijo
+
+
+def _sufijo_con_numero(direccion):
+    """Devuelve el número y todo lo que sigue (dpto., interior, etc.)."""
+    return _partes_direccion_numero(direccion)[1]
+
+
+def _calle_sin_numero(direccion):
+    """Devuelve el nombre de la vía antes del número de puerta."""
+    return _partes_direccion_numero(direccion)[0]
 
 
 def _componer_direccion_completada(direccion, candidato):

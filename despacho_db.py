@@ -3043,7 +3043,8 @@ def obtener_correccion_direccion(direccion, distrito, conn=None):
         cur = conn.cursor()
         cur.execute(
             """
-            SELECT direccion_corregida, origen, latitud, longitud, precision
+            SELECT direccion_corregida, origen, latitud, longitud, precision,
+                   direccion_normalizada
             FROM despacho_correcciones_direccion
             WHERE clave_original = %s
             """,
@@ -3065,6 +3066,7 @@ def obtener_correccion_direccion(direccion, distrito, conn=None):
         return {
             "direccion_corregida": r[0], "origen": r[1],
             "latitud": r[2], "longitud": r[3], "precision": r[4],
+            "direccion_normalizada": r[5] or "",
         }
     except Exception:
         if propia:
@@ -3134,6 +3136,98 @@ def guardar_correccion_direccion(direccion_original, distrito,
             except Exception:
                 pass
         return False
+    finally:
+        if propia:
+            liberar_conexion(conn)
+
+
+def guardar_correccion_aprendida(direccion_original, distrito,
+                                  direccion_corregida, latitud=None,
+                                  longitud=None, precision=None,
+                                  direccion_normalizada=None, origen="manual",
+                                  conn=None):
+    """Guarda una corrección indicada por el usuario y la aplica a los existentes."""
+    from conexion import conectar_db, liberar_conexion
+
+    direccion_original = str(direccion_original or "").strip()
+    distrito = str(distrito or "").strip()
+    direccion_corregida = str(direccion_corregida or "").strip()
+    if not direccion_original or not distrito or not direccion_corregida:
+        raise ValueError("La dirección original, el distrito y la corrección son obligatorios.")
+    propia = conn is None
+    if propia:
+        conn = conectar_db(silencioso=True)
+    if conn is None:
+        raise ValueError("No hay conexión con Supabase.")
+    try:
+        clave = _clave_correccion_direccion(direccion_original, distrito)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO despacho_correcciones_direccion
+                (clave_original, direccion_original, distrito,
+                 direccion_corregida, origen, latitud, longitud, place_id,
+                 precision, direccion_normalizada, usos, creado_en,
+                 actualizado_en)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, NULL, %s, %s, 1, NOW(), NOW())
+            ON CONFLICT (clave_original) DO UPDATE SET
+                direccion_original = EXCLUDED.direccion_original,
+                distrito = EXCLUDED.distrito,
+                direccion_corregida = EXCLUDED.direccion_corregida,
+                origen = EXCLUDED.origen,
+                latitud = EXCLUDED.latitud,
+                longitud = EXCLUDED.longitud,
+                precision = EXCLUDED.precision,
+                direccion_normalizada = EXCLUDED.direccion_normalizada,
+                usos = despacho_correcciones_direccion.usos + 1,
+                actualizado_en = NOW()
+            """,
+            (
+                clave, direccion_original, distrito, direccion_corregida,
+                str(origen or "manual"),
+                float(latitud) if latitud is not None else None,
+                float(longitud) if longitud is not None else None,
+                precision, direccion_normalizada,
+            ),
+        )
+        # La próxima geocodificación de esta dirección debe releer la corrección.
+        try:
+            from despacho_maps import construir_consulta, hash_consulta
+            consulta = construir_consulta(direccion_original, distrito)
+            cur.execute(
+                "DELETE FROM despacho_geocache WHERE hash_consulta = %s",
+                (hash_consulta(consulta),),
+            )
+        except Exception:
+            pass
+        actualizados = 0
+        cur.execute("SELECT id, direccion, distrito FROM despacho_pedidos")
+        for id_pedido, direccion_pedido, distrito_pedido in cur.fetchall():
+            if _clave_correccion_direccion(
+                    direccion_pedido, distrito_pedido) != clave:
+                continue
+            cur.execute(
+                """
+                UPDATE despacho_ubicaciones
+                SET direccion_completada = %s, actualizado_en = NOW()
+                WHERE id_pedido = %s
+                """,
+                (direccion_corregida, int(id_pedido)),
+            )
+            actualizados += cur.rowcount
+        if propia:
+            conn.commit()
+        return {
+            "direccion_corregida": direccion_corregida,
+            "pedidos_actualizados": actualizados,
+        }
+    except Exception:
+        if propia:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        raise
     finally:
         if propia:
             liberar_conexion(conn)

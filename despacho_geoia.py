@@ -26,7 +26,7 @@ _NO_CALLE = re.compile(
 
 # Se incrementa cuando cambia el criterio de corrección; los resultados
 # revisados guardados con una versión anterior se vuelven a intentar.
-VERSION_CORRECCION = 7
+VERSION_CORRECCION = 8
 
 
 def _variantes_tipo_via(direccion):
@@ -140,6 +140,67 @@ def _calle_coincide_en_resultado(resultado, direccion_original):
     return bool(numeros_original & numeros_resultado)
 
 
+def _resultado_correccion_aprendida(direccion, distrito, aprendida):
+    """Convierte una corrección manual ya validada en resultado utilizable."""
+    if not isinstance(aprendida, dict):
+        return None
+    corregida = str(aprendida.get("direccion_corregida") or "").strip()
+    lat = aprendida.get("latitud")
+    lng = aprendida.get("longitud")
+    if not corregida or lat is None or lng is None:
+        return None
+    try:
+        lat = float(lat)
+        lng = float(lng)
+    except Exception:
+        return None
+    primera = corregida.split(",", 1)[0].strip()
+    calle = gm._calle_sin_numero(primera)
+    completada = ""
+    if calle:
+        completada = gm._componer_direccion_completada(
+            direccion, {"calle": calle})
+    if not completada:
+        completada = corregida
+    precision = str(aprendida.get("precision") or "").strip()
+    aproximada = precision not in ("ROOFTOP", "RANGE_INTERPOLATED", "MANUAL")
+    estado = "validada_aproximada" if aproximada else "validada"
+    elegido = {
+        "lat": lat, "lng": lng, "place_id": "",
+        "direccion_normalizada": (
+            str(aprendida.get("direccion_normalizada") or "").strip()
+            or corregida),
+        "distrito_detectado": distrito,
+        "numero": "", "calle": calle, "nombre": "",
+        "precision": precision or "APROXIMADA",
+        "partial_match": aproximada,
+        "distrito_coincide": True,
+        "confiable": True, "aproximada": aproximada,
+        "torre_verificada": True, "componentes": {},
+        "proveedor": "aprendida",
+        "direccion_completada": completada,
+        "complementada": gm._es_direccion_complementada(
+            direccion, completada),
+    }
+    resultado = {
+        "estado": estado, "elegido": elegido, "candidatos": [elegido],
+        "mensaje": (
+            "Dirección validada mediante una corrección aprendida."
+            if estado == "validada" else
+            "Dirección validada de forma aproximada mediante una "
+            "corrección aprendida."),
+        "proveedor": "aprendida", "aproximada": aproximada,
+        "direccion_completada": completada,
+        "complementada": elegido["complementada"],
+        "consulta": "%s, %s" % (direccion, distrito),
+        "correccion_aprendida": aprendida, "cache": False,
+    }
+    resultado = _marcar_correccion(
+        resultado, direccion, corregida, "aprendida")
+    resultado["version_correccion"] = VERSION_CORRECCION
+    return resultado
+
+
 def geocodificar_con_correccion(direccion, distrito, clave=None, usar_ia=True,
                                  permitir_aproximada=True):
     """Devuelve el resultado de Google, corrigiendo la dirección si hace falta.
@@ -154,6 +215,16 @@ def geocodificar_con_correccion(direccion, distrito, clave=None, usar_ia=True,
     direccion = str(direccion or "").strip()
     distrito = str(distrito or "").strip()
     if getattr(gm, "MOTOR_MAPAS", "google") != "google":
+        aprendida = None
+        try:
+            aprendida = db.obtener_correccion_direccion(direccion, distrito)
+        except Exception:
+            aprendida = None
+        if aprendida:
+            resultado_aprendido = _resultado_correccion_aprendida(
+                direccion, distrito, aprendida)
+            if resultado_aprendido is not None:
+                return resultado_aprendido
         # Con OpenRouteService/Photon no se hacen reintentos masivos ni
         # validaciones inversas de Google. LocationIQ puede probar una vez
         # más con la dirección simplificada; si aun así no hay confianza

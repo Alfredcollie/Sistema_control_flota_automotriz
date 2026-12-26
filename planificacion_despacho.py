@@ -20,7 +20,7 @@ import sys
 import tkinter as tk
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, simpledialog
 
 import customtkinter as ctk
 from PIL import Image, ImageOps
@@ -6597,6 +6597,12 @@ class PlanificacionDespachoApp:
             command=lambda: self._abrir_validacion_manual_ubicacion(pedido, win)
         ).pack(side="left")
         ctk.CTkButton(
+            pie_detalle, text="✏️ Corregir dirección (aprender)", width=260,
+            height=32, font=("Arial", 10, "bold"), fg_color="#8e44ad",
+            hover_color="#732d91",
+            command=lambda: self._abrir_correccion_aprendida(pedido, win)
+        ).pack(side="left", padx=(8, 0))
+        ctk.CTkButton(
             pie_detalle, text="Cerrar", width=100, command=win.destroy,
             fg_color="#7f8c8d"
         ).pack(side="right")
@@ -6657,6 +6663,89 @@ class PlanificacionDespachoApp:
         except Exception as e:
             messagebox.showerror(
                 "Google Maps", str(e), parent=self.winfo_toplevel())
+
+    def _abrir_correccion_aprendida(self, pedido, ventana_detalle=None):
+        """Enseña al sistema una corrección de dirección para futuros pedidos."""
+        original = str(pedido.get("direccion") or "").strip()
+        distrito = str(pedido.get("distrito") or "").strip()
+        actual = _direccion_visible_pedido(pedido)
+        ub = pedido.get("ubicacion") or {}
+        lat = ub.get("latitud")
+        lng = ub.get("longitud")
+        if lat is None or lng is None:
+            messagebox.showwarning(
+                "Corrección aprendida",
+                "Este pedido no tiene coordenadas. Primero geocodifica o "
+                "valida su ubicación.",
+                parent=self.winfo_toplevel())
+            return
+        nueva = simpledialog.askstring(
+            "Corrección aprendida",
+            "Dirección original:\n%s\n\n"
+            "Escribe la dirección correcta. Se aplicará automáticamente a "
+            "futuros pedidos con la misma dirección original y distrito. "
+            "No cambia la dirección original ni el pin."
+            % (original or "—"),
+            initialvalue=actual,
+            parent=self.winfo_toplevel())
+        if nueva is None:
+            return
+        nueva = " ".join(str(nueva).split())
+        if not nueva:
+            messagebox.showwarning(
+                "Corrección aprendida", "La dirección no puede estar vacía.",
+                parent=self.winfo_toplevel())
+            return
+        if (google_maps.normalizar_texto(nueva)
+                == google_maps.normalizar_texto(actual)):
+            messagebox.showinfo(
+                "Corrección aprendida",
+                "La dirección es la misma que ya muestra el sistema.",
+                parent=self.winfo_toplevel())
+            return
+        try:
+            res = db.guardar_correccion_aprendida(
+                original, distrito, nueva,
+                latitud=lat, longitud=lng,
+                precision=ub.get("precision") or "",
+                direccion_normalizada=ub.get("direccion_normalizada") or "",
+                origen="manual")
+        except Exception as e:
+            messagebox.showerror(
+                "Corrección aprendida",
+                "No se pudo guardar la corrección:\n%s" % e,
+                parent=self.winfo_toplevel())
+            return
+        try:
+            if ventana_detalle is not None and ventana_detalle.winfo_exists():
+                ventana_detalle.destroy()
+        except Exception:
+            pass
+        self.cargar_datos()
+        try:
+            self.lbl_estado.configure(
+                text="Corrección aprendida; se aplicará a futuros pedidos "
+                     "con la misma dirección original y distrito.",
+                text_color="#1e7c2b")
+        except Exception:
+            pass
+        try:
+            registrar_auditoria(
+                self.usuario_activo, "Planificación de Despacho",
+                "Aprendió corrección de dirección: %s → %s (distrito %s; "
+                "%d pedido(s) actualizados)."
+                % (original, nueva, distrito,
+                   res.get("pedidos_actualizados", 0)))
+        except Exception:
+            pass
+        messagebox.showinfo(
+            "Corrección aprendida",
+            "Se aprendió la corrección:\n\n%s\n→ %s\n\n"
+            "Se actualizaron %d pedido(s) existentes y se aplicará "
+            "automáticamente a futuros pedidos con la misma dirección "
+            "original y distrito."
+            % (original, nueva, res.get("pedidos_actualizados", 0)),
+            parent=self.winfo_toplevel())
 
     def _abrir_validacion_manual_ubicacion(self, pedido, ventana_detalle=None):
         """Diálogo para validar un pin o corregir dirección/coordenadas."""
@@ -6866,6 +6955,13 @@ class PlanificacionDespachoApp:
                 messagebox.showerror(
                     "No se pudo guardar la ubicación", str(e), parent=dlg)
                 return
+            if direccion != dir_orig and distrito == dist_orig:
+                try:
+                    db.guardar_correccion_aprendida(
+                        dir_orig, dist_orig, direccion, lat, lng,
+                        "MANUAL", direccion, "manual")
+                except Exception:
+                    pass
             try:
                 dlg.destroy()
             except Exception:
