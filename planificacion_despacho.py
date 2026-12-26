@@ -411,32 +411,37 @@ class PlanificacionDespachoApp:
 
         leyenda_colores = ctk.CTkFrame(
             self.parent_frame, fg_color="transparent")
-        leyenda_colores.pack(fill="x", padx=20, pady=(1, 4))
+        leyenda_colores.pack(fill="x", padx=20, pady=(1, 2))
+        fila_leyenda = ctk.CTkFrame(
+            leyenda_colores, fg_color="transparent")
+        fila_leyenda.pack(fill="x")
         ctk.CTkLabel(
-            leyenda_colores, text="Colores de la tabla:",
+            fila_leyenda, text="Colores de la tabla:",
             font=("Arial", 9, "bold"), text_color="#34495e"
         ).pack(side="left", padx=(0, 8))
         for color, texto, borde in (
-            ("#fff3cd", "Ubicación aproximada (calle/distrito)", "#d6b656"),
-            ("#ffd6d6", "Ubicación por revisar", "#d98c8c"),
-            ("#f1f9f2", "Con móvil asignado", "#9bc5a4"),
-            ("#fff9e6", "Sin móvil asignado", "#c9b97a"),
+            ("#ffe18c", "Ubicación aproximada (calle/distrito)", "#d6b656"),
+            ("#ffb3b3", "Ubicación por revisar", "#d98c8c"),
+            ("#ddd2ff", "Ubicación sin resultado / pendiente", "#a89bdc"),
+            ("#c9ecd0", "Con móvil asignado", "#9bc5a4"),
+            ("#cfe2ff", "Sin móvil asignado", "#9fbee0"),
         ):
             muestra = ctk.CTkFrame(
-                leyenda_colores, width=14, height=14, corner_radius=3,
+                fila_leyenda, width=14, height=14, corner_radius=3,
                 fg_color=color, border_width=1, border_color=borde)
             muestra.pack(side="left", padx=(0, 4))
             muestra.pack_propagate(False)
             ctk.CTkLabel(
-                leyenda_colores, text=texto, font=("Arial", 9),
+                fila_leyenda, text=texto, font=("Arial", 9),
                 text_color="#34495e"
             ).pack(side="left", padx=(0, 14))
         ctk.CTkLabel(
             leyenda_colores,
-            text="La ubicación tiene prioridad sobre el color del móvil. "
-                 "«✓ completada» = dirección completada por Internet.",
-            font=("Arial", 8), text_color="#6c757d"
-        ).pack(side="left")
+            text="El color de ubicación tiene prioridad sobre el color del "
+                 "móvil. «✓ completada» = dirección completada por Internet. "
+                 "Las filas «Ubicación por revisar» no entran a AutoAsignar.",
+            font=("Arial", 8), text_color="#6c757d", justify="left"
+        ).pack(anchor="w", pady=(1, 0))
 
         # El pie se reserva ANTES de la tabla y con side="bottom". Así los
         # botones inferiores nunca quedan fuera de la ventana cuando la tabla
@@ -508,14 +513,18 @@ class PlanificacionDespachoApp:
                 command=lambda c=clave: self._ordenar_tabla_principal(c))
             self.tabla.column(clave, width=ancho, anchor=alineacion, stretch=False)
 
-        self.tabla.tag_configure("sin_movil", background="#fff9e6")
-        self.tabla.tag_configure("con_movil", background="#f1f9f2")
+        self.tabla.tag_configure(
+            "sin_movil", background="#cfe2ff", foreground="#1e3a8a")
+        self.tabla.tag_configure(
+            "con_movil", background="#c9ecd0", foreground="#14532d")
         self.tabla.tag_configure("error", background="#fdeaea")
         self.tabla.tag_configure("advertencia", background="#fff4df")
         self.tabla.tag_configure(
-            "ubicacion_revisar", background="#ffd6d6", foreground="#9b1c1c")
+            "ubicacion_revisar", background="#ffb3b3", foreground="#7a1616")
         self.tabla.tag_configure(
-            "ubicacion_aproximada", background="#fff3cd", foreground="#7a4b00")
+            "ubicacion_aproximada", background="#ffe18c", foreground="#5c4300")
+        self.tabla.tag_configure(
+            "ubicacion_sin_resultado", background="#ddd2ff", foreground="#3b2a70")
 
         scroll_y = ttk.Scrollbar(tabla_frame, orient="vertical", command=self.tabla.yview)
         scroll_x = ttk.Scrollbar(tabla_frame, orient="horizontal", command=self.tabla.xview)
@@ -810,6 +819,7 @@ class PlanificacionDespachoApp:
         sin_contacto = 0
         ubic_revisar = 0
         ubic_aproximada = 0
+        ubic_sin_resultado = 0
         dir_completadas = 0
         for r in filas:
             iid = str(r["id"])
@@ -836,6 +846,10 @@ class PlanificacionDespachoApp:
             elif str(r.get("ubicacion_estado") or "") == "validada_aproximada":
                 tags = ("ubicacion_aproximada",)
                 ubic_aproximada += 1
+            elif str(r.get("ubicacion_estado") or "") in (
+                    "sin_resultado", "pendiente", "error"):
+                tags = ("ubicacion_sin_resultado",)
+                ubic_sin_resultado += 1
             self.tabla.insert(
                 "", "end", iid=iid,
                 values=(
@@ -870,10 +884,11 @@ class PlanificacionDespachoApp:
             text="Pedidos: %d   ·   Asignados: %d   ·   Sin móvil: %d   ·   "
                  "Móviles de despacho: %d   ·   Sin contacto: %d   ·   "
                  "Ubicación por revisar: %d   ·   Ubicación aproximada: %d"
+                 "   ·   Sin resultado: %d"
                  "   ·   Direcciones completadas: %d"
                  % (len(filas), len(filas) - sin_movil, sin_movil,
                     len(self._moviles_despacho), sin_contacto, ubic_revisar,
-                    ubic_aproximada, dir_completadas)
+                    ubic_aproximada, ubic_sin_resultado, dir_completadas)
         )
         self.lbl_cantidad_items.configure(
             text="Mostrando: %d pedido%s" % (
