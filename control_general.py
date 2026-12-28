@@ -60,7 +60,12 @@ import ssl
 import bcrypt
 import threading
 from datetime import datetime, timedelta
-from conexion import conectar_db, registrar_auditoria, liberar_conexion
+from conexion import (
+    conectar_db, registrar_auditoria, liberar_conexion,
+    configurar_credenciales_temporales, limpiar_credenciales_temporales,
+)
+import api_cliente
+from seguridad_local import limpiar_credenciales_legadas
 from buffer_memoria import cache_sistema
 from dialogos_seguros import seleccionar_archivo_dialogo, guardar_archivo_dialogo, seleccionar_carpeta_dialogo
 from app_paths import CONFIG_FILE, DATA_DIR, obtener_device_id
@@ -1640,6 +1645,9 @@ class ControlGeneralEventos:
         self.root.protocol("WM_DELETE_WINDOW", self.confirmar_salida)
         self._avisos_error_mostrados = 0
         self._instalar_aviso_de_errores()
+        # Al actualizar una instalación anterior, quitar credenciales que se
+        # copiaban dentro del programa. En código fuente no hace nada.
+        limpiar_credenciales_legadas()
 
         # 🍏 macOS: si el programa se minimiza, el clic en su icono del Dock debe
         # devolverlo a pantalla (ver instalar_manejador_dock_mac).
@@ -1647,20 +1655,6 @@ class ControlGeneralEventos:
         self.dashboard_listo = False
         self.manejador_dock_mac = instalar_manejador_dock_mac(self.root, self.restaurar_ventanas_desde_dock)
 
-        # 🔒 Verificación de licencia al entrar al sistema
-        if comprobar_acceso is not None:
-            try:
-                if not comprobar_acceso():
-                    # La pantalla de bloqueo ya se mostró; se cierra la aplicación
-                    try:
-                        self.root.destroy()
-                    except Exception:
-                        pass
-                    sys.exit(0)
-            except Exception as e:
-                print(f"[Licencia Error] {e}")
-
-        inicializar_seguridad_db()
         self.usuario_activo = "No autenticado"
         self.rol_activo = "Ninguno"
         self.permisos_activos = {}
@@ -1903,9 +1897,24 @@ class ControlGeneralEventos:
         def verificar_credenciales():
             user = ent_user.get().strip().lower()
             clave = ent_pass.get().strip()
-            
-            conn = conectar_db(silencioso=True)
-            if not conn:
+
+            try:
+                sesion = api_cliente.login_escritorio(user, clave)
+            except api_cliente.ErrorAPI as e:
+                if e.status_code == 401:
+                    mensaje = "Usuario o contraseña incorrectos."
+                elif e.status_code == 403:
+                    mensaje = "Este usuario está desactivado.\nContacta al administrador."
+                elif e.status_code == 429:
+                    mensaje = "Demasiados intentos fallidos. Espera unos minutos antes de volver a intentarlo."
+                else:
+                    mensaje = e.detail or "No se pudo iniciar sesión."
+                self._aviso_login("error", "Acceso Denegado", mensaje)
+                if e.status_code == 401:
+                    ent_pass.delete(0, tk.END)
+                    ent_user.focus()
+                return
+            except api_cliente.ErrorConexion:
                 self._aviso_login(
                     "info",
                     "📡 MODO LECTURA OFFLINE ACTIVADO",
@@ -1919,45 +1928,51 @@ class ControlGeneralEventos:
                 self.v_login.destroy()
                 self.construir_dashboard_spa()
                 return
-
-            try:
-                with conn.cursor() as cursor:
-                    cursor.execute("SELECT rol, permisos, clave_hash, activo FROM usuarios WHERE usuario = %s", (user,))
-                    resultado = cursor.fetchone()
-                    if not resultado:
-                        self._aviso_login("error", "Acceso Denegado", "Usuario o contraseña incorrectos.")
-                        registrar_auditoria(user, "Seguridad", "Intento de inicio de sesión fallido (usuario no existe)")
-                        ent_pass.delete(0, tk.END)
-                        ent_user.focus()
-                        return
-                        
-                    rol_db, permisos_str, clave_hash, activo = resultado
-                    if not activo:
-                        self._aviso_login("error", "Acceso Denegado", "Este usuario está desactivado.\nContacta al administrador.")
-                        registrar_auditoria(user, "Seguridad", "Intento de inicio de sesión con usuario desactivado")
-                        return
-                        
-                    if not clave_hash or not verify_password(clave, clave_hash):
-                        self._aviso_login("error", "Acceso Denegado", "Usuario o contraseña incorrectos.")
-                        registrar_auditoria(user, "Seguridad", "Intento de inicio de sesión fallido")
-                        ent_pass.delete(0, tk.END)
-                        ent_user.focus()
-                        return
-                        
-                    self.usuario_activo = user
-                    self.rol_activo = str(rol_db).strip()
-                    try:
-                        self.permisos_activos = json.loads(permisos_str) if permisos_str else {}
-                    except Exception:
-                        self.permisos_activos = {}
-                        
-                    registrar_auditoria(self.usuario_activo, "Seguridad", "Inicio de sesión exitoso")
-                    self.v_login.destroy()
-                    self.construir_dashboard_spa()
             except Exception as e:
                 self._aviso_login("error", "Error Crítico", f"Ocurrió un problema en el sistema:\n{e}")
-            finally:
-                liberar_conexion(conn)
+                return
+
+            try:
+                configurar_credenciales_temporales(sesion["db"])
+                prueba = conectar_db(silencioso=True)
+                if not prueba:
+                    raise RuntimeError("La API entregó la sesión, pero la base de datos no respondió.")
+                liberar_conexion(prueba)
+
+                # Las migraciones de arranque se hacen después del login, con el
+                # rol dueño flota_app. Así la app instalada no necesita la
+                # contraseña permanente de postgres.
+                inicializar_seguridad_db()
+
+                if comprobar_acceso is not None:
+                    try:
+                        acceso_ok = comprobar_acceso()
+                    except Exception as e:
+                        print(f"[Licencia Error] {e}")
+                        acceso_ok = False
+                    if not acceso_ok:
+                        api_cliente.cerrar_sesion()
+                        limpiar_credenciales_temporales()
+                        try:
+                            self.root.destroy()
+                        except Exception:
+                            pass
+                        return
+
+                self.usuario_activo = str(sesion.get("usuario") or user)
+                self.rol_activo = str(sesion.get("rol") or "").strip()
+                try:
+                    self.permisos_activos = json.loads(sesion.get("permisos") or "{}")
+                except Exception:
+                    self.permisos_activos = {}
+
+                registrar_auditoria(self.usuario_activo, "Seguridad", "Inicio de sesión exitoso")
+                self.v_login.destroy()
+                self.construir_dashboard_spa()
+            except Exception as e:
+                api_cliente.cerrar_sesion()
+                limpiar_credenciales_temporales()
+                self._aviso_login("error", "Error Crítico", f"Ocurrió un problema en el sistema:\n{e}")
 
         btn_entrar = ctk.CTkButton(
             frame_log,
@@ -3961,17 +3976,18 @@ class ControlGeneralEventos:
         ctk.CTkLabel(
             f_ia,
             text=("Se usa para leer facturas, boletas y recibos escaneados (foto del teléfono, PDF o "
-                  "multifuncional). La clave se guarda SOLO en este equipo; también puede venir de la "
-                  "variable de entorno GEMINI_API_KEY."),
+                  "multifuncional). La IA se autentica con la sesión segura de Flota: la clave la "
+                  "administra la API en el servidor y no se guarda en este equipo."),
             font=("Arial", 10, "italic"), text_color="#5d6d7e",
             justify="left", wraplength=820).pack(anchor="w", padx=15, pady=(0, 8))
         f_ia_row = ctk.CTkFrame(f_ia, fg_color="transparent")
         f_ia_row.pack(fill="x", padx=15, pady=4)
-        ctk.CTkLabel(f_ia_row, text="Clave API (GEMINI_API_KEY):", font=("Arial", 11, "bold"),
+        ctk.CTkLabel(f_ia_row, text="Estado de la clave IA:", font=("Arial", 11, "bold"),
                      width=190, anchor="w").pack(side="left")
-        ent_gemini_key = ctk.CTkEntry(f_ia_row, width=420, show="•")
+        ent_gemini_key = ctk.CTkEntry(f_ia_row, width=420)
         ent_gemini_key.pack(side="left", padx=5)
-        ent_gemini_key.insert(0, config_actual.get("gemini_api_key", ""))
+        ent_gemini_key.insert(0, "Administrada por la API de Flota")
+        ent_gemini_key.configure(state="disabled")
 
         def _ver_clave_ia():
             try:
@@ -3980,9 +3996,6 @@ class ControlGeneralEventos:
                 pass
 
         def _probar_ia():
-            clave = ent_gemini_key.get().strip()
-            if not clave:
-                return messagebox.showwarning("IA Gemini", "Escriba la clave GEMINI_API_KEY.", parent=v_conf)
             lbl_ia_estado.configure(text="⏳ Probando la conexión con Google Gemini...", text_color="#1f538d")
             try:
                 v_conf.update_idletasks()
@@ -3992,7 +4005,7 @@ class ControlGeneralEventos:
             def tarea():
                 try:
                     import ia_gemini as _ia
-                    ok, detalle = _ia.probar_conexion({"gemini_api_key": clave})
+                    ok, detalle = _ia.probar_conexion()
                 except Exception as e:
                     ok, detalle = False, str(e)
 
@@ -5849,7 +5862,7 @@ class ControlGeneralEventos:
                 "ultimo_factura": ent_ult_fac.get().strip() or "F001-0",
                 "ultimo_boleta": ent_ult_bol.get().strip() or "B001-0",
                 "ultimo_recibo": ent_ult_rec.get().strip() or "E001-0",
-                "gemini_api_key": ent_gemini_key.get().strip(),
+                "gemini_api_key": "",
                 "gemini_modelo": cmb_gemini_modelo.get().strip(),
                 "usuario_sol": ent_user_sol.get().strip(),
                 "clave_sol": ent_clave_sol.get().strip(),
@@ -5873,7 +5886,7 @@ class ControlGeneralEventos:
                 "alerta_mantenimiento_general_km": ent_km_general.get().strip() or "10000",
                 "alerta_mantenimiento_general_meses": ent_meses_general.get().strip() or "6",
                 "alerta_gas_km": ent_km_gas.get().strip() or "10000",
-        "ia_qwen_api_key": ent_ia_key.get().strip(),
+        "ia_qwen_api_key": "",
         "ia_qwen_modelo": ent_ia_modelo.get().strip(),
                 "color_menu_fondo": ent_m_fondo.get().strip(),
                 "color_menu_btn": ent_m_btn.get().strip(),

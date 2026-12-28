@@ -1,0 +1,67 @@
+# -*- coding: utf-8 -*-
+"""Crea el config_local.json del instalador sin claves ni contraseñas.
+
+La configuración no sensible viene del secreto CONFIG_LOCAL_JSON o, si no
+existe, de config_local.ejemplo.json. Se eliminan los campos que guardaban
+credenciales en versiones anteriores.
+
+Uso: python preparar_config_local_build.py [ruta_salida]
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+
+NOMBRES_SENSIBLES = {
+    "gemini_api_key", "ia_gemini_api_key",
+    "ia_qwen_api_key", "qwen_api_key",
+    "token_api_fe", "clave_sol", "client_secret_sire",
+    "tel_bot_token", "email_pass", "twi_token",
+}
+FRAGMENTOS_SENSIBLES = ("password", "secret", "api_key", "token")
+
+
+def es_campo_sensible(nombre: str) -> bool:
+    normal = str(nombre or "").strip().lower()
+    if normal in NOMBRES_SENSIBLES:
+        return True
+    if normal in ("clave_sol", "clave_sire"):
+        return True
+    return any(fragmento in normal for fragmento in FRAGMENTOS_SENSIBLES)
+
+
+def cargar_config():
+    crudo = os.environ.get("CONFIG_LOCAL_JSON", "")
+    if crudo and len(crudo.strip()) > 10:
+        try:
+            datos = json.loads(crudo)
+            if isinstance(datos, dict):
+                return datos
+        except Exception:
+            print("AVISO: CONFIG_LOCAL_JSON no es un JSON válido; se usará la plantilla.")
+    ruta = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config_local.ejemplo.json")
+    try:
+        with open(ruta, "r", encoding="utf-8-sig") as fh:
+            datos = json.load(fh)
+        if isinstance(datos, dict):
+            return datos
+    except Exception:
+        pass
+    return {}
+
+
+def main():
+    datos = cargar_config()
+    eliminados = [clave for clave in list(datos.keys()) if es_campo_sensible(clave)]
+    for clave in eliminados:
+        datos.pop(clave, None)
+    destino = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.getcwd(), "config_local.json")
+    with open(destino, "w", encoding="utf-8") as fh:
+        json.dump(datos, fh, ensure_ascii=False, indent=4)
+    print("config_local.json saneado:", len(datos), "campos;", len(eliminados), "campos sensibles eliminados:", ", ".join(sorted(eliminados)) or "(ninguno)")
+
+
+if __name__ == "__main__":
+    main()

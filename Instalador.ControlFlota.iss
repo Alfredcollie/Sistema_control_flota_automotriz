@@ -38,6 +38,13 @@ Name: "desktopicon"; Description: "Crear acceso directo en el escritorio"; Group
 [Files]
 Source: "dist\ControlFlota\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+[InstallDelete]
+; Al actualizar, borrar credenciales que versiones anteriores copiaban dentro
+; de la instalación. La versión nueva las obtiene en memoria desde la API.
+Type: files; Name: "{app}\config_db.json"
+Type: files; Name: "{app}\config_licencia.json"
+Type: files; Name: "{app}\config_local.json"
+
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{group}\Desinstalar {#MyAppName}"; Filename: "{uninstallexe}"

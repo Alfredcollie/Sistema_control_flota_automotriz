@@ -2447,8 +2447,11 @@ class FacturasEmitidasTab:
                 return None
 
         try:
-            clave = os.environ.get("GEMINI_API_KEY", "").strip() or ""
-            cliente = genai.Client(api_key=clave)
+            import ia_gemini
+            clave, _origen = ia_gemini.obtener_clave()
+            if not clave:
+                return None
+            cliente = ia_gemini.crear_cliente(clave)
         except Exception:
             return None
 
@@ -2476,7 +2479,7 @@ class FacturasEmitidasTab:
                     partes.append(genai_types.Part.from_bytes(data=img, mime_type="image/png"))
             if not partes:
                 return None
-            respuesta = cliente.models.generate_content(model="gemini-3.5-flash-lite", contents=[prompt] + partes)
+            respuesta = ia_gemini._generar(cliente, "gemini-3.5-flash-lite", [prompt] + partes)
             texto_ia = (respuesta.text or "").strip()
         except Exception as e:
             print("⚠️ Error OCR Gemini:", e)

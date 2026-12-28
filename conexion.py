@@ -7,9 +7,11 @@ CONEXION.PY (v3 SEGURA + OPTIMIZADA)
 """
 import logging
 import os
+import re
 import sys
 import psycopg2
 from psycopg2 import pool
+from psycopg2 import sql
 import keyring
 import threading
 from datetime import datetime
@@ -48,6 +50,8 @@ _connection_pool = None
 # aviso aparece varias veces; por eso se lee UNA sola vez por proceso.
 _llavero_cache = None
 _credenciales_cache = None
+_credenciales_temporales = None
+_rol_sesion = ""
 
 
 def _credenciales_llavero():
@@ -133,6 +137,15 @@ def leer_credenciales():
     if _credenciales_cache is not None:
         return _credenciales_cache
 
+    # La app instalada ya no lleva credenciales. Solo puede usar la sesión
+    # temporal que emite la API después del login. La excepción sirve para
+    # pruebas locales controladas en un ejecutable de desarrollo.
+    if getattr(sys, "frozen", False) and os.environ.get("FLOTA_PERMITIR_CREDENCIALES_LOCALES") != "1":
+        _credenciales_cache = {
+            "host": "", "port": "", "dbname": "", "user": "", "password": ""
+        }
+        return _credenciales_cache
+
     env = _credenciales_entorno()
     archivo = _credenciales_archivo()
     if getattr(sys, "frozen", False) and archivo.get("password"):
@@ -148,6 +161,50 @@ def leer_credenciales():
         "password": ll["password"] or env["password"] or archivo["password"],
     }
     return _credenciales_cache
+
+
+def configurar_credenciales_temporales(credenciales):
+    """Instala en memoria la credencial temporal que devolvió la API tras el login.
+
+    No se guarda en disco ni en el llavero. Al terminar el proceso desaparece.
+    """
+    global _credenciales_temporales, _credenciales_cache, _rol_sesion, _connection_pool
+    datos = dict(credenciales or {})
+    requeridos = ("host", "port", "dbname", "user", "password")
+    if not all(str(datos.get(k) or "").strip() for k in requeridos):
+        raise ValueError("La API no devolvió credenciales temporales completas.")
+    rol = str(datos.get("role") or "flota_app").strip()
+    if not re.fullmatch(r"[a-z_][a-z0-9_]{0,55}", rol):
+        raise ValueError("El rol temporal devuelto por la API no es válido.")
+    if _connection_pool is not None:
+        try:
+            _connection_pool.closeall()
+        except Exception:
+            pass
+    _connection_pool = None
+    _credenciales_temporales = {
+        "host": str(datos["host"]).strip(),
+        "port": str(datos["port"]).strip(),
+        "dbname": str(datos["dbname"]).strip(),
+        "user": str(datos["user"]).strip(),
+        "password": str(datos["password"]),
+    }
+    _credenciales_cache = dict(_credenciales_temporales)
+    _rol_sesion = rol
+
+
+def limpiar_credenciales_temporales():
+    """Olvida la sesión de base actual (por ejemplo al cerrar sesión)."""
+    global _credenciales_temporales, _credenciales_cache, _rol_sesion, _connection_pool
+    if _connection_pool is not None:
+        try:
+            _connection_pool.closeall()
+        except Exception:
+            pass
+    _connection_pool = None
+    _credenciales_temporales = None
+    _credenciales_cache = None
+    _rol_sesion = ""
 
 
 def _crear_pool(cred):
@@ -213,7 +270,23 @@ def conectar_db(silencioso=False):
         
     try:
         if _connection_pool:
-            return _connection_pool.getconn()
+            conn = _connection_pool.getconn()
+            if conn is not None and _rol_sesion:
+                # La membresía en flota_app concede los mismos privilegios que
+                # el dueño de las tablas. SET ROLE además hace que cualquier
+                # objeto nuevo que cree la app siga perteneciendo a flota_app.
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(_rol_sesion)))
+                    conn.commit()
+                except Exception as e:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    if not silencioso:
+                        logging.error(f"No se pudo activar el rol temporal de la sesión: {e}")
+            return conn
     except Exception as e:
         if not silencioso:
             logging.error(f"Error al obtener conexión del pool: {e}")
