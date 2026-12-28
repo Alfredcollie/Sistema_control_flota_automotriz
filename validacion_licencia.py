@@ -58,22 +58,6 @@ def _leer_config_licencia():
     return ""
 
 
-def _credenciales_respaldo():
-    """Par de respaldo EMBEBIDO (solo lectura de licencias).
-
-    Se usa si el .app/.exe no trae config_local.json o el llavero tiene una
-    clave vieja: así la app nunca se queda sin poder consultar la licencia.
-    Va en base64, no en texto plano, para que no se lea a simple vista.
-    """
-    try:
-        import base64 as _b64
-        usuario = _b64.b64decode(b"cG9zdGdyZXMubnFqZnB0bXVwbnJrbWd2bmJ5bHk=").decode()
-        clave = _b64.b64decode(b"STJOOXhWNjZQeVk3azVuMQ==").decode()
-        return usuario, clave
-    except Exception:
-        return "", ""
-
-
 def _password_licencia():
     """Contraseña de la base de licencias.
 
@@ -95,12 +79,7 @@ def _password_licencia():
         pw = _leer_config_licencia()
 
     if not pw:
-        # Respaldo embebido: la app nunca queda sin credenciales
-        try:
-            _u_r, _p_r = _credenciales_respaldo()
-            pw = _p_r or ""
-        except Exception:
-            pw = ""
+        pw = os.environ.get("SUPABASE_LIC_DB_PASSWORD", "").strip()
 
     if not pw:
         try:
@@ -109,9 +88,6 @@ def _password_licencia():
                 pw = llave
         except Exception:
             pass
-
-    if not pw:
-        pw = os.environ.get("SUPABASE_LIC_DB_PASSWORD", "").strip()
 
     if not pw:
         pw = _leer_config_licencia()
