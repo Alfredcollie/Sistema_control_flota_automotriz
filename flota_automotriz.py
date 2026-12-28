@@ -419,7 +419,7 @@ class FlotaAutomotrizApp:
                 img_b64 = base64.b64encode(img_bytes).decode('utf-8')
 
                 # 🔑 La clave se puede cambiar en Configuración General → Ajustes (ia_qwen_api_key)
-                QWEN_API_KEY = str(CONFIG_REGIONAL.get("ia_qwen_api_key", "") or "").strip() or "sk-ws-H.XXIIPI.p7Tl.MEUCIQDguE3Ocd7FjxHPFFi1_wroePYr_MVppA0wmOuUC9K8YgIgPisI2c7VCjgcuZ0Rv5U0yCwj3JIz_7omprW1jEoTqcg"
+                QWEN_API_KEY = str(CONFIG_REGIONAL.get("ia_qwen_api_key", "") or "").strip()
                 QWEN_API_URL = (str(CONFIG_REGIONAL.get("ia_qwen_url", "") or "").strip()
                                 or "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions")
                 # 🤖 Modelos a intentar en orden: qwen-vl-plus fue RETIRADO (da 404 "Model not exist")
