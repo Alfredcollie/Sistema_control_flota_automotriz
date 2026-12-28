@@ -14,6 +14,7 @@ CLAVE_BANCOS = "cuentas_bancarias"
 CLAVE_GRIFO = "cuenta_grifo_pagos"
 CLAVE_RCLONE = "rclone_sync"
 CLAVE_RCLONE_TOKEN = "rclone_token"
+CLAVE_ALERTA_ACEITE_CAJA_KM = "alerta_aceite_caja_km"
 
 
 _TABLA_ASEGURADA = False
@@ -95,6 +96,21 @@ def clave_existe_en_nube(clave):
         return False
     finally:
         liberar_conexion(conn)
+
+
+def cargar_alerta_aceite_caja_km():
+    """Intervalo global (km) para el próximo cambio de aceite de caja.
+
+    Devuelve '' si todavía no se guardó. La app aplica el valor por defecto
+    en ese caso. Al vivir en Supabase, el valor es el mismo para todos los
+    equipos y usuarios del sistema.
+    """
+    return str(_cargar_clave(CLAVE_ALERTA_ACEITE_CAJA_KM, "") or "").strip()
+
+
+def guardar_alerta_aceite_caja_km(valor):
+    """Guarda el intervalo de aceite de caja para todos los usuarios."""
+    return _guardar_clave(CLAVE_ALERTA_ACEITE_CAJA_KM, str(valor).strip())
 
 
 def cargar_bancos():

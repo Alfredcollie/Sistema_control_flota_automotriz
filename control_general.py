@@ -72,6 +72,7 @@ from app_paths import CONFIG_FILE, DATA_DIR, obtener_device_id
 from tareas_seguras import ejecutar_en_hilo
 from config_nube import (cargar_bancos, guardar_bancos, cargar_cuenta_grifo,
                          guardar_cuenta_grifo, clave_existe_en_nube,
+                         cargar_alerta_aceite_caja_km, guardar_alerta_aceite_caja_km,
                          cargar_rclone_sync, registrar_rclone_sync, borrar_rclone_sync,
                          guardar_rclone_token, obtener_rclone_token, borrar_rclone_token)
 
@@ -890,6 +891,7 @@ def cargar_configuracion_general():
         "dias_alerta_vencimiento": "30",
         "alerta_aceite_km": "5000",
         "alerta_aceite_meses": "6",
+        "alerta_aceite_caja_km": "40000",
     "alerta_gas_km": "10000",
     "alerta_neumaticos_km": "50000",
     "ia_qwen_api_key": "",
@@ -934,6 +936,14 @@ def cargar_configuracion_general():
                 config["rclone_remote"] = sync["rclone_remote"]
             if sync.get("rclone_ruta_nube"):
                 config["rclone_ruta_nube"] = sync["rclone_ruta_nube"]
+    except Exception:
+        pass
+    # El intervalo de aceite de caja es global: Supabase manda sobre cualquier
+    # valor local anterior para que todos los usuarios vean el mismo límite.
+    try:
+        valor_caja_nube = cargar_alerta_aceite_caja_km()
+        if valor_caja_nube:
+            config["alerta_aceite_caja_km"] = valor_caja_nube
     except Exception:
         pass
     return config
@@ -1425,6 +1435,18 @@ def inicializar_seguridad_db():
             )
             """)
             conn.commit()
+            # ⚙️ Aceite de caja: se aseguran las columnas desde el arranque para
+            #    que Compras, Cronograma y el dashboard las encuentren aunque
+            #    Flota Automotriz todavía no se haya abierto en este equipo.
+            try:
+                cursor.execute("""
+                    ALTER TABLE flota_vehiculos
+                    ADD COLUMN IF NOT EXISTS fec_aceite_caja VARCHAR(20) DEFAULT '',
+                    ADD COLUMN IF NOT EXISTS km_ultimo_aceite_caja NUMERIC DEFAULT 0
+                """)
+                conn.commit()
+            except Exception:
+                conn.rollback()
     except Exception as e:
         print("Error inicializando seguridad y GPS:", e)
     finally:
@@ -3355,7 +3377,7 @@ class ControlGeneralEventos:
                                        km_prox_correa, kilometraje, fecha_ultimo_general,
                                        km_ultimo_general, km_ultimo_aceite,
                                        emision_mant_gas, km_mant_gas, neu_fecha, neu_km,
-                                       fecha_ultimo_aceite
+                                       fecha_ultimo_aceite, COALESCE(km_ultimo_aceite_caja, 0)
                                 FROM flota_vehiculos 
                                 WHERE estado = 'Operativo'
                             """)
@@ -3363,8 +3385,8 @@ class ControlGeneralEventos:
                         except Exception:
                             conn.rollback()
                             cursor.execute("SELECT placa, vencimiento_soat, vencimiento_seguro, vencimiento_rt FROM flota_vehiculos WHERE estado = 'Operativo'")
-                            vehiculos = [(r[0], r[1], r[2], r[3], None, None, None, None, None, None, None, None,
-                                          None, None, None, None, None, None) for r in cursor.fetchall()]
+                            vehiculos = [tuple(r) + (None,) * (19 - len(r))
+                                         for r in cursor.fetchall()]
 
                         for v in vehiculos:
                             placa = v[0]
@@ -3467,6 +3489,24 @@ class ControlGeneralEventos:
                                         alertas.append({"tipo": "peligro", "icono": "🛢️", "titulo": f"Cambio de Aceite Vencido ({placa})", "mensaje": f"Excedido por {abs(restantes):,.0f} KM (cada {lim:,.0f} km)."})
                                     elif restantes <= 500:
                                         alertas.append({"tipo": "alerta", "icono": "🛢️", "titulo": f"Próximo Cambio de Aceite ({placa})", "mensaje": f"Faltan {restantes:,.0f} KM."})
+                                except Exception:
+                                    pass
+
+                            # ⚙️ Aceite de caja (transmisión): solo por kilometraje.
+                            #    El intervalo es global (config_general en Supabase).
+                            km_aceite_caja = v[18] if len(v) > 18 else None
+                            if km_aceite_caja and str(km_aceite_caja).strip() and v[9] and str(v[9]).strip():
+                                try:
+                                    lim_caja = float(str(config.get("alerta_aceite_caja_km", "40000")).replace(",", "."))
+                                    if lim_caja <= 0:
+                                        lim_caja = 40000.0
+                                    objetivo = float(str(km_aceite_caja).replace(",", "")) + lim_caja
+                                    actual = float(str(v[9]).replace(",", ""))
+                                    restantes = objetivo - actual
+                                    if restantes < 0:
+                                        alertas.append({"tipo": "peligro", "icono": "⚙️", "titulo": f"Cambio de Aceite de Caja Vencido ({placa})", "mensaje": f"Excedido por {abs(restantes):,.0f} KM (cada {lim_caja:,.0f} km)."})
+                                    elif restantes <= 1000:
+                                        alertas.append({"tipo": "alerta", "icono": "⚙️", "titulo": f"Próximo Cambio de Aceite de Caja ({placa})", "mensaje": f"Faltan {restantes:,.0f} KM."})
                                 except Exception:
                                     pass
 
@@ -5621,6 +5661,10 @@ class ControlGeneralEventos:
         f_flota_row4 = ctk.CTkFrame(f_flota, fg_color="transparent"); f_flota_row4.pack(fill="x", padx=15, pady=5)
         ctk.CTkLabel(f_flota_row4, text="Alerta Mantenimiento Sistema de Gas (Kilómetros):", font=("Arial", 11, "bold")).pack(side="left", padx=(0, 5))
         ent_km_gas = ctk.CTkEntry(f_flota_row4, width=80); ent_km_gas.pack(side="left", padx=10); ent_km_gas.insert(0, config_actual.get("alerta_gas_km", "5000"))
+        f_flota_row5 = ctk.CTkFrame(f_flota, fg_color="transparent"); f_flota_row5.pack(fill="x", padx=15, pady=5)
+        ctk.CTkLabel(f_flota_row5, text="Próximo Cambio de Aceite de Caja (Kilómetros):", font=("Arial", 11, "bold")).pack(side="left", padx=(0, 5))
+        ent_km_aceite_caja = ctk.CTkEntry(f_flota_row5, width=80); ent_km_aceite_caja.pack(side="left", padx=10); ent_km_aceite_caja.insert(0, config_actual.get("alerta_aceite_caja_km", "40000"))
+        ctk.CTkLabel(f_flota_row5, text="(aplica a todos los usuarios)", font=("Arial", 9, "italic"), text_color="#7f8c8d").pack(side="left", padx=5)
         f_ia = ctk.CTkFrame(f_scroll, corner_radius=10, fg_color="#f4ecf7", border_width=1, border_color="#d7bde2")
         f_ia.pack(fill="x", padx=10, pady=10, ipady=10)
         ctk.CTkLabel(f_ia, text="🤖 Inteligencia Artificial (IA)", font=("Arial", 14, "bold"),
@@ -5883,6 +5927,7 @@ class ControlGeneralEventos:
                 "dias_alerta_vencimiento": ent_dias_alerta.get().strip() or "30",
                 "alerta_aceite_km": ent_km_aceite.get().strip() or "5000",
                 "alerta_aceite_meses": ent_meses_aceite.get().strip() or "6",
+                "alerta_aceite_caja_km": ent_km_aceite_caja.get().strip() or "40000",
                 "alerta_mantenimiento_general_km": ent_km_general.get().strip() or "10000",
                 "alerta_mantenimiento_general_meses": ent_meses_general.get().strip() or "6",
                 "alerta_gas_km": ent_km_gas.get().strip() or "10000",
@@ -5920,6 +5965,13 @@ class ControlGeneralEventos:
                 guardar_tolerancia_app_grifo(ent_tol_grifo.get().strip() or 1)
             except Exception as e:
                 print("Error guardando bancos/grifo en nube:", e)
+
+            try:
+                valor_global_caja = str(nueva_config.get("alerta_aceite_caja_km") or "40000").strip()
+                if not guardar_alerta_aceite_caja_km(valor_global_caja):
+                    print("Aviso: no se pudo guardar el intervalo global de aceite de caja.")
+            except Exception as e:
+                print("Error guardando aceite de caja en nube:", e)
 
             conn_cfg = conectar_db(silencioso=True)
             if conn_cfg:

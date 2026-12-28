@@ -30,11 +30,21 @@ from visor_documentos import ver_documento_ventana as _ver_documento_ventana
 # 🚀 CONFIGURACIÓN GENERAL (límite de km para el cambio de aceite)
 # =========================================================
 def cargar_configuracion_regional():
-    config = {"alerta_aceite_km": "5000", "alerta_cambio_aceite_km": "5000"}
+    config = {"alerta_aceite_km": "5000", "alerta_cambio_aceite_km": "5000",
+              "alerta_aceite_caja_km": "40000"}
     try:
         if os.path.exists(str(CONFIG_FILE)):
             with open(str(CONFIG_FILE), "r", encoding="utf-8") as f:
                 config.update(json.load(f))
+    except Exception:
+        pass
+    # ⚙️ Es un límite global (config_general en Supabase): pisa el valor local
+    #    para que todos los usuarios usen exactamente el mismo intervalo.
+    try:
+        from config_nube import cargar_alerta_aceite_caja_km
+        valor_caja = cargar_alerta_aceite_caja_km()
+        if valor_caja:
+            config["alerta_aceite_caja_km"] = valor_caja
     except Exception:
         pass
     return config
@@ -73,6 +83,19 @@ def limite_km_gas():
         except Exception:
             continue
     return 10000.0
+
+
+def limite_km_aceite_caja():
+    """Cada cuántos km toca el cambio de aceite de caja (global, por defecto 40.000)."""
+    try:
+        v = str(CONFIG_REGIONAL.get("alerta_aceite_caja_km", "") or "").replace(",", ".").strip()
+        if v:
+            n = float(v)
+            if n > 0:
+                return n
+    except Exception:
+        pass
+    return 40000.0
 
 
 def a_numero(valor):
@@ -332,6 +355,9 @@ class FlotaAutomotrizApp:
                     # Son las mismas columnas que usa el Cronograma para sus proyecciones.
                     "ALTER TABLE flota_vehiculos ADD COLUMN km_ultimo_aceite NUMERIC DEFAULT 0",
                     "ALTER TABLE flota_vehiculos ADD COLUMN fecha_ultimo_aceite VARCHAR(20) DEFAULT ''",
+                    # ⚙️ Aceite de caja (transmisión): fecha del último servicio y km.
+                    "ALTER TABLE flota_vehiculos ADD COLUMN fec_aceite_caja VARCHAR(20) DEFAULT ''",
+                    "ALTER TABLE flota_vehiculos ADD COLUMN km_ultimo_aceite_caja NUMERIC DEFAULT 0",
                     # 📎 Certificados escaneados (SOAT y extintor) guardados como PDF/JPG
                     "ALTER TABLE flota_vehiculos ADD COLUMN soat_archivo TEXT DEFAULT ''",
                     "ALTER TABLE flota_vehiculos ADD COLUMN extintor_archivo TEXT DEFAULT ''",
@@ -1042,6 +1068,14 @@ class FlotaAutomotrizApp:
                                             text_color="#e67e22", justify="left", anchor="w",
                                             wraplength=330)
         self.lbl_prox_aceite.pack(fill="x", padx=10, pady=(0, 8))
+        # ⚙️ Aceite de caja: se controla por kilometraje; la fecha queda como
+        #    referencia del último servicio.
+        self.ent_fec_aceite_caja = crear_campo_fecha("Último Cambio de Aceite de Caja:")
+        self.ent_km_aceite_caja = crear_campo("Km del Último Cambio de Aceite de Caja:", "Ej: 45000")
+        self.lbl_prox_aceite_caja = ctk.CTkLabel(self.f_form, text="", font=("Arial", 11),
+                                                 text_color="#e67e22", justify="left", anchor="w",
+                                                 wraplength=330)
+        self.lbl_prox_aceite_caja.pack(fill="x", padx=10, pady=(0, 8))
         # 🛠️ Mantenimiento Preventivo / General: mismas fechas que controla el
         #    dashboard y el cronograma (antes solo se podía registrar desde Compras).
         self.ent_fec_general = crear_campo_fecha("Último Mantenimiento General:")
@@ -1049,6 +1083,8 @@ class FlotaAutomotrizApp:
         # El cálculo del próximo cambio se actualiza mientras se escriben los km
         self.ent_km_aceite.bind("<KeyRelease>", lambda e: self.actualizar_proximo_aceite())
         self.ent_kilometraje.bind("<KeyRelease>", lambda e: self.actualizar_proximo_aceite())
+        self.ent_km_aceite_caja.bind("<KeyRelease>", lambda e: self.actualizar_proximo_aceite_caja())
+        self.ent_kilometraje.bind("<KeyRelease>", lambda e: self.actualizar_proximo_aceite_caja())
         self.ent_fec_correa = crear_campo_fecha("Cambio Correa/Cadena Distribución:")
         self.ent_km_prox_correa = crear_campo("KM Próx. Cambio Correa:", "Ej: 100000")
         self.ent_bat_marca = crear_campo("Marca de Batería:", "Ej: Bosch")
@@ -1172,7 +1208,7 @@ class FlotaAutomotrizApp:
         f_tabla = ctk.CTkFrame(f_derecho, fg_color="transparent")
         f_tabla.pack(fill="both", expand=True)
 
-        columnas = ("id", "placa", "vehiculo", "categoria", "color", "combustible", "kilometraje", "km_aceite", "estado", "titulo", "fecha_titulo")
+        columnas = ("id", "placa", "vehiculo", "categoria", "color", "combustible", "kilometraje", "km_aceite", "km_aceite_caja", "estado", "titulo", "fecha_titulo")
         self.tabla = ttk.Treeview(f_tabla, columns=columnas, show="headings")
         self.tabla.heading("id", text="ID")
         self.tabla.heading("placa", text="Placa")
@@ -1182,6 +1218,7 @@ class FlotaAutomotrizApp:
         self.tabla.heading("combustible", text="Combustible")
         self.tabla.heading("kilometraje", text="Kilometraje")
         self.tabla.heading("km_aceite", text="Km Últ. Aceite")
+        self.tabla.heading("km_aceite_caja", text="Km Últ. Aceite Caja")
         self.tabla.heading("estado", text="Estado")
         self.tabla.heading("titulo", text="N° Título")
         self.tabla.heading("fecha_titulo", text="Fecha Título")
@@ -1194,11 +1231,12 @@ class FlotaAutomotrizApp:
         self.tabla.column("combustible", width=130, anchor="center")
         self.tabla.column("kilometraje", width=90, anchor="center")
         self.tabla.column("km_aceite", width=100, anchor="center")
+        self.tabla.column("km_aceite_caja", width=110, anchor="center")
         self.tabla.column("estado", width=100, anchor="center")
         self.tabla.column("titulo", width=0, stretch=tk.NO)
         self.tabla.column("fecha_titulo", width=0, stretch=tk.NO)
         
-        self.tabla.config(displaycolumns=("placa", "vehiculo", "categoria", "color", "combustible", "kilometraje", "km_aceite", "estado"))
+        self.tabla.config(displaycolumns=("placa", "vehiculo", "categoria", "color", "combustible", "kilometraje", "km_aceite", "km_aceite_caja", "estado"))
 
         scroll_y = ctk.CTkScrollbar(f_tabla, orientation="vertical", command=self.tabla.yview)
         self.tabla.configure(yscrollcommand=scroll_y.set)
@@ -1258,6 +1296,12 @@ class FlotaAutomotrizApp:
         try:
             self.ent_km_aceite.delete(0, tk.END)
             self.lbl_prox_aceite.configure(text="")
+        except Exception:
+            pass
+        try:
+            self.ent_fec_aceite_caja.delete(0, tk.END)
+            self.ent_km_aceite_caja.delete(0, tk.END)
+            self.lbl_prox_aceite_caja.configure(text="")
         except Exception:
             pass
         try:
@@ -1339,14 +1383,14 @@ class FlotaAutomotrizApp:
                     cursor = conn.cursor()
                     if filtro:
                         cursor.execute("""
-                            SELECT id, placa, marca, modelo, anio, color, tipo_combustible, kilometraje, estado, categoria, nro_titulo, fecha_titulo, COALESCE(km_ultimo_aceite, 0)
+                            SELECT id, placa, marca, modelo, anio, color, tipo_combustible, kilometraje, estado, categoria, nro_titulo, fecha_titulo, COALESCE(km_ultimo_aceite, 0), COALESCE(km_ultimo_aceite_caja, 0)
                             FROM flota_vehiculos 
                             WHERE placa ILIKE %s OR marca ILIKE %s OR modelo ILIKE %s 
                             ORDER BY id DESC LIMIT %s OFFSET %s
                         """, (f"%{filtro}%", f"%{filtro}%", f"%{filtro}%", self.registros_por_pagina, offset))
                     else:
                         cursor.execute("""
-                            SELECT id, placa, marca, modelo, anio, color, tipo_combustible, kilometraje, estado, categoria, nro_titulo, fecha_titulo, COALESCE(km_ultimo_aceite, 0)
+                            SELECT id, placa, marca, modelo, anio, color, tipo_combustible, kilometraje, estado, categoria, nro_titulo, fecha_titulo, COALESCE(km_ultimo_aceite, 0), COALESCE(km_ultimo_aceite_caja, 0)
                             FROM flota_vehiculos 
                             ORDER BY id DESC LIMIT %s OFFSET %s
                         """, (self.registros_por_pagina, offset))
@@ -1372,9 +1416,9 @@ class FlotaAutomotrizApp:
             self.tabla.delete(item)
 
         for r in datos:
-            if len(r) < 13:                      # caché de una versión anterior
-                r = tuple(r) + (0,) * (13 - len(r))
-            v_id, placa, marca, modelo, anio, color, comb, km, est, categoria, nro_titulo, fecha_titulo, km_aceite = r
+            if len(r) < 14:                      # caché de una versión anterior
+                r = tuple(r) + (0,) * (14 - len(r))
+            v_id, placa, marca, modelo, anio, color, comb, km, est, categoria, nro_titulo, fecha_titulo, km_aceite, km_aceite_caja = r
             vehiculo_nom = f"{marca} {modelo} ({anio})"
             km_mostrar = km if km else "0"
             cat_mostrar = categoria if categoria else "-"
@@ -1385,8 +1429,15 @@ class FlotaAutomotrizApp:
                 km_aceite_txt = f"{km_aceite_num:,.0f}" + (" ⚠️" if a_numero(km) >= prox else "")
             else:
                 km_aceite_txt = "-"
+            # ⚙️ Km del último cambio de aceite de caja (solo alerta por km)
+            km_aceite_caja_num = a_numero(km_aceite_caja)
+            if km_aceite_caja_num > 0:
+                prox_caja = km_aceite_caja_num + limite_km_aceite_caja()
+                km_aceite_caja_txt = f"{km_aceite_caja_num:,.0f}" + (" ⚠️" if a_numero(km) >= prox_caja else "")
+            else:
+                km_aceite_caja_txt = "-"
             
-            self.tabla.insert("", tk.END, values=(v_id, placa, vehiculo_nom, cat_mostrar, color, comb, km_mostrar, km_aceite_txt, est, nro_titulo, fecha_titulo))
+            self.tabla.insert("", tk.END, values=(v_id, placa, vehiculo_nom, cat_mostrar, color, comb, km_mostrar, km_aceite_txt, km_aceite_caja_txt, est, nro_titulo, fecha_titulo))
             
         if self.pagina_actual > 1:
             self.btn_ant.configure(state="normal")
@@ -1451,6 +1502,35 @@ class FlotaAutomotrizApp:
         except Exception:
             pass
 
+    def actualizar_proximo_aceite_caja(self):
+        """Muestra cuándo toca el próximo cambio de aceite de caja, según los km.
+
+        Se calcula con los km del último cambio + el límite global configurado
+        en Configuración General ('alerta_aceite_caja_km', por defecto 40.000 km).
+        """
+        try:
+            limite = limite_km_aceite_caja()
+            km_actual = a_numero(self.ent_kilometraje.get())
+            km_aceite_caja = a_numero(self.ent_km_aceite_caja.get())
+
+            if km_aceite_caja <= 0:
+                txt = (f"⚙️ Indique los km del último cambio de aceite de caja para "
+                       f"calcular el próximo (cada {limite:,.0f} km).")
+            else:
+                prox = km_aceite_caja + limite
+                txt = f"⚙️ Próximo cambio de aceite de caja: a los {prox:,.0f} km"
+                if km_actual <= 0:
+                    txt += " (registre el kilometraje actual para ver cuánto falta)."
+                else:
+                    faltan = prox - km_actual
+                    if faltan <= 0:
+                        txt += f" · ⚠️ ¡VENCIDO! Ya pasó por {abs(faltan):,.0f} km."
+                    else:
+                        txt += f" · Faltan {faltan:,.0f} km."
+            self.lbl_prox_aceite_caja.configure(text=txt)
+        except Exception:
+            pass
+
     def guardar_vehiculo(self):
         placa = self.ent_placa.get().strip().upper()
         if not placa:
@@ -1470,6 +1550,8 @@ class FlotaAutomotrizApp:
         
         fec_aceite = self.ent_fec_aceite.get().strip()
         km_aceite = a_numero(self.ent_km_aceite.get())   # 🛢️ km del último cambio de aceite
+        fec_aceite_caja = self.ent_fec_aceite_caja.get().strip()
+        km_aceite_caja = a_numero(self.ent_km_aceite_caja.get())   # ⚙️ aceite de caja
         fec_general = self.ent_fec_general.get().strip()
         km_general = a_numero(self.ent_km_general.get())
         fec_correa = self.ent_fec_correa.get().strip()
@@ -1551,7 +1633,8 @@ class FlotaAutomotrizApp:
                     emision_mant_gas=%s, km_mant_gas=%s,
                     fecha_ultimo_general=%s, km_ultimo_general=%s,
                     bat_marca=%s, bat_modelo=%s,
-                    neu_marca=%s, neu_modelo=%s, neu_medidas=%s, neu_km=%s, neu_fecha=%s
+                    neu_marca=%s, neu_modelo=%s, neu_medidas=%s, neu_km=%s, neu_fecha=%s,
+                    fec_aceite_caja=%s, km_ultimo_aceite_caja=%s
                     WHERE id=%s
                 """, (placa, marca, modelo, anio, color, kilometraje, motor, carroceria, combustible, 
                       emi_soat, venc_soat, emi_seguro, venc_seguro, rt, estado, categoria, titulo, 
@@ -1568,6 +1651,7 @@ class FlotaAutomotrizApp:
                       self._valor("ent_bat_marca"), self._valor("ent_bat_modelo"),
                       self._valor("ent_neu_marca"), self._valor("ent_neu_modelo"),
                       self._valor("ent_neu_medidas"), self._valor("ent_neu_km"), self._valor("ent_neu_fecha"),
+                      fec_aceite_caja, km_aceite_caja,
                       self.id_edicion))
                 mensaje_exito = "Vehículo actualizado correctamente."
                 accion_auditoria = f"Actualizó datos del vehículo placa {placa}"
@@ -1586,8 +1670,9 @@ class FlotaAutomotrizApp:
                     emision_mant_gas, km_mant_gas,
                     fecha_ultimo_general, km_ultimo_general,
                     bat_marca, bat_modelo,
-                    neu_marca, neu_modelo, neu_medidas, neu_km, neu_fecha) 
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    neu_marca, neu_modelo, neu_medidas, neu_km, neu_fecha,
+                    fec_aceite_caja, km_ultimo_aceite_caja)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """, (placa, marca, modelo, anio, color, kilometraje, motor, carroceria, combustible, 
                       emi_soat, venc_soat, emi_seguro, venc_seguro, rt, estado, categoria, titulo, 
                       fecha_titulo, ruta_final_archivo, fec_aceite, fec_correa, km_prox_correa, fec_gas, fec_compra_bat, 
@@ -1602,7 +1687,8 @@ class FlotaAutomotrizApp:
                       fec_general, km_general,
                       self._valor("ent_bat_marca"), self._valor("ent_bat_modelo"),
                       self._valor("ent_neu_marca"), self._valor("ent_neu_modelo"),
-                      self._valor("ent_neu_medidas"), self._valor("ent_neu_km"), self._valor("ent_neu_fecha")))
+                      self._valor("ent_neu_medidas"), self._valor("ent_neu_km"), self._valor("ent_neu_fecha"),
+                      fec_aceite_caja, km_aceite_caja))
                 mensaje_exito = "Vehículo registrado correctamente."
                 accion_auditoria = f"Registró nuevo vehículo placa {placa}"
 
@@ -1670,7 +1756,8 @@ class FlotaAutomotrizApp:
                 COALESCE(bat_marca, ''), COALESCE(bat_modelo, ''),
                 COALESCE(neu_marca, ''), COALESCE(neu_modelo, ''), COALESCE(neu_medidas, ''),
                 COALESCE(neu_km, ''), COALESCE(neu_fecha, ''),
-                COALESCE(fecha_ultimo_general, ''), COALESCE(km_ultimo_general, 0)
+                COALESCE(fecha_ultimo_general, ''), COALESCE(km_ultimo_general, 0),
+                COALESCE(fec_aceite_caja, ''), COALESCE(km_ultimo_aceite_caja, 0)
                 FROM flota_vehiculos WHERE id = %s
             """, (vid,))
             r = cursor.fetchone()
@@ -1772,7 +1859,16 @@ class FlotaAutomotrizApp:
                         self.ent_km_general.insert(0, f"{float(r[45]):,.0f}")
                 except Exception:
                     pass
+                # ⚙️ Aceite de caja: r[46] fecha y r[47] km del último cambio.
+                try:
+                    if r[46]:
+                        self.ent_fec_aceite_caja.insert(0, str(r[46]))
+                    if r[47]:
+                        self.ent_km_aceite_caja.insert(0, f"{float(r[47]):,.0f}")
+                except Exception:
+                    pass
                 self.actualizar_proximo_aceite()
+                self.actualizar_proximo_aceite_caja()
 
                 # El botón se habilita si la tarjeta se puede encontrar en ESTE equipo
                 # (la ruta guardada puede venir de otro equipo o ser relativa).

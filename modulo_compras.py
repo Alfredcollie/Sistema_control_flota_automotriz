@@ -4715,6 +4715,10 @@ MANTENIMIENTOS_VEHICULO = (
      "campos": (("fec_aceite", 0), ("fecha_ultimo_aceite", 0)),
      "km": ("km_ultimo_aceite", "Km del cambio"),
      "actual": ("fec_aceite", "fecha_ultimo_aceite", "km_ultimo_aceite")},
+    {"nombre": "⚙️ Cambio de Aceite de Caja",
+     "campos": (("fec_aceite_caja", 0),),
+     "km": ("km_ultimo_aceite_caja", "Km del cambio"),
+     "actual": ("fec_aceite_caja", "km_ultimo_aceite_caja")},
     {"nombre": "⛓️ Cadena / Correa de Tiempo",
      "campos": (("fec_correa", 0),),
      "km": ("km_prox_correa", "Próximo cambio a los (Km)"),
@@ -4754,6 +4758,7 @@ MANTENIMIENTOS_VEHICULO = (
 ETIQUETAS_MANT = {
     "fec_aceite": "Último cambio", "fecha_ultimo_aceite": "Fecha último aceite",
     "km_ultimo_aceite": "Km último aceite", "fec_correa": "Cambio correa",
+    "fec_aceite_caja": "Último aceite de caja", "km_ultimo_aceite_caja": "Km último aceite de caja",
     "km_prox_correa": "Km próximo correa", "fec_rev_gas": "Revisión gas",
     "fecha_ultimo_general": "Último general", "km_ultimo_general": "Km último general",
     "emision_soat": "Emisión SOAT", "vencimiento_soat": "Vence SOAT",
@@ -4773,7 +4778,8 @@ COLUMNAS_MANT = ("placa", "marca", "modelo", "kilometraje", "fec_aceite", "fecha
                  "fec_compra_bat", "fec_venc_bat", "fec_venc_extintor", "km_ultimo_aceite",
                  "km_prox_correa", "km_ultimo_general",
                  "emision_mant_gas", "km_mant_gas", "neu_fecha", "neu_km",
-                 "neu_marca", "neu_modelo", "neu_medidas", "bat_marca", "bat_modelo")
+                 "neu_marca", "neu_modelo", "neu_medidas", "bat_marca", "bat_modelo",
+                 "fec_aceite_caja", "km_ultimo_aceite_caja")
 
 
 def sumar_meses_a_fecha(fecha_txt, meses):
@@ -5278,7 +5284,7 @@ def abrir_reset_mantenimientos_vehiculo(parent, placa, usuario_activo="", al_ter
             #    se propone el kilometraje ACTUAL del vehículo, no el anterior:
             #    si se deja el valor viejo, el dashboard sigue marcando el
             #    mantenimiento como vencido por kilometraje.
-            if col_km in ("km_ultimo_aceite", "km_ultimo_general", "km_mant_gas", "neu_km"):
+            if col_km in ("km_ultimo_aceite", "km_ultimo_aceite_caja", "km_ultimo_general", "km_mant_gas", "neu_km"):
                 if km_actual_veh not in (None, "") and str(km_actual_veh).strip() not in ("", "0", "0.0"):
                     try:
                         ent_km.insert(0, f"{float(str(km_actual_veh).replace(',', '')):,.0f}")
@@ -5331,7 +5337,7 @@ def abrir_reset_mantenimientos_vehiculo(parent, placa, usuario_activo="", al_ter
             if f["item"].get("km") and f["ent_km"] is not None:
                 km_txt = f["ent_km"].get().strip()
                 if (not km_txt and f["item"]["km"][0] in
-                        ("km_ultimo_aceite", "km_ultimo_general", "km_mant_gas", "neu_km")):
+                        ("km_ultimo_aceite", "km_ultimo_aceite_caja", "km_ultimo_general", "km_mant_gas", "neu_km")):
                     km_txt = str(vehiculo.get("kilometraje") or "").strip()
                 if km_txt:
                     try:
@@ -5343,7 +5349,7 @@ def abrir_reset_mantenimientos_vehiculo(parent, placa, usuario_activo="", al_ter
                     sets.append(f"{f['item']['km'][0]} = %s")
                     params.append(km_val)
                     # El kilometraje general del vehículo se mantiene al día
-                    if f["item"]["km"][0] in ("km_ultimo_aceite", "km_ultimo_general"):
+                    if f["item"]["km"][0] in ("km_ultimo_aceite", "km_ultimo_aceite_caja", "km_ultimo_general"):
                         try:
                             km_actual = float(str(vehiculo.get("kilometraje") or "0").replace(",", "") or 0)
                         except ValueError:

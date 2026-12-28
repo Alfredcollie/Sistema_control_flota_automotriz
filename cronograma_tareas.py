@@ -27,13 +27,21 @@ from tareas_seguras import ejecutar_en_hilo
 # =========================================================
 def cargar_configuracion_regional():
     config = {
-        "alerta_cambio_aceite_km": "5000"
+        "alerta_cambio_aceite_km": "5000",
+        "alerta_aceite_caja_km": "40000"
     }
     try:
         if os.path.exists(str(CONFIG_FILE)):
             with open(str(CONFIG_FILE), "r", encoding="utf-8") as f:
                 config.update(json.load(f))
     except Exception: pass
+    try:
+        from config_nube import cargar_alerta_aceite_caja_km
+        valor_caja = cargar_alerta_aceite_caja_km()
+        if valor_caja:
+            config["alerta_aceite_caja_km"] = valor_caja
+    except Exception:
+        pass
     return config
 
 CONFIG_REGIONAL = cargar_configuracion_regional()
@@ -346,6 +354,13 @@ class CalendarioDashboard(ctk.CTkToplevel):
                         # 2. 🚀 INYECCIÓN DE PROYECCIONES VIRTUALES 100% SEGURA
                         if filtro_p in ["Todo", "Por Vehículo"]:
                             lim_aceite = int(CONFIG_REGIONAL.get("alerta_aceite_km", "5000"))
+                            try:
+                                lim_aceite_caja = int(float(str(
+                                    CONFIG_REGIONAL.get("alerta_aceite_caja_km", "40000")).replace(",", ".")))
+                                if lim_aceite_caja <= 0:
+                                    lim_aceite_caja = 40000
+                            except Exception:
+                                lim_aceite_caja = 40000
                             # 💨 Cada cuántos km toca el mantenimiento del sistema de gas
                             try:
                                 lim_gas = int(float(str(CONFIG_REGIONAL.get("alerta_gas_km", "10000")).replace(",", ".")))
@@ -371,6 +386,7 @@ class CalendarioDashboard(ctk.CTkToplevel):
                                         
                                     km_correa_limite = 0.0
                                     km_ultimo_aceite = 0.0
+                                    km_ultimo_aceite_caja = 0.0
                                     km_mant_gas = 0.0
                                     km_neu = 0.0
                                     
@@ -401,6 +417,13 @@ class CalendarioDashboard(ctk.CTkToplevel):
                                         cursor.execute("SELECT km_ultimo_aceite FROM flota_vehiculos WHERE placa = %s", (placa,))
                                         r_ac = cursor.fetchone()
                                         if r_ac and r_ac[0]: km_ultimo_aceite = float(r_ac[0])
+                                    except Exception: conn.rollback()
+
+                                    # ⚙️ Kilometraje del último cambio de aceite de caja
+                                    try:
+                                        cursor.execute("SELECT km_ultimo_aceite_caja FROM flota_vehiculos WHERE placa = %s", (placa,))
+                                        r_ac_caja = cursor.fetchone()
+                                        if r_ac_caja and r_ac_caja[0]: km_ultimo_aceite_caja = float(r_ac_caja[0])
                                     except Exception: conn.rollback()
 
                                     # 📅 VENCIMIENTOS DE LA UNIDAD (SOAT, seguro, revisión técnica,
@@ -548,6 +571,19 @@ class CalendarioDashboard(ctk.CTkToplevel):
                                     
                                     fecha_aceite = datetime.now() + timedelta(days=dias_restantes_aceite)
                                     datos_db.append(("PROY", fecha_aceite.strftime("%d/%m/%Y"), f"⚠️ Proy. Aceite ({prox_aceite_km:,.0f} Km)", evt_name, "Sistema Automático", f"Estimación basada en {prom_diario:.1f} Km/día", "Proyección", "", "No", "Sin aviso"))
+
+                                    # ⚙️ Proyectar cambio de aceite de caja (solo km)
+                                    if km_ultimo_aceite_caja > 0 and lim_aceite_caja > 0:
+                                        prox_aceite_caja_km = km_ultimo_aceite_caja + lim_aceite_caja
+                                        dias_restantes_caja = int((prox_aceite_caja_km - km_fin) / prom_diario)
+                                        if dias_restantes_caja < 0:
+                                            dias_restantes_caja = 0
+                                        fecha_aceite_caja = datetime.now() + timedelta(days=dias_restantes_caja)
+                                        datos_db.append(("PROY", fecha_aceite_caja.strftime("%d/%m/%Y"),
+                                                         f"⚙️ Proy. Aceite de Caja ({prox_aceite_caja_km:,.0f} Km)", evt_name,
+                                                         "Sistema Automático",
+                                                         f"Cambio de aceite de caja de {placa} (cada {lim_aceite_caja:,.0f} km)",
+                                                         "Vencimiento", "", "No", "Sin aviso"))
 
                                     # Proyectar Correa
                                     if km_correa_limite > 0 and km_correa_limite > km_fin:
@@ -966,6 +1002,13 @@ class CronogramaApp:
         self.pantalla_expandida = False
         
         self.limite_aceite = int(CONFIG_REGIONAL.get("alerta_aceite_km", "5000"))
+        try:
+            self.limite_aceite_caja = int(float(str(
+                CONFIG_REGIONAL.get("alerta_aceite_caja_km", "40000")).replace(",", ".")))
+            if self.limite_aceite_caja <= 0:
+                self.limite_aceite_caja = 40000
+        except Exception:
+            self.limite_aceite_caja = 40000
         
         self.inicializar_bd()
         self.crear_interfaz()
@@ -1024,7 +1067,9 @@ class CronogramaApp:
                     cursor.execute("""
                         ALTER TABLE flota_vehiculos 
                         ADD COLUMN IF NOT EXISTS km_ultimo_aceite NUMERIC DEFAULT 0,
-                        ADD COLUMN IF NOT EXISTS fecha_ultimo_aceite VARCHAR(20) DEFAULT ''
+                        ADD COLUMN IF NOT EXISTS fecha_ultimo_aceite VARCHAR(20) DEFAULT '',
+                        ADD COLUMN IF NOT EXISTS fec_aceite_caja VARCHAR(20) DEFAULT '',
+                        ADD COLUMN IF NOT EXISTS km_ultimo_aceite_caja NUMERIC DEFAULT 0
                     """)
                     conn.commit()
                 except Exception:
@@ -1389,13 +1434,15 @@ class CronogramaApp:
         
         ctk.CTkLabel(f_leyenda, text="Límites Configurables:", font=("Arial", 11, "bold")).pack(side="left", padx=(10, 5))
         ctk.CTkLabel(f_leyenda, text=f"Aceite: {self.limite_aceite} Km", font=("Arial", 11)).pack(side="left", padx=10)
+        ctk.CTkLabel(f_leyenda, text=f"Aceite de Caja: {self.limite_aceite_caja:,.0f} Km", font=("Arial", 11)).pack(side="left", padx=10)
         ctk.CTkLabel(f_leyenda, text="Correa: (Según Ficha de Vehículo)", font=("Arial", 11)).pack(side="left", padx=10)
 
         f_tabla_p = ctk.CTkFrame(self.tab_proyecciones, fg_color="transparent")
         f_tabla_p.pack(fill="both", expand=True)
 
         # Se elimina "falta_general"
-        cols = ("placa", "km_actual", "uso_diario", "falta_aceite", "faltan_dias_aceite", "falta_correa", "estado")
+        cols = ("placa", "km_actual", "uso_diario", "falta_aceite", "faltan_dias_aceite",
+                "falta_aceite_caja", "faltan_dias_aceite_caja", "falta_correa", "estado")
         self.tabla_proy = ttk.Treeview(f_tabla_p, columns=cols, show="headings", style="Treeview")
         
         self.tabla_proy.heading("placa", text="Vehículo (Placa)")
@@ -1403,6 +1450,8 @@ class CronogramaApp:
         self.tabla_proy.heading("uso_diario", text="Uso Diario Promedio")
         self.tabla_proy.heading("falta_aceite", text="Próx. Aceite (Km)")
         self.tabla_proy.heading("faltan_dias_aceite", text="Días Restantes (Est.)")
+        self.tabla_proy.heading("falta_aceite_caja", text="Próx. Aceite de Caja (Km)")
+        self.tabla_proy.heading("faltan_dias_aceite_caja", text="Días Restantes Caja (Est.)")
         self.tabla_proy.heading("falta_correa", text="Próx. Correa (Km)")
         self.tabla_proy.heading("estado", text="Estado General")
         
@@ -1411,6 +1460,8 @@ class CronogramaApp:
         self.tabla_proy.column("uso_diario", width=140, anchor="center")
         self.tabla_proy.column("falta_aceite", width=130, anchor="center")
         self.tabla_proy.column("faltan_dias_aceite", width=140, anchor="center")
+        self.tabla_proy.column("falta_aceite_caja", width=180, anchor="center")
+        self.tabla_proy.column("faltan_dias_aceite_caja", width=190, anchor="center")
         self.tabla_proy.column("falta_correa", width=130, anchor="center")
         self.tabla_proy.column("estado", width=150, anchor="center")
         
@@ -1467,7 +1518,7 @@ class CronogramaApp:
         ctk.CTkLabel(f_cont, text="Tipo de Mantenimiento Realizado:", font=("Arial", 11, "bold")).pack(anchor="w")
         
         # 🚀 SÓLO ACEITE Y CORREA
-        cmb_tipo = ctk.CTkComboBox(f_cont, values=["Cambio de Aceite", "Cambio de Correa"], state="readonly", command=toggle_correa)
+        cmb_tipo = ctk.CTkComboBox(f_cont, values=["Cambio de Aceite", "Cambio de Aceite de Caja", "Cambio de Correa"], state="readonly", command=toggle_correa)
         cmb_tipo.pack(fill="x", pady=(0, 10))
         cmb_tipo.set("Cambio de Aceite")
 
@@ -1512,6 +1563,10 @@ class CronogramaApp:
                     c2.execute("UPDATE flota_vehiculos SET km_ultimo_aceite = %s, "
                                "fecha_ultimo_aceite = %s, fec_aceite = %s WHERE placa = %s",
                                (km_val, fecha, fecha, placa))
+                elif tipo == "Cambio de Aceite de Caja":
+                    c2.execute("UPDATE flota_vehiculos SET km_ultimo_aceite_caja = %s, "
+                               "fec_aceite_caja = %s WHERE placa = %s",
+                               (km_val, fecha, placa))
                 elif tipo == "Cambio de Correa":
                     limite_str = ent_limite_correa.get().strip()
                     if not limite_str:
@@ -1541,7 +1596,7 @@ class CronogramaApp:
 
     def calcular_proyecciones(self):
         for item in self.tabla_proy.get_children(): self.tabla_proy.delete(item)
-        self.tabla_proy.insert("", tk.END, values=("", "", "", "Analizando historial de compras...", "", "", ""))
+        self.tabla_proy.insert("", tk.END, values=("", "", "", "Analizando historial de compras...", "", "", "", "", ""))
         
         # El hilo solo consulta la base de datos; la tabla se pinta luego en el
         # hilo principal (tocar Tk desde un hilo congela la app en macOS).
@@ -1560,6 +1615,7 @@ class CronogramaApp:
                         
                         km_correa_limite = 0.0
                         km_ultimo_aceite = 0.0
+                        km_ultimo_aceite_caja = 0.0
                         
                         try:
                             cursor.execute("SELECT km_prox_correa FROM flota_vehiculos WHERE placa = %s", (placa,))
@@ -1571,6 +1627,12 @@ class CronogramaApp:
                             cursor.execute("SELECT km_ultimo_aceite FROM flota_vehiculos WHERE placa = %s", (placa,))
                             r_ac = cursor.fetchone()
                             if r_ac and r_ac[0]: km_ultimo_aceite = float(r_ac[0])
+                        except Exception: conn.rollback()
+
+                        try:
+                            cursor.execute("SELECT km_ultimo_aceite_caja FROM flota_vehiculos WHERE placa = %s", (placa,))
+                            r_ac_caja = cursor.fetchone()
+                            if r_ac_caja and r_ac_caja[0]: km_ultimo_aceite_caja = float(r_ac_caja[0])
                         except Exception: conn.rollback()
 
                         historial_crudo = []
@@ -1613,7 +1675,7 @@ class CronogramaApp:
                         historial_procesado.sort(key=lambda x: x[0])
 
                         if len(historial_procesado) < 2:
-                            datos_calculados.append((placa, "No hay historial", "N/A", "N/A", "N/A", "N/A", "estado_amarillo", "Requiere 2+ cargas de gas"))
+                            datos_calculados.append((placa, "No hay historial", "N/A", "N/A", "N/A", "N/A", "N/A", "N/A", "estado_amarillo", "Requiere 2+ cargas de gas"))
                             continue
 
                         # 🚀 MATEMÁTICA EXACTA BASADA EN EL RITMO ACTUAL (Últimos 30 días)
@@ -1645,6 +1707,15 @@ class CronogramaApp:
                             km_faltantes_aceite = prox_aceite_km - km_fin
                             dias_restantes_aceite = int(km_faltantes_aceite / promedio_diario)
 
+                            # ⚙️ Aceite de caja: próximo km y estimación de días
+                            if km_ultimo_aceite_caja > 0:
+                                prox_aceite_caja_km = km_ultimo_aceite_caja + self.limite_aceite_caja
+                                km_faltantes_aceite_caja = prox_aceite_caja_km - km_fin
+                                dias_restantes_aceite_caja = int(km_faltantes_aceite_caja / promedio_diario)
+                            else:
+                                km_faltantes_aceite_caja = -1
+                                dias_restantes_aceite_caja = -1
+
                             # Correa
                             km_faltantes_correa = (km_correa_limite - km_fin) if km_correa_limite > 0 else -1
 
@@ -1652,10 +1723,14 @@ class CronogramaApp:
                             tag_color = "estado_verde"
                             estado_texto = "Óptimo"
 
-                            if dias_restantes_aceite <= 0 or (km_correa_limite > 0 and km_faltantes_correa <= 0):
+                            if (dias_restantes_aceite <= 0
+                                    or (km_ultimo_aceite_caja > 0 and km_faltantes_aceite_caja <= 0)
+                                    or (km_correa_limite > 0 and km_faltantes_correa <= 0)):
                                 tag_color = "estado_rojo"
                                 estado_texto = "¡MANTENIMIENTO URGENTE!"
-                            elif dias_restantes_aceite <= 15 or (km_correa_limite > 0 and km_faltantes_correa <= 1000):
+                            elif (dias_restantes_aceite <= 15
+                                  or (km_ultimo_aceite_caja > 0 and km_faltantes_aceite_caja <= 1000)
+                                  or (km_correa_limite > 0 and km_faltantes_correa <= 1000)):
                                 tag_color = "estado_amarillo"
                                 estado_texto = "Próximo a Vencer"
 
@@ -1665,6 +1740,10 @@ class CronogramaApp:
                                 f"{promedio_diario:.1f} Km/día", 
                                 f"Faltan {km_faltantes_aceite:,.0f} Km", 
                                 f"~ {dias_restantes_aceite} Días", 
+                                (f"Faltan {km_faltantes_aceite_caja:,.0f} Km"
+                                 if km_ultimo_aceite_caja > 0 else "Sin configurar"),
+                                (f"~ {dias_restantes_aceite_caja} Días"
+                                 if km_ultimo_aceite_caja > 0 else "Sin configurar"),
                                 f"Faltan {km_faltantes_correa:,.0f} Km" if km_correa_limite > 0 else "Sin configurar",
                                 tag_color,
                                 estado_texto
@@ -1694,13 +1773,13 @@ class CronogramaApp:
         for item in self.tabla_proy.get_children(): self.tabla_proy.delete(item)
 
         if not datos:
-            self.tabla_proy.insert("", tk.END, values=("", "", "", "No hay facturas de combustible suficientes.", "", "", ""))
+            self.tabla_proy.insert("", tk.END, values=("", "", "", "No hay facturas de combustible suficientes.", "", "", "", "", ""))
             return
 
         for r in datos:
-            # (placa, km_actual, uso_diario, falta_aceite, dias, falta_correa, tag, texto)
-            valores = (r[0], r[1], r[2], r[3], r[4], r[5], r[7])
-            self.tabla_proy.insert("", tk.END, values=valores, tags=(r[6],))
+            # (placa, km_actual, uso_diario, falta_aceite, dias, falta_caja, dias_caja, falta_correa, tag, texto)
+            valores = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[9])
+            self.tabla_proy.insert("", tk.END, values=valores, tags=(r[8],))
 
     def toggle_vista_google(self, choice=None):
         tipo = self.tipo_entrada_var.get()

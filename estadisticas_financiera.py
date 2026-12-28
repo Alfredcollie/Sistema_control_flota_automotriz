@@ -1652,9 +1652,10 @@ class EstadisticasFinancieraApp:
                                     COALESCE(km_ultimo_aceite,0), COALESCE(km_prox_correa,''),
                                     COALESCE(fec_venc_extintor,''), COALESCE(fec_rev_gas,''),
                                     COALESCE(fec_venc_bat,''), COALESCE(fecha_ultimo_general,''),
-                                    COALESCE(km_ultimo_general,''), COALESCE(emision_mant_gas,''),
+                                    COALESCE(km_ultimo_general,0), COALESCE(emision_mant_gas,''),
                                     COALESCE(km_mant_gas,''), COALESCE(neu_fecha,''), COALESCE(neu_km,''),
-                                    COALESCE(serial_motor,'')
+                                    COALESCE(serial_motor,''), COALESCE(fec_aceite_caja,''),
+                                    COALESCE(km_ultimo_aceite_caja,0)
                              FROM flota_vehiculos ORDER BY placa"""):
                 if self._placa_objetivo and norm_placa(fila[0]) != self._placa_objetivo:
                     continue
@@ -1665,7 +1666,8 @@ class EstadisticasFinancieraApp:
                                            parse_num(fila[12]), parse_num(fila[13]), str(fila[14] or ""),
                                            _venc_gas_txt(fila[15]), str(fila[16] or ""), str(fila[17] or ""),
                                            parse_num(fila[18]), str(fila[19] or ""), parse_num(fila[20]),
-                                           str(fila[21] or ""), parse_num(fila[22]), str(fila[23] or "")])
+                                           str(fila[21] or ""), parse_num(fila[22]), str(fila[23] or ""),
+                                           str(fila[24] or ""), parse_num(fila[25])])
             S["flota"] = {"cols": [("Placa", TXT), ("Marca", TXT), ("Modelo", TXT), ("Año", TXT), ("Categoría", TXT),
                                    ("Estado", TXT), ("Tipo Combustible", TXT), ("Kilometraje", NUM),
                                    ("Venc. SOAT", TXT), ("Venc. Rev. Técnica", TXT), ("Venc. Seguro", TXT),
@@ -1674,7 +1676,8 @@ class EstadisticasFinancieraApp:
                                    ("Venc. Garantía Batería", TXT), ("Últ. Mant. General", TXT),
                                    ("Km Últ. Mant. General", NUM), ("Emisión Mant. Gas", TXT),
                                    ("Km Mant. Gas", NUM), ("Cambio Neumáticos", TXT), ("Km Neumáticos", NUM),
-                                   ("Serial Motor", TXT)],
+                                   ("Serial Motor", TXT), ("Fecha Últ. Aceite Caja", TXT),
+                                   ("Km Últ. Aceite Caja", NUM)],
                           "filas": flota_filas_salida}
 
             S["ordenes_servicio"] = {"cols": [("Nº Orden", TXT), ("Placa", TXT), ("Vehículo", TXT), ("Proveedor", TXT),
