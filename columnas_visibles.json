@@ -7,12 +7,13 @@
  "compras_facturas": [
   "num",
   "fecha",
+  "hora",
   "nro_doc",
-  "orden",
   "ruc",
+  "evento",
+  "kilometraje",
   "cantidad",
   "desc",
-  "metodo_pago",
   "neto"
  ],
  "compras_cuentas_pagar": [
