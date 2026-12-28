@@ -36,7 +36,7 @@ def cargar_config():
     crudo = os.environ.get("CONFIG_LOCAL_JSON", "")
     if crudo and len(crudo.strip()) > 10:
         try:
-            datos = json.loads(crudo)
+            datos = json.loads(crudo.lstrip("\ufeff"))
             if isinstance(datos, dict):
                 return datos
         except Exception:
