@@ -906,7 +906,7 @@ def cargar_configuracion_general():
         "escaner_origen": "Cristal (una página a la vez)", "escaner_paginas": "1",
         "escaner_ocr": "Sí", "escaner_idioma_ocr": "Automático", "escaner_optimizar": "Sí",
         "escaner_modo": "Automático (sin ventanas)", "escaner_carpeta": "",
-        "orden_operativos": ["clientes", "ordenes_cliente", "cronograma", "ordenes", "proveedores", "flota", "planificacion_despacho", "choferes"],
+        "orden_operativos": ["clientes", "ordenes_cliente", "cronograma", "ordenes", "proveedores", "flota", "planificacion_despacho", "choferes", "asistencia_gps"],
         "orden_finanzas": ["ventas", "compras", "libro_diario", "libro_mayor", "impuestos", "cobranza", "dashboard", "banco", "cuentas", "nomina"],
         "orden_ajustes": ["configuracion", "usuarios", "bitacora"]
     }
@@ -1417,12 +1417,15 @@ def inicializar_seguridad_db():
                 latitud NUMERIC,
                 longitud NUMERIC,
                 radio NUMERIC,
-                estado VARCHAR(20) DEFAULT 'Activo'
+                estado VARCHAR(20) DEFAULT 'Activo',
+                nombre VARCHAR(150) DEFAULT '',
+                actualizado_en TIMESTAMPTZ DEFAULT now()
             )
             """)
             cursor.execute("SELECT COUNT(*) FROM configuracion_geocerca")
             if cursor.fetchone()[0] == 0:
-                cursor.execute("INSERT INTO configuracion_geocerca (latitud, longitud, radio) VALUES (-12.046374, -77.042793, 100.0)")
+                cursor.execute("INSERT INTO configuracion_geocerca (latitud, longitud, radio, estado, nombre) "
+                               "VALUES (-12.046374, -77.042793, 30.0, 'Activo', 'Ubicación 1')")
 
             cursor.execute("""
             CREATE TABLE IF NOT EXISTS registro_asistencia (
@@ -1689,6 +1692,7 @@ class ControlGeneralEventos:
             "flota": "🚙 Flota Automotriz",
             "planificacion_despacho": "🚚 Planificación de Despacho",
             "choferes": "👤 Control de Choferes",
+            "asistencia_gps": "📍 Asistencia GPS (App)",
             "ventas": "💼 Ventas (Facturas y Cobros)",
             "compras": "🛒 Compras (Facturas y Pagos)",
             "libro_diario": "📖 Libro Diario General",
@@ -1715,6 +1719,7 @@ class ControlGeneralEventos:
             "flota": self.abrir_modulo_flota,
             "planificacion_despacho": self.abrir_modulo_planificacion_despacho,
             "choferes": self.abrir_modulo_choferes,
+            "asistencia_gps": self.abrir_modulo_asistencia_gps,
             "ventas": self.abrir_modulo_ventas,
             "compras": self.abrir_modulo_compras,
             "libro_diario": self.abrir_modulo_libro_diario,
@@ -3870,6 +3875,22 @@ class ControlGeneralEventos:
             return choferes.ChoferesApp(cuerpo, self.usuario_activo)
         self.abrir_ventana_modulo("choferes", self._titulo_modulo("choferes"), construir)
 
+    def abrir_modulo_asistencia_gps(self):
+        """📍 Reporte de marcas de la app Asistencia GPS (llegada / salida)."""
+        if not self.tiene_permiso("asistencia_gps"):
+            return messagebox.showerror("Denegado", "No tiene permisos para Asistencia GPS.")
+        def construir(cuerpo):
+            import asistencia_gps_core
+            import modulo_asistencia_gps
+            importlib.reload(asistencia_gps_core)
+            importlib.reload(modulo_asistencia_gps)
+            app = modulo_asistencia_gps.AsistenciaGPSApp(cuerpo, self.usuario_activo)
+            registrar_auditoria(self.usuario_activo, "Asistencia GPS",
+                                "Accedió al módulo de Asistencia GPS (App)")
+            return app
+        self.abrir_ventana_modulo("asistencia_gps",
+                                  self._titulo_modulo("asistencia_gps"), construir)
+
     def abrir_modulo_inspeccion_vehicular(self):
         if not self.tiene_permiso("inspeccion_vehicular"): return messagebox.showerror("Denegado", "No tiene permisos.")
         def construir(cuerpo):
@@ -3928,20 +3949,6 @@ class ControlGeneralEventos:
         config_actual = cargar_configuracion_general()
         device_id = obtener_device_id()
         
-        lat_val, lon_val, rad_val = "-12.046374", "-77.042793", "100"
-        conn_geo = conectar_db(silencioso=True)
-        if conn_geo:
-            try:
-                with conn_geo.cursor() as c_geo:
-                    c_geo.execute("SELECT latitud, longitud, radio FROM configuracion_geocerca LIMIT 1")
-                    res_geo = c_geo.fetchone()
-                    if res_geo:
-                        lat_val, lon_val, rad_val = str(res_geo[0]), str(res_geo[1]), str(res_geo[2])
-            except Exception:
-                pass
-            finally:
-                liberar_conexion(conn_geo)
-                
         f_header = ctk.CTkFrame(v_conf, fg_color="transparent")
         f_header.pack(fill="x", padx=25, pady=(20, 10))
         ctk.CTkLabel(f_header, text="⚙️ Configuración General del Sistema", font=("Arial", 22, "bold"), text_color="#1f538d").pack(side="left")
@@ -5628,16 +5635,11 @@ class ControlGeneralEventos:
         ent_impresora.pack(fill="x", padx=15)
         ent_impresora.insert(0, config_actual.get("impresora", ""))
 
-        f_geo = ctk.CTkFrame(f_scroll, corner_radius=10, fg_color="#fdf2e9", border_width=1, border_color="#fadbd8")
-        f_geo.pack(fill="x", padx=10, pady=10, ipady=10)
-        ctk.CTkLabel(f_geo, text="📍 Geocerca y Asistencia Automática GPS", font=("Arial", 14, "bold"), text_color="#d35400").pack(anchor="w", padx=15, pady=(10, 5))
-        f_geo_row = ctk.CTkFrame(f_geo, fg_color="transparent"); f_geo_row.pack(fill="x", padx=15, pady=5)
-        ctk.CTkLabel(f_geo_row, text="Latitud:", font=("Arial", 11, "bold")).pack(side="left")
-        ent_lat_geo = ctk.CTkEntry(f_geo_row, width=150); ent_lat_geo.pack(side="left", padx=5); ent_lat_geo.insert(0, lat_val)
-        ctk.CTkLabel(f_geo_row, text="Longitud:", font=("Arial", 11, "bold")).pack(side="left", padx=(15, 5))
-        ent_lon_geo = ctk.CTkEntry(f_geo_row, width=150); ent_lon_geo.pack(side="left", padx=5); ent_lon_geo.insert(0, lon_val)
-        ctk.CTkLabel(f_geo_row, text="Radio (Metros):", font=("Arial", 11, "bold")).pack(side="left", padx=(15, 5))
-        ent_rad_geo = ctk.CTkEntry(f_geo_row, width=80); ent_rad_geo.pack(side="left", padx=5); ent_rad_geo.insert(0, rad_val)
+        # 📍 Geocercas de la app «Asistencia GPS»: lista de una o varias ubicaciones
+        # (tabla configuracion_geocerca de Supabase) + sincronización de fotos.
+        from panel_geocercas_asistencia import PanelGeocercasAsistencia
+        self._panel_geocercas_conf = PanelGeocercasAsistencia(f_scroll, v_conf)
+        self._panel_geocercas_conf.pack(fill="x", padx=10, pady=10)
         
         f_flota = ctk.CTkFrame(f_scroll, corner_radius=10)
         f_flota.pack(fill="x", padx=10, pady=10, ipady=10)
@@ -5844,17 +5846,8 @@ class ControlGeneralEventos:
             if cuenta_grifo_sel in ("", "Ninguna"):
                 cuenta_grifo_sel = ""
                     
-            conn_geo_upd = conectar_db(silencioso=True)
-            if conn_geo_upd:
-                try:
-                    with conn_geo_upd.cursor() as c_geo_upd:
-                        c_geo_upd.execute("UPDATE configuracion_geocerca SET latitud=%s, longitud=%s, radio=%s", (
-                            float(ent_lat_geo.get().strip() or 0), float(ent_lon_geo.get().strip() or 0), float(ent_rad_geo.get().strip() or 100)))
-                        conn_geo_upd.commit()
-                except Exception as e:
-                    print("Error guardando geocerca:", e)
-                finally:
-                    liberar_conexion(conn_geo_upd)
+            # Las geocercas de la app «Asistencia GPS» se guardan al instante desde
+            # su panel (agregar/editar/eliminar); no dependen de este botón.
 
             # La sincronización en la nube (remote y carpeta de la nube) se
             # guarda en Supabase con regla "first-write-wins": el primer equipo
