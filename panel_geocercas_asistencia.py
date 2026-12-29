@@ -29,7 +29,9 @@ class PanelGeocercasAsistencia(ctk.CTkFrame):
     def __init__(self, padre, ventana=None):
         super().__init__(padre, corner_radius=10, fg_color="#fdf2e9",
                          border_width=1, border_color="#fadbd8")
-        self.ventana = ventana or self.winfo_toplevel()
+        # Todos los diálogos y mensajes de este panel usan self.window.
+        self.window = ventana or self.winfo_toplevel()
+        self.ventana = self.window
         self._datos = []
         self._iids = {}
         self._sincronizando = False
