@@ -200,7 +200,8 @@ def sincronizar_fotos(conn=None) -> dict[str, Any]:
         "sin_foto": [], "errores": [], "detalle": [],
     }
     try:
-        asegurar_esquema_asistencia(conn)
+        # El esquema (tablas/índices) lo mantiene la API de Render. Desde el
+        # escritorio solo se leen/escriben datos con el rol flota_app.
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT BTRIM(dni), nombres, COALESCE(ruta_documentos, '') "

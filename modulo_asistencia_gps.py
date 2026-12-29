@@ -235,10 +235,6 @@ class AsistenciaGPSApp(ctk.CTkFrame):
             messagebox.showerror("Sin conexión", "No se pudo conectar con Supabase.", parent=self)
             return
         try:
-            try:
-                core.asegurar_esquema_asistencia(conn)
-            except Exception:
-                pass
             self._recargar_combo_choferes(conn)
             dni = self._dni_seleccionado()
             resumenes = core.listar_resumenes(conn, desde, hasta, dni)

@@ -114,7 +114,9 @@ class PanelGeocercasAsistencia(ctk.CTkFrame):
         if not conn:
             return
         try:
-            core.asegurar_esquema_asistencia(conn)
+            # Solo lectura/escritura de datos: el esquema lo crea y mantiene la
+            # API de Render. El rol de escritorio (flota_app) no es dueño de las
+            # tablas nuevas y no debe intentar CREATE/ALTER/INDEX aquí.
             self._datos = core.listar_ubicaciones(conn, solo_activas=False)
         except Exception as e:
             self.lbl_estado.configure(text="No se pudieron leer las ubicaciones: %s" % e)
