@@ -1718,6 +1718,131 @@ def tasa_igv_de_montos(base, igv):
 # 🧾 NOTAS DE CRÉDITO DE COMPRAS (saldo a favor del proveedor)
 # =========================================================
 _SCHEMA_NOTAS_OK = False
+_ESQUEMA_NOTAS_VERSION = "2026-12-29"
+
+
+def _ruta_marca_esquema_notas():
+    try:
+        from app_paths import DATA_DIR
+        return os.path.join(str(DATA_DIR), "esquema_notas_credito.json")
+    except Exception:
+        return None
+
+
+def _marca_esquema_notas_valida():
+    """True si este equipo ya verificó el esquema de Notas de Crédito."""
+    try:
+        ruta = _ruta_marca_esquema_notas()
+        if not ruta or not os.path.exists(ruta):
+            return False
+        with open(ruta, "r", encoding="utf-8") as f:
+            datos = json.load(f)
+        return str(datos.get("version", "")) == _ESQUEMA_NOTAS_VERSION
+    except Exception:
+        return False
+
+
+def _guardar_marca_esquema_notas():
+    try:
+        ruta = _ruta_marca_esquema_notas()
+        if not ruta:
+            return
+        carpeta = os.path.dirname(ruta)
+        if carpeta:
+            os.makedirs(carpeta, exist_ok=True)
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump({"version": _ESQUEMA_NOTAS_VERSION}, f)
+    except Exception:
+        pass
+
+
+def _notas_credito_esquema_completo(conn):
+    """True si las tablas, índices, funciones y triggers ya existen.
+
+    Una sola consulta al catálogo evita ejecutar ~20 sentencias DDL (con su
+    commit cada una) en CADA apertura del módulo.
+    """
+    with conn.cursor() as c:
+        c.execute("""
+            SELECT
+                to_regclass('public.notas_credito_recibidas') IS NOT NULL
+                AND to_regclass('public.notas_credito_aplicaciones') IS NOT NULL
+                AND to_regclass('public.notas_credito_sin_duplicados') IS NOT NULL
+                AND to_regclass('public.idx_nc_aplic_nota') IS NOT NULL
+                AND to_regclass('public.idx_nc_aplic_factura') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'public'
+                      AND p.proname = 'f_nc_borrar_por_factura')
+                AND EXISTS (
+                    SELECT 1 FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'public'
+                      AND p.proname = 'f_nc_borrar_por_nota')
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger t
+                    JOIN pg_class cl ON cl.oid = t.tgrelid
+                    JOIN pg_namespace n ON n.oid = cl.relnamespace
+                    WHERE n.nspname = 'public'
+                      AND cl.relname = 'facturas_recibidas'
+                      AND t.tgname = 'trg_nc_borrar_por_factura'
+                      AND NOT t.tgisinternal)
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger t
+                    JOIN pg_class cl ON cl.oid = t.tgrelid
+                    JOIN pg_namespace n ON n.oid = cl.relnamespace
+                    WHERE n.nspname = 'public'
+                      AND cl.relname = 'notas_credito_recibidas'
+                      AND t.tgname = 'trg_nc_borrar_por_nota'
+                      AND NOT t.tgisinternal)
+        """)
+        return bool(c.fetchone()[0])
+
+
+def _facturas_recibidas_esquema_completo(conn):
+    """True si todas las columnas/índices/triggers que usa Compras ya existen.
+
+    Evita ejecutar ~20 sentencias DDL (con su commit) en cada apertura.
+    """
+    with conn.cursor() as c:
+        c.execute("""
+            SELECT
+                to_regclass('public.facturas_recibidas') IS NOT NULL
+                AND (SELECT count(*) FROM information_schema.columns
+                     WHERE table_schema = 'public'
+                       AND table_name = 'facturas_recibidas'
+                       AND column_name IN (
+                           'id', 'tipo_documento', 'fecha', 'proveedor',
+                           'descripcion', 'evento_asociado', 'subtotal', 'impuesto',
+                           'total', 'archivo_ruta', 'dias_credito', 'det_porcentaje',
+                           'det_monto', 'numero_documento', 'categoria',
+                           'kilometraje', 'cantidad_combustible', 'ruc',
+                           'imagen_base64', 'es_compra_cruzada',
+                           'pagado_por_tercero', 'soporte_pago_tercero',
+                           'comision_interbancaria', 'es_interbancario',
+                           'id_orden_servicio', 'orden_servicio',
+                           'chofer_asociado', 'delivery', 'op_exonerada')) = 29
+                AND to_regclass('public.facturas_recibidas_sin_duplicados') IS NOT NULL
+                AND (SELECT count(*) FROM information_schema.columns
+                     WHERE table_schema = 'public'
+                       AND table_name = 'pagos_comprobantes'
+                       AND column_name = 'comision') = 1
+                AND EXISTS (
+                    SELECT 1 FROM pg_proc p
+                    JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'public'
+                      AND p.proname = 'f_detach_pagos_factura')
+                AND EXISTS (
+                    SELECT 1 FROM pg_trigger t
+                    JOIN pg_class cl ON cl.oid = t.tgrelid
+                    JOIN pg_namespace n ON n.oid = cl.relnamespace
+                    WHERE n.nspname = 'public'
+                      AND cl.relname = 'facturas_recibidas'
+                      AND t.tgname = 'trg_detach_pagos_factura'
+                      AND NOT t.tgisinternal)
+        """)
+        return bool(c.fetchone()[0])
 
 
 def crear_tablas_notas_credito(forzar=False):
@@ -1725,10 +1850,28 @@ def crear_tablas_notas_credito(forzar=False):
     global _SCHEMA_NOTAS_OK
     if _SCHEMA_NOTAS_OK and not forzar:
         return True
+    # ⚡ Marca local: este equipo ya verificó este mismo esquema. Evita la
+    #    consulta de introspección (y la conexión) en cada apertura.
+    if not forzar and _marca_esquema_notas_valida():
+        _SCHEMA_NOTAS_OK = True
+        return True
     conn = conectar_db(silencioso=True)
     if not conn:
         return False
     try:
+        # ⚡ Camino rápido: si el esquema ya está completo, no se ejecuta DDL.
+        #    Antes se hacían ~20 viajes a Supabase (cada uno con su commit) en
+        #    cada apertura del módulo.
+        try:
+            if _notas_credito_esquema_completo(conn):
+                _SCHEMA_NOTAS_OK = True
+                _guardar_marca_esquema_notas()
+                return True
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         with conn.cursor() as c:
             c.execute("""
                 CREATE TABLE IF NOT EXISTS notas_credito_recibidas (
@@ -1771,6 +1914,7 @@ def crear_tablas_notas_credito(forzar=False):
                           "WHERE COALESCE(numero_documento,'') <> ''")
             except Exception:
                 conn.rollback()
+            todo_ok = True
             for sentencia in (
                 "CREATE INDEX IF NOT EXISTS idx_nc_aplic_nota ON notas_credito_aplicaciones (id_nota)",
                 "CREATE INDEX IF NOT EXISTS idx_nc_aplic_factura ON notas_credito_aplicaciones (id_factura)",
@@ -1792,10 +1936,13 @@ def crear_tablas_notas_credito(forzar=False):
                     c.execute(sentencia)
                     conn.commit()
                 except Exception:
+                    todo_ok = False
                     conn.rollback()
             conn.commit()
-        _SCHEMA_NOTAS_OK = True
-        return True
+        _SCHEMA_NOTAS_OK = todo_ok
+        if todo_ok:
+            _guardar_marca_esquema_notas()
+        return todo_ok
     except Exception as e:
         print("Aviso - tablas de notas de crédito:", e)
         try:
@@ -6009,6 +6156,17 @@ class FacturasRecibidasTab:
             conn = conectar_db(silencioso=True)
             if not conn: return
             try:
+                # ⚡ Camino rápido: si el esquema ya está completo, no se ejecuta
+                #    ningún DDL (antes eran ~20 sentencias con commit por apertura).
+                try:
+                    if _facturas_recibidas_esquema_completo(conn):
+                        _SCHEMA_COMPRAS_OK = True
+                        return
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
                 cursor = conn.cursor()
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS facturas_recibidas (
@@ -6096,7 +6254,9 @@ class FacturasRecibidasTab:
                 except: conn.rollback()
                 _SCHEMA_COMPRAS_OK = True
                 try:
-                    crear_tablas_notas_credito(forzar=True)
+                    # La comprobación rápida ya pudo dejarlo listo; si falta algo
+                    # (instalación nueva), este segundo intento lo completa.
+                    crear_tablas_notas_credito()
                 except Exception:
                     pass
             except Exception: pass
@@ -7849,7 +8009,8 @@ class FacturasRecibidasTab:
         self.combo_categoria.pack(side="left", fill="x", expand=True)
         # Abre la MISMA ventana de categorías que el módulo de Banco
         ctk.CTkButton(f_cat, text="⚙️", width=34, fg_color="#8e44ad", hover_color="#703688", command=self.agregar_nueva_categoria).pack(side="right", padx=(5, 0))
-        self.cargar_categorias()
+        # Las categorías se cargan en segundo plano cuando la tabla ya mostró
+        # sus datos, para no competir por las conexiones al abrir el módulo.
 
         ctk.CTkLabel(self.f_form, text="Vehículo Asignado (Placa):", font=("Arial", 11, "bold")).pack(anchor="w", padx=10)
         f_veh = ctk.CTkFrame(self.f_form, fg_color="transparent")
@@ -8260,12 +8421,8 @@ class FacturasRecibidasTab:
         f_gestion = ctk.CTkFrame(self.f_wrapper_derecha, fg_color="transparent")
         f_gestion.pack(fill="x", pady=(8, 0))
 
-        # Descarga de tickets al abrir el módulo (en segundo plano, aviso en el hilo principal)
-        ejecutar_en_hilo(
-            self.main_root,
-            lambda estado: estado.update(n=self.sincronizar_tickets_pendientes_automatico()),
-            al_terminar=lambda estado: (self.cargar_datos_tabla(reset_pagina=True)
-                                        if estado.get("n") else None))
+        # La descarga de tickets y las categorías se inician cuando la tabla ya
+        # mostró sus datos (ver _iniciar_cargas_apoyo).
         # 🔍 Ventana al MÁXIMO para ver todas las facturas (Windows y Mac)
         try:
             self._maximizar_ventana()
@@ -8417,47 +8574,59 @@ class FacturasRecibidasTab:
         return descargados
 
     def cargar_categorias(self):
-        # Usar las MISMAS categorías que el módulo Banco (Conciliación → Agregar Movimiento)
-        from modulo_banco import cargar_categorias_gastos
-        cats = cargar_categorias_gastos()
-        base_cats = []
-        for principal, subs in cats.items():
-            if isinstance(subs, list):
-                for s in subs:
-                    etiqueta = f"{principal} - {s}".strip()
-                    if etiqueta and etiqueta not in base_cats:
-                        base_cats.append(etiqueta)
-        # 🧾 Categorías ya usadas en facturas registradas: se mantienen, salvo
-        #    que el usuario las haya eliminado en el gestor.
-        _eliminadas_cat = set()
-        _cat_eliminada = lambda _c: False
-        try:
-            from modulo_banco import cargar_categorias_eliminadas, categoria_gasto_eliminada
-            _eliminadas_cat = cargar_categorias_eliminadas()
-            _cat_eliminada = categoria_gasto_eliminada
-        except Exception:
-            pass
-        try:
-            conn_cat = conectar_db(silencioso=True)
-            if conn_cat:
-                try:
-                    with conn_cat.cursor() as cur_cat:
-                        cur_cat.execute(
-                            "SELECT DISTINCT categoria FROM facturas_recibidas "
-                            "WHERE categoria IS NOT NULL AND TRIM(categoria) <> ''")
-                        for (cat_usada,) in cur_cat.fetchall():
-                            cat_usada = str(cat_usada or "").strip()
-                            if (cat_usada and cat_usada not in base_cats
-                                    and not _cat_eliminada(cat_usada, _eliminadas_cat)):
-                                base_cats.append(cat_usada)
-                finally:
-                    liberar_conexion(conn_cat)
-        except Exception as e_cat:
-            print("Aviso - categorías usadas en facturas:", e_cat)
+        """Lee las categorías en segundo plano y luego llena el desplegable.
+
+        Antes esta consulta (3 conexiones + commits) corría en el hilo de la
+        interfaz y hacía que Compras tardara varios segundos en abrir.
+        """
+        def _trabajo(estado):
+            # Las MISMAS categorías que el módulo Banco (Conciliación → Agregar Movimiento)
+            from modulo_banco import cargar_categorias_gastos
+            cats = cargar_categorias_gastos()
+            base_cats = []
+            for principal, subs in cats.items():
+                if isinstance(subs, list):
+                    for s in subs:
+                        etiqueta = f"{principal} - {s}".strip()
+                        if etiqueta and etiqueta not in base_cats:
+                            base_cats.append(etiqueta)
+            # 🧾 Categorías ya usadas en facturas registradas: se mantienen, salvo
+            #    que el usuario las haya eliminado en el gestor.
+            _eliminadas_cat = set()
+            _cat_eliminada = lambda _c: False
+            try:
+                from modulo_banco import cargar_categorias_eliminadas, categoria_gasto_eliminada
+                _eliminadas_cat = cargar_categorias_eliminadas()
+                _cat_eliminada = categoria_gasto_eliminada
+            except Exception:
+                pass
+            try:
+                conn_cat = conectar_db(silencioso=True)
+                if conn_cat:
+                    try:
+                        with conn_cat.cursor() as cur_cat:
+                            cur_cat.execute(
+                                "SELECT DISTINCT categoria FROM facturas_recibidas "
+                                "WHERE categoria IS NOT NULL AND TRIM(categoria) <> ''")
+                            for (cat_usada,) in cur_cat.fetchall():
+                                cat_usada = str(cat_usada or "").strip()
+                                if (cat_usada and cat_usada not in base_cats
+                                        and not _cat_eliminada(cat_usada, _eliminadas_cat)):
+                                    base_cats.append(cat_usada)
+                    finally:
+                        liberar_conexion(conn_cat)
+            except Exception as e_cat:
+                print("Aviso - categorías usadas en facturas:", e_cat)
+            if not base_cats:
+                base_cats = ["Gastos Fijos - Alquiler"]
+            estado["cats"] = sorted(dict.fromkeys(base_cats), key=_clave_categoria)
+
+        ejecutar_en_hilo(self.main_root, _trabajo,
+                         al_terminar=lambda e: self._aplicar_categorias(e.get("cats") or []))
+
+    def _aplicar_categorias(self, base_cats):
         if not base_cats:
             base_cats = ["Gastos Fijos - Alquiler"]
-
-        base_cats = sorted(dict.fromkeys(base_cats), key=_clave_categoria)
         self._categorias_todas = base_cats
         self.combo_categoria.configure(values=base_cats)
         self._filtrar_categorias()
@@ -11918,9 +12087,36 @@ COALESCE((SELECT SUM(p.monto_pagado) FROM pagos_comprobantes p WHERE p.id_factur
             print("[Compras] Error al cargar la tabla:", estado["error"])
         self._pintar_datos_tabla(estado.get("filas") or [], estado.get("cuentas") or {})
 
+    def _iniciar_cargas_apoyo(self):
+        """Inicia categorías y tickets cuando la tabla ya se mostró.
+
+        Antes arrancaban durante la construcción de la interfaz y competían por
+        las conexiones con la carga de facturas, retrasando su aparición.
+        """
+        if getattr(self, "_cargas_apoyo_iniciadas", False):
+            return
+        self._cargas_apoyo_iniciadas = True
+        try:
+            self.cargar_categorias()
+        except Exception:
+            pass
+        try:
+            ejecutar_en_hilo(
+                self.main_root,
+                lambda estado: estado.update(
+                    n=self.sincronizar_tickets_pendientes_automatico()),
+                al_terminar=lambda estado: (self.cargar_datos_tabla(reset_pagina=True)
+                                            if estado.get("n") else None))
+        except Exception:
+            pass
+
     def _pintar_datos_tabla(self, registros, cuentas_por_factura):
         """Construye TODAS las filas, las ordena por la columna activa (todas las
         páginas) y muestra únicamente la página actual."""
+        try:
+            self._iniciar_cargas_apoyo()
+        except Exception:
+            pass
         for item in self.tabla.get_children():
             self.tabla.delete(item)
 
@@ -15760,7 +15956,8 @@ class NotasCreditoTab:
         self._notas = []
         crear_tablas_notas_credito()
         self._crear_interfaz()
-        self.cargar_datos_tabla()
+        # La tabla y los proveedores se cargan al entrar a esta pestaña
+        # (ModuloComprasApp.al_cambiar_pestana), no al abrir Compras.
 
     # ------------------------------------------------------------------
     # INTERFAZ
@@ -15813,7 +16010,7 @@ class NotasCreditoTab:
                                                 command=self._al_elegir_proveedor)
         self.combo_proveedor.pack(fill="x", padx=10, pady=(0, 4))
         self.combo_proveedor.set("")
-        self._cargar_proveedores_combo()
+        # Se cargan al entrar a la pestaña, no en el constructor de Compras.
 
         ctk.CTkLabel(self.f_form, text="R.U.C. del proveedor:", font=("Arial", 11, "bold")).pack(anchor="w", padx=10)
         self.ent_ruc = ctk.CTkEntry(self.f_form, placeholder_text="11 dígitos")
@@ -16550,6 +16747,12 @@ class NotasCreditoTab:
     # LISTA / ARCHIVO / EXPORTAR
     # ------------------------------------------------------------------
     def cargar_datos_tabla(self):
+        if not getattr(self, "_proveedores_cargados", False):
+            self._proveedores_cargados = True
+            try:
+                self._cargar_proveedores_combo()
+            except Exception:
+                self._proveedores_cargados = False
         for item in self.tabla.get_children():
             self.tabla.delete(item)
         filtro = self.ent_buscar.get().strip().upper()
