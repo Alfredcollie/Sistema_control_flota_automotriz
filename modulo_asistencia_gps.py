@@ -113,7 +113,11 @@ class AsistenciaGPSApp(ctk.CTkFrame):
                                    font=("Arial", 10), rowheight=27,
                                    background="#ffffff", fieldbackground="#ffffff")
             self._estilo.configure("Asistencia.Treeview.Heading",
-                                   font=("Arial", 9, "bold"), foreground="#ffffff", background="#1f538d")
+                                   font=("Arial", 9, "bold"), foreground="#1b2631",
+                                   background="#dfeaf5", relief="flat", padding=(6, 5))
+            self._estilo.map("Asistencia.Treeview.Heading",
+                             foreground=[("active", "#1b2631")],
+                             background=[("active", "#c9dbed")])
             self._estilo.map("Asistencia.Treeview",
                              background=[("selected", "#d6eaf8")],
                              foreground=[("selected", "#1b2631")])
