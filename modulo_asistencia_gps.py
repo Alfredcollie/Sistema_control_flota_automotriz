@@ -124,15 +124,17 @@ class AsistenciaGPSApp(ctk.CTkFrame):
         except Exception:
             pass
 
-        columnas = ("fecha", "chofer", "dni", "placa", "llegada", "salida", "duracion",
+        columnas = ("fecha", "chofer", "dni", "placa", "actividad", "llegada", "salida", "duracion",
                     "marcas", "lugar", "distancia", "facial")
         titulos = {
             "fecha": "Fecha", "chofer": "Chofer", "dni": "DNI", "placa": "Placa",
+            "actividad": "Actividad",
             "llegada": "Llegada", "salida": "Salida", "duracion": "Duración",
             "marcas": "Marcas", "lugar": "Lugar (1.ª marca)",
             "distancia": "Distancia", "facial": "Rostro",
         }
-        anchos = {"fecha": 88, "chofer": 240, "dni": 82, "placa": 90, "llegada": 78, "salida": 78,
+        anchos = {"fecha": 88, "chofer": 240, "dni": 82, "placa": 90, "actividad": 105,
+                  "llegada": 78, "salida": 78,
                   "duracion": 95, "marcas": 58, "lugar": 150, "distancia": 78, "facial": 72}
         self.tabla = ttk.Treeview(f_tabla, columns=columnas, show="headings",
                                   style="Asistencia.Treeview", selectmode="browse")
@@ -159,7 +161,7 @@ class AsistenciaGPSApp(ctk.CTkFrame):
         ctk.CTkButton(pie, text="🔍 Ver detalle y selfie (doble clic en la fila)", width=330,
                       height=28, font=("Arial", 10, "bold"), fg_color="#34495e", hover_color="#2c3e50",
                       command=self._ver_detalle).pack(side="right")
-        ctk.CTkLabel(self, text="Regla: si el chofer marca una sola vez en el día, queda solo como llegada (sin salida).  La placa se elige en la app después de la llegada y queda para todo el día.",
+        ctk.CTkLabel(self, text="Regla: si el chofer marca una sola vez en el día, queda solo como llegada (sin salida).  La placa y la actividad se eligen en la app después de la llegada y quedan para todo el día.",
                      font=("Arial", 9, "italic"), text_color="#7f8c8d").pack(anchor="w", padx=14, pady=(0, 6))
 
     def _kpi(self, padre, titulo):
@@ -271,9 +273,10 @@ class AsistenciaGPSApp(ctk.CTkFrame):
             else:
                 facial_txt = "✓ %.0f%%" % (float(sim) * 100.0)
             placa_txt = r.get("placa") or ("⚠ Pendiente" if r.get("placa_pendiente") else "—")
+            actividad_txt = r.get("actividad") or ("⚠ Pendiente" if r.get("actividad_pendiente") else "—")
             iid = self.tabla.insert("", "end", values=(
                 r.get("fecha_texto") or "", r.get("nombre") or "—", r.get("dni") or "",
-                placa_txt,
+                placa_txt, actividad_txt,
                 r.get("llegada") or "—", r.get("salida") or "—",
                 r.get("duracion_texto") or "—", r.get("total_marcas") or 0,
                 lugar, dist_txt, facial_txt,
@@ -334,6 +337,7 @@ class AsistenciaGPSApp(ctk.CTkFrame):
             ("Duración", resumen.get("duracion_texto") or "—"),
             ("N.º de marcas", str(resumen.get("total_marcas") or 0)),
             ("Placa de la unidad", resumen.get("placa") or ("⚠ Pendiente" if resumen.get("placa_pendiente") else "—")),
+            ("Actividad", resumen.get("actividad") or ("⚠ Pendiente" if resumen.get("actividad_pendiente") else "—")),
         ]
         for titulo, valor in datos:
             f = ctk.CTkFrame(f_res, corner_radius=8, fg_color="#eef3f8", border_width=1, border_color="#d5dfe9")
@@ -352,7 +356,8 @@ class AsistenciaGPSApp(ctk.CTkFrame):
             info.pack(side="left", fill="both", expand=True, padx=12, pady=8)
             etiqueta = "Llegada" if pos == 1 else ("Salida" if pos == len(marcas) and len(marcas) >= 2 else "Marca intermedia")
             placa_m = m.get("placa") or resumen.get("placa") or ("Pendiente" if resumen.get("placa_pendiente") else "—")
-            ctk.CTkLabel(info, text="#%d  ·  %s  ·  %s  ·  Placa %s" % (pos, core.hora_texto(m.get("fecha_hora")) or "—", etiqueta, placa_m),
+            actividad_m = m.get("actividad") or resumen.get("actividad") or ("Pendiente" if resumen.get("actividad_pendiente") else "—")
+            ctk.CTkLabel(info, text="#%d  ·  %s  ·  %s  ·  Placa %s  ·  Actividad %s" % (pos, core.hora_texto(m.get("fecha_hora")) or "—", etiqueta, placa_m, actividad_m),
                          font=("Arial", 13, "bold"), text_color="#1f538d", anchor="w").pack(anchor="w")
             ctk.CTkLabel(info, text="📍 %s" % (m.get("ubicacion_nombre") or "—"),
                          font=("Arial", 11, "bold"), anchor="w").pack(anchor="w", pady=(3, 0))
@@ -450,7 +455,7 @@ class AsistenciaGPSApp(ctk.CTkFrame):
             wb = Workbook()
             ws = wb.active
             ws.title = "Resumen diario"
-            cabeceras = ["Fecha", "DNI", "Chofer", "Placa", "Llegada", "Salida", "Duración",
+            cabeceras = ["Fecha", "DNI", "Chofer", "Placa", "Actividad", "Llegada", "Salida", "Duración",
                          "Minutos", "N° marcas", "Ubicaciones", "Distancia 1.ª marca (m)",
                          "Similitud mínima", "Similitud máxima"]
             ws.append(cabeceras)
@@ -459,6 +464,7 @@ class AsistenciaGPSApp(ctk.CTkFrame):
                 ws.append([
                     r.get("fecha_texto") or "", r.get("dni") or "", r.get("nombre") or "",
                     r.get("placa") or ("Pendiente de placa" if r.get("placa_pendiente") else "—"),
+                    r.get("actividad") or ("Pendiente de actividad" if r.get("actividad_pendiente") else "—"),
                     r.get("llegada") or "", r.get("salida") or "",
                     r.get("duracion_texto") or "", r.get("minutos"),
                     r.get("total_marcas") or 0,
@@ -469,7 +475,7 @@ class AsistenciaGPSApp(ctk.CTkFrame):
                 ])
 
             ws2 = wb.create_sheet("Todas las marcas")
-            cab2 = ["Fecha", "Hora", "DNI", "Chofer", "Placa", "N° del día", "Ubicación",
+            cab2 = ["Fecha", "Hora", "DNI", "Chofer", "Placa", "Actividad", "N° del día", "Ubicación",
                     "Latitud", "Longitud", "Distancia (m)", "Radio (m)",
                     "Precisión GPS (m)", "Similitud facial", "Verificado", "ID"]
             ws2.append(cab2)
@@ -480,6 +486,7 @@ class AsistenciaGPSApp(ctk.CTkFrame):
                         r.get("fecha_texto") or "", core.hora_texto(m.get("fecha_hora")) or "",
                         r.get("dni") or "", r.get("nombre") or "",
                         m.get("placa") or r.get("placa") or ("Pendiente de placa" if r.get("placa_pendiente") else "—"),
+                        m.get("actividad") or r.get("actividad") or ("Pendiente de actividad" if r.get("actividad_pendiente") else "—"),
                         pos,
                         m.get("ubicacion_nombre") or "", m.get("latitud"), m.get("longitud"),
                         m.get("distancia_metros"), m.get("radio_metros"),
@@ -488,8 +495,8 @@ class AsistenciaGPSApp(ctk.CTkFrame):
                         ("Sí" if m.get("verificado_facial") else "No"), m.get("id"),
                     ])
 
-            for hoja, ancho in ((ws, (12, 13, 34, 15, 11, 11, 15, 9, 10, 34, 20, 17, 17)),
-                                (ws2, (12, 11, 13, 34, 15, 11, 28, 14, 14, 13, 10, 16, 15, 12, 9))):
+            for hoja, ancho in ((ws, (12, 13, 34, 15, 13, 11, 11, 15, 9, 10, 34, 20, 17, 17)),
+                                (ws2, (12, 11, 13, 34, 15, 13, 11, 28, 14, 14, 13, 10, 16, 15, 12, 9))):
                 for c in hoja[1]:
                     c.font = Font(bold=True, color="FFFFFF")
                     c.fill = PatternFill("solid", fgColor="1F538D")
@@ -503,7 +510,7 @@ class AsistenciaGPSApp(ctk.CTkFrame):
                         if isinstance(celda.value, float):
                             celda.number_format = "0.00"
             # La similitud se guarda como fracción 0..1 y en Excel se muestra como %.
-            for hoja, cols in ((ws, (12, 13)), (ws2, (13,))):
+            for hoja, cols in ((ws, (13, 14)), (ws2, (14,))):
                 for col in cols:
                     for fila in range(2, hoja.max_row + 1):
                         celda = hoja.cell(row=fila, column=col)
