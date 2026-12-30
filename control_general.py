@@ -3628,7 +3628,10 @@ class ControlGeneralEventos:
                                 f_dt = datetime.strptime(f[1], "%d/%m/%Y")
                                 vencimiento = f_dt + timedelta(days=f[2])
                                 neto = float(f[3] if f[3] else 0) - float(f[4] if f[4] else 0)
-                                saldo = neto - pagos_ventas.get(f[0], 0.0)
+                                saldo = round(neto - pagos_ventas.get(f[0], 0.0), 2)
+                                # 🪙 Residuo de redondeo ≤ S/ 0.01: se considera cancelado
+                                if saldo <= 0.01:
+                                    continue
                                 if saldo > 0.01 and hoy.date() > vencimiento.date():
                                     ventas_vencidas += 1
                                     deuda_ventas += saldo
