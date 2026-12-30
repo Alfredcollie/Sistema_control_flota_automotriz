@@ -3525,7 +3525,9 @@ class FacturasEmitidasTab:
                     pagado = cursor.fetchone()[0]
                     pagado_val = float(pagado) if pagado else 0.0
                     
-                    saldo = max(0.0, neto_fac - pagado_val)
+                    saldo = round(max(0.0, neto_fac - pagado_val), 2)
+                    if saldo <= 0.01:
+                        saldo = 0.0
                     deuda_actual += saldo
                 
                 deuda_proyectada = deuda_actual + neto_nuevo
@@ -4922,14 +4924,18 @@ class FacturasEmitidasTab:
                             pagado = c2.fetchone()[0]
                             pagado_val = float(pagado) if pagado else 0.0
                             
-                            saldo = max(0.0, neto_fac - pagado_val)
+                            saldo = round(max(0.0, neto_fac - pagado_val), 2)
+                            if saldo <= 0.01:
+                                saldo = 0.0
                             deuda_actual += saldo
                         
                         c2.execute("SELECT SUM(monto_pagado + COALESCE(impuestos_deducibles, 0)) FROM pagos_clientes WHERE id_factura = %s", (id_doc,))
                         pag_esta = c2.fetchone()[0]
                         pagado_esta_val = float(pag_esta) if pag_esta else 0.0
                         
-                        saldo_nuevo_esta = max(0.0, neto_nuevo - pagado_esta_val)
+                        saldo_nuevo_esta = round(max(0.0, neto_nuevo - pagado_esta_val), 2)
+                        if saldo_nuevo_esta <= 0.01:
+                            saldo_nuevo_esta = 0.0
                         deuda_proyectada = deuda_actual + saldo_nuevo_esta
                         
                         if deuda_proyectada > limite_credito:
@@ -6122,7 +6128,10 @@ class CuentasPorCobrarTab:
                         cursor.execute("SELECT SUM(monto_pagado + COALESCE(impuestos_deducibles, 0)) FROM pagos_clientes WHERE id_factura = %s", (id_f_tot,))
                         cobrado_res = cursor.fetchone()[0]
                         m_cobrado = float(cobrado_res) if cobrado_res else 0.0
-                        total_pendiente_global += max(0.0, neto_fac - m_cobrado)
+                        # 🪙 Residuo de redondeo ≤ S/ 0.01: se considera cancelado
+                        _saldo_tot = round(max(0.0, neto_fac - m_cobrado), 2)
+                        if _saldo_tot > 0.01:
+                            total_pendiente_global += _saldo_tot
 
                     for reg in registros:
                         id_factura, fecha, nro_doc, cliente, evento, sub, imp, det_monto, tot_bruto, tipo_doc, concepto, enlace_sunat, arch_ruta, est_sunat = reg
@@ -6145,7 +6154,10 @@ class CuentasPorCobrarTab:
                         cobrado_res, cant_archivos = cursor.fetchone()
                         monto_cobrado = float(cobrado_res) if cobrado_res else 0.0
                         
-                        saldo_pendiente = max(0.0, neto_facturado - monto_cobrado)
+                        saldo_pendiente = round(max(0.0, neto_facturado - monto_cobrado), 2)
+                        # 🪙 Residuo de redondeo ≤ S/ 0.01: se muestra como saldo 0.00
+                        if saldo_pendiente <= 0.01:
+                            saldo_pendiente = 0.0
                         
                         filas_procesadas.append({
                             "id_factura": id_factura, "fecha": fecha, "nro_doc": nro_doc, "cliente": cliente, "concepto": concepto,
@@ -7432,7 +7444,10 @@ class CuentasPorCobrarTab:
                         neto = tot_val - det_val
 
                     cobrado = cobros_dict.get(id_fac, 0.0)
-                    saldo = max(0.0, neto - cobrado)
+                    saldo = round(max(0.0, neto - cobrado), 2)
+                    # 🪙 Residuo de redondeo ≤ S/ 0.01: se considera cancelado
+                    if saldo <= 0.01:
+                        saldo = 0.0
 
                     tot_cobrado += cobrado
                     tot_deuda += saldo
