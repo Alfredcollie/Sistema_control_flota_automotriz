@@ -63,7 +63,9 @@ def asegurar_esquema_asistencia(conn) -> None:
             " similitud_facial NUMERIC(8,5),"
             " verificado_facial BOOLEAN NOT NULL DEFAULT FALSE,"
             " clave_cliente VARCHAR(100),"
+            " placa VARCHAR(30),"
             " creado_en TIMESTAMPTZ NOT NULL DEFAULT now())",
+            "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS placa VARCHAR(30)",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
             " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_dni_fecha "
@@ -327,7 +329,8 @@ def listar_resumenes(conn, desde: date, hasta: date, dni: str = "") -> list[dict
             "       m.fecha_hora, m.latitud, m.longitud, m.precision_gps, m.ubicacion_id, "
             "       COALESCE(m.ubicacion_nombre, ''), m.distancia_metros, m.radio_metros, "
             "       m.similitud_facial, m.verificado_facial, COALESCE(m.selfie_base64, ''), "
-            "       COALESCE(m.selfie_mime, 'image/jpeg'), COALESCE(m.clave_cliente, '') "
+            "       COALESCE(m.selfie_mime, 'image/jpeg'), COALESCE(m.clave_cliente, ''), "
+            "       COALESCE(m.placa, '') "
             "FROM asistencia_marcaciones m "
             "LEFT JOIN choferes c ON BTRIM(c.dni) = m.dni "
             "WHERE " + cond + " ORDER BY m.fecha_hora ASC, m.id ASC",
@@ -349,6 +352,7 @@ def listar_resumenes(conn, desde: date, hasta: date, dni: str = "") -> list[dict
             "similitud_facial": _a_float(r[11]), "verificado_facial": bool(r[12]),
             "selfie_base64": r[13] or "", "selfie_mime": r[14] or "image/jpeg",
             "clave_cliente": str(r[15] or ""),
+            "placa": str(r[16] or "").strip(),
         })
 
     grupos: dict[tuple[date, str], list[dict]] = {}
@@ -365,6 +369,9 @@ def listar_resumenes(conn, desde: date, hasta: date, dni: str = "") -> list[dict
             seg = (ultima["fecha_hora"] - primera["fecha_hora"]).total_seconds()
             minutos = int(max(0, round(seg / 60.0)))
         sims = [m["similitud_facial"] for m in lista if m["similitud_facial"] is not None]
+        placas_dia = sorted({str(m.get("placa") or "").strip() for m in lista
+                             if str(m.get("placa") or "").strip()})
+        placa_dia = " / ".join(placas_dia) if placas_dia else None
         resumenes.append({
             "fecha": dia, "fecha_texto": dia.strftime("%d/%m/%Y"),
             "dni": dni_g, "nombre": primera["nombre"] or "—",
@@ -376,6 +383,8 @@ def listar_resumenes(conn, desde: date, hasta: date, dni: str = "") -> list[dict
             "selfie": primera["selfie_base64"] or ultima["selfie_base64"] or "",
             "similitud_min": min(sims) if sims else None,
             "similitud_max": max(sims) if sims else None,
+            "placa": placa_dia,
+            "placa_pendiente": bool(total > 0 and not placas_dia),
             "ubicaciones": sorted({m["ubicacion_nombre"] for m in lista if m["ubicacion_nombre"]}),
             "marcas": lista,
         })
