@@ -1108,7 +1108,7 @@ class EstadisticasFinancieraApp:
                 if fecha_en_periodo(v_f):
                     ventas_periodo += neto_venta
 
-                saldo = neto_venta - pagado_factura
+                saldo = round(neto_venta - pagado_factura, 2)
                 if saldo > 0.01:
                     por_cobrar_global += saldo
 
@@ -1171,7 +1171,7 @@ class EstadisticasFinancieraApp:
                     combustible_importe += t
                     combustible_galones += parse_num(c_comb)
 
-                saldo = neto_compra - pagado_factura
+                saldo = round(neto_compra - pagado_factura, 2)
                 if saldo > 0.01:
                     por_pagar_global += saldo
 

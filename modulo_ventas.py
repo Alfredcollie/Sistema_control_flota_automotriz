@@ -6445,7 +6445,10 @@ class CuentasPorCobrarTab:
             botones["adelanto"][datos["id"]] = b
 
         for datos in self._facturas_con_cliente():
-            saldo = max(0.0, datos["total"] - datos["pagado"])
+            saldo = round(max(0.0, datos["total"] - datos["pagado"]), 2)
+            # 🪙 Residuo de redondeo ≤ S/ 0.01: se muestra como saldo 0.00
+            if saldo <= 0.01:
+                saldo = 0.0
             texto = "%s — %s\nTotal S/ %.2f | pagado S/ %.2f | saldo S/ %.2f" % (
                 datos["cliente"], datos["documento"] or ("ID %s" % datos["id"]),
                 datos["total"], datos["pagado"], saldo)
