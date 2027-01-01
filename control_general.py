@@ -3899,7 +3899,8 @@ class ControlGeneralEventos:
             import modulo_asistencia_gps
             importlib.reload(asistencia_gps_core)
             importlib.reload(modulo_asistencia_gps)
-            app = modulo_asistencia_gps.AsistenciaGPSApp(cuerpo, self.usuario_activo)
+            app = modulo_asistencia_gps.AsistenciaGPSApp(
+                cuerpo, self.usuario_activo, rol=getattr(self, "rol_activo", ""))
             registrar_auditoria(self.usuario_activo, "Asistencia GPS",
                                 "Accedió al módulo de Asistencia GPS (App)")
             return app

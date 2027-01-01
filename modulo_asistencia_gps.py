@@ -12,6 +12,7 @@ la API de Render (api_asistencia.py).
 from __future__ import annotations
 
 import base64
+import importlib
 import io
 import os
 from datetime import date, datetime, timedelta
@@ -44,13 +45,18 @@ def _texto_fecha(dia):
 class AsistenciaGPSApp(ctk.CTkFrame):
     """Pantalla principal del reporte de Asistencia GPS."""
 
-    def __init__(self, contenedor, usuario="Sistema"):
+    def __init__(self, contenedor, usuario="Sistema", rol=""):
         super().__init__(contenedor, fg_color="transparent")
         self.pack(fill="both", expand=True)
         self.usuario = usuario
+        # Rol con el que se abrió el módulo. Si no llega (por ejemplo, porque
+        # control_general.py todavía no se ha reiniciado), se consulta a la
+        # tabla `usuarios` al momento de editar o borrar.
+        self.rol = str(rol or "").strip()
         self._resumenes = []
         self._mapa_iid = {}
         self._imagenes = []
+        self._menu_contextual_abierto = None
         self._choferes = []  # [(etiqueta, dni)]
         self._construir()
         self.after(120, self.recargar)
@@ -96,6 +102,12 @@ class AsistenciaGPSApp(ctk.CTkFrame):
                       command=lambda: self._atajo_fechas(6)).pack(side="left", padx=2, pady=8)
         ctk.CTkButton(f_filtros, text="Este mes", width=78, fg_color="#5d6d7e", hover_color="#465563",
                       command=self._atajo_mes).pack(side="left", padx=2, pady=8)
+        ctk.CTkButton(f_filtros, text="1.ª quincena en curso", width=140, fg_color="#5d6d7e",
+                      hover_color="#465563", font=("Arial", 10, "bold"),
+                      command=lambda: self._atajo_quincena(1)).pack(side="left", padx=2, pady=8)
+        ctk.CTkButton(f_filtros, text="2.ª quincena en curso", width=140, fg_color="#5d6d7e",
+                      hover_color="#465563", font=("Arial", 10, "bold"),
+                      command=lambda: self._atajo_quincena(2)).pack(side="left", padx=2, pady=8)
 
         f_kpis = ctk.CTkFrame(self, fg_color="transparent")
         f_kpis.pack(fill="x", padx=10, pady=(0, 6))
@@ -153,6 +165,11 @@ class AsistenciaGPSApp(ctk.CTkFrame):
         f_tabla.grid_columnconfigure(0, weight=1)
         self.tabla.bind("<Double-1>", self._ver_detalle)
         self.tabla.bind("<Return>", self._ver_detalle)
+        # Menú contextual (solo Administrador / Super Administrador):
+        # clic derecho en Windows/Linux; clic secundario y Control+clic en Mac.
+        self.tabla.bind("<Button-3>", self._menu_contextual)
+        self.tabla.bind("<Button-2>", self._menu_contextual)
+        self.tabla.bind("<Control-Button-1>", self._menu_contextual)
 
         pie = ctk.CTkFrame(self, fg_color="transparent")
         pie.pack(fill="x", padx=12, pady=(0, 8))
@@ -161,7 +178,11 @@ class AsistenciaGPSApp(ctk.CTkFrame):
         ctk.CTkButton(pie, text="🔍 Ver detalle y selfie (doble clic en la fila)", width=330,
                       height=28, font=("Arial", 10, "bold"), fg_color="#34495e", hover_color="#2c3e50",
                       command=self._ver_detalle).pack(side="right")
-        ctk.CTkLabel(self, text="Regla: si el chofer marca una sola vez en el día, queda solo como llegada (sin salida).  La placa y la actividad se eligen en la app después de la llegada y quedan para todo el día.",
+        ayuda = ("Regla: si el chofer marca una sola vez en el día, queda solo como llegada (sin salida).  "
+                 "La placa y la actividad se eligen en la app después de la llegada y quedan para todo el día.")
+        if self._puede_editar():
+            ayuda += "  ·  Clic derecho en una fila: Editar / Borrar el día."
+        ctk.CTkLabel(self, text=ayuda,
                      font=("Arial", 9, "italic"), text_color="#7f8c8d").pack(anchor="w", padx=14, pady=(0, 6))
 
     def _kpi(self, padre, titulo):
@@ -190,6 +211,135 @@ class AsistenciaGPSApp(ctk.CTkFrame):
         self.ent_hasta.delete(0, "end")
         self.ent_hasta.insert(0, _texto_fecha(hoy))
         self.recargar()
+
+    def _atajo_quincena(self, numero):
+        """1.ª quincena = días 1–15; 2.ª quincena = 16–último día del mes."""
+        desde, hasta = core.rango_quincena(numero, date.today())
+        self.ent_desde.delete(0, "end")
+        self.ent_desde.insert(0, _texto_fecha(desde))
+        self.ent_hasta.delete(0, "end")
+        self.ent_hasta.insert(0, _texto_fecha(hasta))
+        self.recargar()
+
+    # ------------------------------------------------------------------
+    # Permisos y menú contextual
+    # ------------------------------------------------------------------
+    def _rol_actual(self):
+        if self.rol:
+            return self.rol
+        conn = conectar_db(silencioso=True)
+        if not conn:
+            return ""
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT rol FROM usuarios WHERE usuario = %s", (self.usuario,))
+                fila = cur.fetchone()
+                return str(fila[0] or "").strip() if fila else ""
+        except Exception:
+            return ""
+        finally:
+            liberar_conexion(conn)
+
+    def _puede_editar(self):
+        return core.puede_editar_marcas(self._rol_actual())
+
+    def _resumen_de_iid(self, iid):
+        idx = self._mapa_iid.get(iid)
+        if idx is None or idx >= len(self._resumenes):
+            return None
+        return self._resumenes[idx]
+
+    def _menu_contextual(self, evento):
+        iid = self.tabla.identify_row(evento.y)
+        if not iid:
+            return "break"
+        self.tabla.selection_set(iid)
+        self.tabla.focus(iid)
+        if not self._puede_editar():
+            return "break"
+        resumen = self._resumen_de_iid(iid)
+        if not resumen:
+            return "break"
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="%s · %s" % (resumen.get("nombre") or "Chofer", resumen.get("fecha_texto") or ""),
+                         state="disabled")
+        menu.add_separator()
+        menu.add_command(label="✏️ Editar", command=lambda r=resumen: self._editar_dia(r))
+        menu.add_command(label="🗑️ Borrar", command=lambda r=resumen: self._borrar_dia(r))
+        self._menu_contextual_abierto = menu
+        try:
+            menu.tk_popup(int(evento.x_root), int(evento.y_root))
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+        return "break"
+
+    def _editar_dia(self, resumen):
+        rol = self._rol_actual()
+        if not core.puede_editar_marcas(rol):
+            messagebox.showwarning(
+                "Permiso",
+                "Solo un Administrador o Super Administrador puede editar marcas.",
+                parent=self)
+            return
+        try:
+            import editor_asistencia_gps
+            importlib.reload(editor_asistencia_gps)
+            editor_asistencia_gps.abrir_editor_marcas_dia(
+                padre=self.winfo_toplevel(),
+                resumen=resumen,
+                usuario=self.usuario,
+                rol=rol,
+                al_guardar=self.recargar,
+            )
+        except Exception as e:
+            messagebox.showerror("Asistencia GPS", "No se pudo abrir el editor:\n%s" % e, parent=self)
+
+    def _borrar_dia(self, resumen):
+        if not self._puede_editar():
+            messagebox.showwarning(
+                "Permiso",
+                "Solo un Administrador o Super Administrador puede borrar marcas.",
+                parent=self)
+            return
+        marcas = resumen.get("marcas") or []
+        ids = [m.get("id") for m in marcas if m.get("id") is not None]
+        if not ids:
+            messagebox.showinfo("Asistencia GPS", "El día no tiene marcas para borrar.", parent=self)
+            return
+        horas = ", ".join(core.hora_texto(m.get("fecha_hora")) or "—" for m in marcas)
+        mensaje = (
+            "¿Borrar TODAS las marcas de %s del %s?\n\n"
+            "Se eliminarán %d marca(s) (%s), con sus selfies y fotos del tablero.\n"
+            "Esta acción no se puede deshacer."
+        ) % (resumen.get("nombre") or "el chofer", resumen.get("fecha_texto") or "", len(ids), horas)
+        if not messagebox.askyesno("Borrar marcas del día", mensaje, parent=self,
+                                   icon="warning", default="no"):
+            return
+        conn = conectar_db(silencioso=True)
+        if not conn:
+            messagebox.showerror("Sin conexión", "No se pudo conectar con Supabase.", parent=self)
+            return
+        try:
+            eliminadas = core.eliminar_marcas(conn, ids)
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            messagebox.showerror("Asistencia GPS", "No se pudieron borrar las marcas:\n%s" % e, parent=self)
+            return
+        finally:
+            liberar_conexion(conn)
+        registrar_auditoria(
+            self.usuario, "Asistencia GPS",
+            "Borró las marcas del día %s del chofer %s (DNI %s): %d marca(s), IDs %s" % (
+                resumen.get("fecha_texto") or "", resumen.get("nombre") or "", resumen.get("dni") or "",
+                eliminadas, ", ".join(str(x) for x in ids)))
+        self.recargar()
+        messagebox.showinfo("Asistencia GPS", "Se borraron %d marca(s)." % eliminadas, parent=self)
 
     def _dni_seleccionado(self):
         etiqueta = self.cmb_chofer.get().strip() if hasattr(self, "cmb_chofer") else ""

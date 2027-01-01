@@ -409,3 +409,109 @@ def listar_resumenes(conn, desde: date, hasta: date, dni: str = "") -> list[dict
         })
     resumenes.sort(key=lambda x: (x["fecha"], x["dni"]), reverse=True)
     return resumenes
+
+
+# ---------------------------------------------------------------------------
+# Edición administrativa (solo Administrador / Super Administrador)
+# ---------------------------------------------------------------------------
+ROLES_EDICION_MARCAS = ("Super Administrador", "Administrador")
+
+# Columnas que el editor puede modificar. La lista blanca evita que un error
+# de la interfaz cambie el DNI, la clave de idempotencia o el creado_en.
+_COLUMNAS_EDITABLES_MARCA = (
+    "fecha_hora", "latitud", "longitud", "precision_gps",
+    "ubicacion_id", "ubicacion_nombre", "distancia_metros", "radio_metros",
+    "placa", "actividad", "selfie_base64", "selfie_mime",
+    "verificado_facial", "similitud_facial",
+)
+
+
+def puede_editar_marcas(rol: Any) -> bool:
+    """Editar o borrar marcas: solo Administrador o Super Administrador."""
+    return str(rol or "").strip() in ROLES_EDICION_MARCAS
+
+
+def rango_quincena(numero: int, hoy: Optional[date] = None) -> tuple[date, date]:
+    """1.ª quincena = días 1–15; 2.ª quincena = 16–último día del mes de `hoy`."""
+    hoy = hoy or date.today()
+    try:
+        numero = int(numero)
+    except Exception:
+        raise ValueError("La quincena debe ser 1 o 2.")
+    if numero == 1:
+        return hoy.replace(day=1), hoy.replace(day=15)
+    if numero == 2:
+        siguiente = (hoy.replace(day=28) + timedelta(days=4)).replace(day=1)
+        return hoy.replace(day=16), siguiente - timedelta(days=1)
+    raise ValueError("La quincena debe ser 1 o 2.")
+
+
+def obtener_marca(conn, marca_id: int) -> Optional[dict[str, Any]]:
+    """Lee una marca completa (solo campos administrables)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, BTRIM(dni), COALESCE(chofer_nombre, ''), fecha_hora, "
+            "       latitud, longitud, precision_gps, ubicacion_id, "
+            "       COALESCE(ubicacion_nombre, ''), distancia_metros, radio_metros, "
+            "       COALESCE(placa, ''), COALESCE(actividad, ''), "
+            "       COALESCE(selfie_base64, ''), COALESCE(selfie_mime, 'image/jpeg'), "
+            "       COALESCE(verificado_facial, FALSE), similitud_facial "
+            "FROM asistencia_marcaciones WHERE id = %s",
+            (int(marca_id),),
+        )
+        r = cur.fetchone()
+    if not r:
+        return None
+    return {
+        "id": int(r[0]),
+        "dni": str(r[1] or "").strip(),
+        "nombre": str(r[2] or "").strip(),
+        "fecha_hora": r[3],
+        "latitud": _a_float(r[4]),
+        "longitud": _a_float(r[5]),
+        "precision_gps": _a_float(r[6]),
+        "ubicacion_id": r[7],
+        "ubicacion_nombre": str(r[8] or "").strip(),
+        "distancia_metros": _a_float(r[9]),
+        "radio_metros": _a_float(r[10]),
+        "placa": str(r[11] or "").strip(),
+        "actividad": str(r[12] or "").strip(),
+        "selfie_base64": r[13] or "",
+        "selfie_mime": r[14] or "image/jpeg",
+        "verificado_facial": bool(r[15]),
+        "similitud_facial": _a_float(r[16]),
+    }
+
+
+def actualizar_marca(conn, marca_id: int, cambios: dict) -> int:
+    """Actualiza solo las columnas permitidas de una marca y confirma (commit)."""
+    campos = {}
+    for columna, valor in (cambios or {}).items():
+        if columna in _COLUMNAS_EDITABLES_MARCA:
+            campos[columna] = valor
+    if not campos:
+        return 0
+    asignaciones = ", ".join("%s = %%s" % columna for columna in campos)
+    sql = "UPDATE asistencia_marcaciones SET " + asignaciones + " WHERE id = %s"
+    with conn.cursor() as cur:
+        cur.execute(sql, tuple(campos.values()) + (int(marca_id),))
+        filas = cur.rowcount
+    conn.commit()
+    return filas
+
+
+def eliminar_marcas(conn, ids) -> int:
+    """Borra las marcas indicadas (incluidas sus selfies y fotos) y confirma."""
+    lista = []
+    for valor in ids or []:
+        try:
+            lista.append(int(valor))
+        except Exception:
+            continue
+    if not lista:
+        return 0
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM asistencia_marcaciones WHERE id = ANY(%s)", (lista,))
+        filas = cur.rowcount
+    conn.commit()
+    return filas
