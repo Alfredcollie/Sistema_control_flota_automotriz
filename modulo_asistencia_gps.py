@@ -376,6 +376,22 @@ class AsistenciaGPSApp(ctk.CTkFrame):
                 ("✓ %.1f%%" % (float(sim) * 100.0)) if sim is not None else "—"),
                 font=("Arial", 10, "bold"), text_color="#1e8449", anchor="w").pack(anchor="w", pady=(2, 0))
 
+            tablero_b64 = (m.get("foto_tablero_base64") or "").strip()
+            if tablero_b64:
+                try:
+                    crudo_tablero = base64.b64decode(tablero_b64)
+                    ctk.CTkButton(info, text="🖼️ Ver foto del tablero", width=190, height=26,
+                                  font=("Arial", 10, "bold"), fg_color="#5d6d7e", hover_color="#34495e",
+                                  command=lambda data=crudo_tablero, titulo="Tablero · %s · %s" % (
+                                      resumen.get("nombre"), core.hora_texto(m.get("fecha_hora"))): self._ampliar_selfie(data, v, titulo)
+                                  ).pack(anchor="w", pady=(4, 0))
+                except Exception:
+                    ctk.CTkLabel(info, text="Foto del tablero no disponible", font=("Arial", 9),
+                                 text_color="#c0392b", anchor="w").pack(anchor="w", pady=(4, 0))
+            else:
+                ctk.CTkLabel(info, text="Sin foto del tablero", font=("Arial", 9),
+                             text_color="#c0392b", anchor="w").pack(anchor="w", pady=(4, 0))
+
             selfie_b64 = m.get("selfie_base64") or ""
             if selfie_b64:
                 try:

@@ -96,6 +96,19 @@ class PanelGeocercasAsistencia(ctk.CTkFrame):
                       fg_color="#27ae60", hover_color="#1e8449",
                       command=self.sincronizar_fotos).pack(side="right", padx=(0, 8))
 
+        f_cel = ctk.CTkFrame(self, fg_color="transparent")
+        f_cel.pack(fill="x", padx=15, pady=(0, 4))
+        ctk.CTkButton(f_cel, text="📱 Celulares de unidades (fijo / personal del chofer)",
+                      width=390, height=30, font=("Arial", 10, "bold"),
+                      fg_color="#1f538d", hover_color="#163b65",
+                      command=self.abrir_celulares).pack(side="left")
+        ctk.CTkLabel(
+            f_cel,
+            text="  Configure aquí las unidades Habansé (celular personal) y libere los celulares vinculados.",
+            font=("Arial", 9), text_color="#7f8c8d", justify="left", anchor="w",
+            wraplength=650,
+        ).pack(side="left", padx=(6, 0))
+
         self.lbl_estado = ctk.CTkLabel(self, text="", font=("Arial", 10), text_color="#5d6d7e",
                                        anchor="w", justify="left", wraplength=920)
         self.lbl_estado.pack(fill="x", padx=15, pady=(0, 10))
@@ -318,6 +331,17 @@ class PanelGeocercasAsistencia(ctk.CTkFrame):
         self.cargar()
 
     # ------------------------------------------------------------------
+    def abrir_celulares(self):
+        try:
+            from panel_celulares_asistencia import abrir_ventana_celulares
+            self._ventana_celulares = abrir_ventana_celulares(self.window)
+        except Exception as e:
+            messagebox.showerror(
+                "Celulares",
+                "No se pudo abrir la ventana de celulares:\n%s" % e,
+                parent=self.window,
+            )
+
     def sincronizar_fotos(self):
         if self._sincronizando:
             return

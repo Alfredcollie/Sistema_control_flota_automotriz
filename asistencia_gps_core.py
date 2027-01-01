@@ -65,9 +65,13 @@ def asegurar_esquema_asistencia(conn) -> None:
             " clave_cliente VARCHAR(100),"
             " placa VARCHAR(30),"
             " actividad VARCHAR(30),"
+            " foto_tablero_base64 TEXT,"
+            " foto_tablero_en TIMESTAMPTZ,"
             " creado_en TIMESTAMPTZ NOT NULL DEFAULT now())",
             "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS placa VARCHAR(30)",
             "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS actividad VARCHAR(30)",
+            "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_base64 TEXT",
+            "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_en TIMESTAMPTZ",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
             " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_dni_fecha "
@@ -332,7 +336,8 @@ def listar_resumenes(conn, desde: date, hasta: date, dni: str = "") -> list[dict
             "       COALESCE(m.ubicacion_nombre, ''), m.distancia_metros, m.radio_metros, "
             "       m.similitud_facial, m.verificado_facial, COALESCE(m.selfie_base64, ''), "
             "       COALESCE(m.selfie_mime, 'image/jpeg'), COALESCE(m.clave_cliente, ''), "
-            "       COALESCE(m.placa, ''), COALESCE(m.actividad, '') "
+            "       COALESCE(m.placa, ''), COALESCE(m.actividad, ''), "
+            "       COALESCE(m.foto_tablero_base64, '') "
             "FROM asistencia_marcaciones m "
             "LEFT JOIN choferes c ON BTRIM(c.dni) = m.dni "
             "WHERE " + cond + " ORDER BY m.fecha_hora ASC, m.id ASC",
@@ -356,6 +361,7 @@ def listar_resumenes(conn, desde: date, hasta: date, dni: str = "") -> list[dict
             "clave_cliente": str(r[15] or ""),
             "placa": str(r[16] or "").strip(),
             "actividad": str(r[17] or "").strip(),
+            "foto_tablero_base64": r[18] or "",
         })
 
     grupos: dict[tuple[date, str], list[dict]] = {}
@@ -378,6 +384,7 @@ def listar_resumenes(conn, desde: date, hasta: date, dni: str = "") -> list[dict
         actividades_dia = sorted({str(m.get("actividad") or "").strip() for m in lista
                                   if str(m.get("actividad") or "").strip()})
         actividad_dia = " / ".join(actividades_dia) if actividades_dia else None
+        tableros = sum(1 for m in lista if str(m.get("foto_tablero_base64") or "").strip())
         resumenes.append({
             "fecha": dia, "fecha_texto": dia.strftime("%d/%m/%Y"),
             "dni": dni_g, "nombre": primera["nombre"] or "—",
@@ -393,6 +400,8 @@ def listar_resumenes(conn, desde: date, hasta: date, dni: str = "") -> list[dict
             "placa_pendiente": bool(total > 0 and not placas_dia),
             "actividad": actividad_dia,
             "actividad_pendiente": bool(total > 0 and not actividades_dia),
+            "tableros": tableros,
+            "tablero_pendiente": bool(total > 0 and tableros < total),
             "ubicaciones": sorted({m["ubicacion_nombre"] for m in lista if m["ubicacion_nombre"]}),
             "marcas": lista,
         })

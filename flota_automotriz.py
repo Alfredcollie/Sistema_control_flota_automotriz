@@ -115,6 +115,21 @@ def a_numero(valor):
     except Exception:
         return 0.0
 
+
+def normalizar_imei(texto):
+    """Devuelve el IMEI solo con dígitos (acepta espacios y guiones).
+
+    - Vacío -> "" (el campo es opcional).
+    - Inválido (no tiene exactamente 15 dígitos) -> None.
+    """
+    limpio = re.sub(r"[\s-]", "", str(texto or ""))
+    if not limpio:
+        return ""
+    if len(limpio) != 15 or not limpio.isdigit():
+        return None
+    return limpio
+
+
 try:
     import fitz  
     import base64
@@ -378,6 +393,21 @@ class FlotaAutomotrizApp:
                     "ALTER TABLE flota_vehiculos ADD COLUMN neu_medidas VARCHAR(60) DEFAULT ''",
                     "ALTER TABLE flota_vehiculos ADD COLUMN neu_km VARCHAR(50) DEFAULT ''",
                     "ALTER TABLE flota_vehiculos ADD COLUMN neu_fecha VARCHAR(20) DEFAULT ''",
+                    # 📱 Teléfono celular asignado a la UNIDAD (no al chofer):
+                    #    marca, IMEI (15 dígitos, único) y número de línea/chip.
+                    "ALTER TABLE flota_vehiculos ADD COLUMN celular_marca VARCHAR(100) DEFAULT ''",
+                    "ALTER TABLE flota_vehiculos ADD COLUMN celular_imei VARCHAR(20) DEFAULT ''",
+                    "ALTER TABLE flota_vehiculos ADD COLUMN celular_linea VARCHAR(30) DEFAULT ''",
+                    # 📲 Modo de celular para la app Asistencia GPS:
+                    #    'Unidad' = celular fijo de la unidad; 'Chofer' = personal del chofer.
+                    "ALTER TABLE flota_vehiculos ADD COLUMN celular_modo VARCHAR(20) DEFAULT 'Unidad'",
+                    "ALTER TABLE flota_vehiculos ADD COLUMN dispositivo_app_id VARCHAR(128)",
+                    "ALTER TABLE flota_vehiculos ADD COLUMN dispositivo_registrado_en TIMESTAMPTZ",
+                    "ALTER TABLE choferes ADD COLUMN dispositivo_app_id VARCHAR(128)",
+                    "ALTER TABLE choferes ADD COLUMN dispositivo_registrado_en TIMESTAMPTZ",
+                    # El IMEI no puede repetirse entre unidades (los vacíos no cuentan)
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_flota_vehiculos_celular_imei "
+                    "ON flota_vehiculos (celular_imei) WHERE celular_imei <> ''",
                     # (renombre por si ya se había creado con el nombre anterior)
                     "ALTER TABLE flota_vehiculos RENAME COLUMN emision_rev_gas TO emision_mant_gas",
                     "ALTER TABLE flota_vehiculos RENAME COLUMN km_rev_gas TO km_mant_gas"
@@ -1046,7 +1076,19 @@ class FlotaAutomotrizApp:
         self.ent_modelo = crear_campo("Modelo:", "Ej: Hilux")
         self.ent_anio = crear_campo("Año de Fabricación:", "Ej: 2024")
         self.ent_color = crear_campo("Color:", "Ej: Blanco")
-        
+
+        # 📱 Teléfono celular de la UNIDAD: pertenece al vehículo (placa), no al chofer.
+        ctk.CTkLabel(self.f_form, text="--- Teléfono Celular de la Unidad ---", font=("Arial", 11, "bold"),
+                     text_color="#1f538d").pack(anchor="w", padx=10, pady=(10, 5))
+        self.ent_cel_marca = crear_campo("Marca del Celular:", "Ej: Samsung / Xiaomi")
+        self.ent_cel_imei = crear_campo("N° de IMEI (15 dígitos):", "Ej: 356938035643809")
+        self.ent_cel_linea = crear_campo("N° de Línea / Chip:", "Ej: 999 888 777")
+        ctk.CTkLabel(self.f_form,
+                     text=("Opcional. El celular queda asignado a esta unidad (placa), no al chofer. "
+                           "Si escribe el IMEI debe tener 15 dígitos y no puede repetirse en otra unidad."),
+                     font=("Arial", 9, "italic"), text_color="#7f8c8d",
+                     wraplength=300, justify="left").pack(anchor="w", padx=10, pady=(0, 10))
+
         # 2. Identificadores Físicos
         ctk.CTkLabel(self.f_form, text="--- Identificadores Físicos ---", font=("Arial", 11, "bold"), text_color="#1f538d").pack(anchor="w", padx=10, pady=(10,5))
         self.ent_kilometraje = crear_campo("Kilometraje Actual:", "Ej: 45000")
@@ -1292,6 +1334,12 @@ class FlotaAutomotrizApp:
         self.ent_modelo.delete(0, tk.END)
         self.ent_anio.delete(0, tk.END)
         self.ent_color.delete(0, tk.END)
+        try:
+            self.ent_cel_marca.delete(0, tk.END)
+            self.ent_cel_imei.delete(0, tk.END)
+            self.ent_cel_linea.delete(0, tk.END)
+        except Exception:
+            pass
         self.ent_kilometraje.delete(0, tk.END)
         try:
             self.ent_km_aceite.delete(0, tk.END)
@@ -1543,6 +1591,15 @@ class FlotaAutomotrizApp:
         modelo = self.ent_modelo.get().strip()
         anio = self.ent_anio.get().strip()
         color = self.ent_color.get().strip()
+        # 📱 Celular asignado a la unidad (opcional). El IMEI se guarda solo con dígitos.
+        cel_marca = self.ent_cel_marca.get().strip()
+        cel_imei = normalizar_imei(self.ent_cel_imei.get())
+        cel_linea = self.ent_cel_linea.get().strip()
+        if cel_imei is None:
+            return messagebox.showwarning(
+                "IMEI inválido",
+                "El N° de IMEI debe tener exactamente 15 dígitos numéricos "
+                "(puede escribirlo con espacios o guiones).")
         kilometraje = self.ent_kilometraje.get().strip()
         motor = self.ent_motor.get().strip()
         carroceria = self.ent_carroceria.get().strip()
@@ -1619,6 +1676,16 @@ class FlotaAutomotrizApp:
         if not conn: return
         try:
             cursor = conn.cursor()
+            # 📱 El IMEI no puede estar asignado a otra unidad
+            if cel_imei:
+                cursor.execute(
+                    "SELECT placa FROM flota_vehiculos WHERE celular_imei = %s AND id <> %s",
+                    (cel_imei, self.id_edicion or 0))
+                otra = cursor.fetchone()
+                if otra:
+                    return messagebox.showwarning(
+                        "IMEI duplicado",
+                        f"El IMEI {cel_imei} ya está asignado a la unidad {otra[0]}.")
             if self.id_edicion:
                 cursor.execute("""
                     UPDATE flota_vehiculos SET 
@@ -1634,7 +1701,8 @@ class FlotaAutomotrizApp:
                     fecha_ultimo_general=%s, km_ultimo_general=%s,
                     bat_marca=%s, bat_modelo=%s,
                     neu_marca=%s, neu_modelo=%s, neu_medidas=%s, neu_km=%s, neu_fecha=%s,
-                    fec_aceite_caja=%s, km_ultimo_aceite_caja=%s
+                    fec_aceite_caja=%s, km_ultimo_aceite_caja=%s,
+                    celular_marca=%s, celular_imei=%s, celular_linea=%s
                     WHERE id=%s
                 """, (placa, marca, modelo, anio, color, kilometraje, motor, carroceria, combustible, 
                       emi_soat, venc_soat, emi_seguro, venc_seguro, rt, estado, categoria, titulo, 
@@ -1652,6 +1720,7 @@ class FlotaAutomotrizApp:
                       self._valor("ent_neu_marca"), self._valor("ent_neu_modelo"),
                       self._valor("ent_neu_medidas"), self._valor("ent_neu_km"), self._valor("ent_neu_fecha"),
                       fec_aceite_caja, km_aceite_caja,
+                      cel_marca, cel_imei, cel_linea,
                       self.id_edicion))
                 mensaje_exito = "Vehículo actualizado correctamente."
                 accion_auditoria = f"Actualizó datos del vehículo placa {placa}"
@@ -1671,8 +1740,9 @@ class FlotaAutomotrizApp:
                     fecha_ultimo_general, km_ultimo_general,
                     bat_marca, bat_modelo,
                     neu_marca, neu_modelo, neu_medidas, neu_km, neu_fecha,
-                    fec_aceite_caja, km_ultimo_aceite_caja)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    fec_aceite_caja, km_ultimo_aceite_caja,
+                    celular_marca, celular_imei, celular_linea)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """, (placa, marca, modelo, anio, color, kilometraje, motor, carroceria, combustible, 
                       emi_soat, venc_soat, emi_seguro, venc_seguro, rt, estado, categoria, titulo, 
                       fecha_titulo, ruta_final_archivo, fec_aceite, fec_correa, km_prox_correa, fec_gas, fec_compra_bat, 
@@ -1688,7 +1758,8 @@ class FlotaAutomotrizApp:
                       self._valor("ent_bat_marca"), self._valor("ent_bat_modelo"),
                       self._valor("ent_neu_marca"), self._valor("ent_neu_modelo"),
                       self._valor("ent_neu_medidas"), self._valor("ent_neu_km"), self._valor("ent_neu_fecha"),
-                      fec_aceite_caja, km_aceite_caja))
+                      fec_aceite_caja, km_aceite_caja,
+                      cel_marca, cel_imei, cel_linea))
                 mensaje_exito = "Vehículo registrado correctamente."
                 accion_auditoria = f"Registró nuevo vehículo placa {placa}"
 
@@ -1757,7 +1828,8 @@ class FlotaAutomotrizApp:
                 COALESCE(neu_marca, ''), COALESCE(neu_modelo, ''), COALESCE(neu_medidas, ''),
                 COALESCE(neu_km, ''), COALESCE(neu_fecha, ''),
                 COALESCE(fecha_ultimo_general, ''), COALESCE(km_ultimo_general, 0),
-                COALESCE(fec_aceite_caja, ''), COALESCE(km_ultimo_aceite_caja, 0)
+                COALESCE(fec_aceite_caja, ''), COALESCE(km_ultimo_aceite_caja, 0),
+                COALESCE(celular_marca, ''), COALESCE(celular_imei, ''), COALESCE(celular_linea, '')
                 FROM flota_vehiculos WHERE id = %s
             """, (vid,))
             r = cursor.fetchone()
@@ -1865,6 +1937,16 @@ class FlotaAutomotrizApp:
                         self.ent_fec_aceite_caja.insert(0, str(r[46]))
                     if r[47]:
                         self.ent_km_aceite_caja.insert(0, f"{float(r[47]):,.0f}")
+                except Exception:
+                    pass
+                # 📱 Celular de la unidad: r[48] marca, r[49] IMEI, r[50] línea.
+                try:
+                    if len(r) > 48 and r[48]:
+                        self.ent_cel_marca.insert(0, str(r[48]))
+                    if len(r) > 49 and r[49]:
+                        self.ent_cel_imei.insert(0, str(r[49]))
+                    if len(r) > 50 and r[50]:
+                        self.ent_cel_linea.insert(0, str(r[50]))
                 except Exception:
                     pass
                 self.actualizar_proximo_aceite()
