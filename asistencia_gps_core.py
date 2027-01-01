@@ -67,11 +67,13 @@ def asegurar_esquema_asistencia(conn) -> None:
             " actividad VARCHAR(30),"
             " foto_tablero_base64 TEXT,"
             " foto_tablero_en TIMESTAMPTZ,"
+            " tablero_obligatorio BOOLEAN NOT NULL DEFAULT TRUE,"
             " creado_en TIMESTAMPTZ NOT NULL DEFAULT now())",
             "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS placa VARCHAR(30)",
             "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS actividad VARCHAR(30)",
             "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_base64 TEXT",
             "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_en TIMESTAMPTZ",
+            "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS tablero_obligatorio BOOLEAN NOT NULL DEFAULT TRUE",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
             " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_dni_fecha "
