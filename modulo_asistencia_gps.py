@@ -178,6 +178,11 @@ class AsistenciaGPSApp(ctk.CTkFrame):
         ctk.CTkButton(pie, text="🔍 Ver detalle y selfie (doble clic en la fila)", width=330,
                       height=28, font=("Arial", 10, "bold"), fg_color="#34495e", hover_color="#2c3e50",
                       command=self._ver_detalle).pack(side="right")
+        if self._puede_editar():
+            ctk.CTkButton(pie, text="➕ Registrar llegada/salida (contingencia)", width=340,
+                          height=28, font=("Arial", 10, "bold"), fg_color="#b9770e",
+                          hover_color="#935f05",
+                          command=self._registrar_contingencia).pack(side="right", padx=(0, 8))
         ayuda = ("Regla: si el chofer marca una sola vez en el día, queda solo como llegada (sin salida).  "
                  "La placa y la actividad se eligen en la app después de la llegada y quedan para todo el día.")
         if self._puede_editar():
@@ -340,6 +345,30 @@ class AsistenciaGPSApp(ctk.CTkFrame):
                 eliminadas, ", ".join(str(x) for x in ids)))
         self.recargar()
         messagebox.showinfo("Asistencia GPS", "Se borraron %d marca(s)." % eliminadas, parent=self)
+
+    def _registrar_contingencia(self):
+        rol = self._rol_actual()
+        if not core.puede_editar_marcas(rol):
+            messagebox.showwarning(
+                "Permiso",
+                "Solo un Administrador o Super Administrador puede registrar marcas por contingencia.",
+                parent=self)
+            return
+        try:
+            import registro_contingencia_asistencia_gps
+            importlib.reload(registro_contingencia_asistencia_gps)
+            registro_contingencia_asistencia_gps.abrir_registro_contingencia(
+                padre=self.winfo_toplevel(),
+                usuario=self.usuario,
+                rol=rol,
+                al_guardar=self.recargar,
+                dni_inicial=self._dni_seleccionado(),
+            )
+        except Exception as e:
+            messagebox.showerror(
+                "Asistencia GPS",
+                "No se pudo abrir el registro por contingencia:\n%s" % e,
+                parent=self)
 
     def _dni_seleccionado(self):
         etiqueta = self.cmb_chofer.get().strip() if hasattr(self, "cmb_chofer") else ""
@@ -509,6 +538,11 @@ class AsistenciaGPSApp(ctk.CTkFrame):
             actividad_m = m.get("actividad") or resumen.get("actividad") or ("Pendiente" if resumen.get("actividad_pendiente") else "—")
             ctk.CTkLabel(info, text="#%d  ·  %s  ·  %s  ·  Placa %s  ·  Actividad %s" % (pos, core.hora_texto(m.get("fecha_hora")) or "—", etiqueta, placa_m, actividad_m),
                          font=("Arial", 13, "bold"), text_color="#1f538d", anchor="w").pack(anchor="w")
+            es_manual = core.es_marca_contingencia(m)
+            if es_manual:
+                ctk.CTkLabel(info, text="🛠️ Registro manual por contingencia (Flota)",
+                             font=("Arial", 10, "bold"), text_color="#b9770e",
+                             anchor="w").pack(anchor="w", pady=(2, 0))
             ctk.CTkLabel(info, text="📍 %s" % (m.get("ubicacion_nombre") or "—"),
                          font=("Arial", 11, "bold"), anchor="w").pack(anchor="w", pady=(3, 0))
             dist = m.get("distancia_metros")
@@ -519,12 +553,19 @@ class AsistenciaGPSApp(ctk.CTkFrame):
                 ("%.0f m" % float(radio)) if radio is not None else "—",
                 ("± %.0f m" % float(prec)) if prec is not None else "—")
             ctk.CTkLabel(info, text=linea, font=("Arial", 10), text_color="#5d6d7e", anchor="w").pack(anchor="w")
-            ctk.CTkLabel(info, text="Coordenadas: %.7f, %.7f" % (float(m.get("latitud") or 0), float(m.get("longitud") or 0)),
-                         font=("Arial", 10), text_color="#5d6d7e", anchor="w").pack(anchor="w")
+            lat_m = m.get("latitud")
+            lon_m = m.get("longitud")
+            if lat_m is None or lon_m is None:
+                ctk.CTkLabel(info, text="GPS: sin registro (marca manual)",
+                             font=("Arial", 10), text_color="#7f8c8d", anchor="w").pack(anchor="w")
+            else:
+                ctk.CTkLabel(info, text="Coordenadas: %.7f, %.7f" % (float(lat_m), float(lon_m)),
+                             font=("Arial", 10), text_color="#5d6d7e", anchor="w").pack(anchor="w")
             sim = m.get("similitud_facial")
-            ctk.CTkLabel(info, text="Reconocimiento facial: %s" % (
-                ("✓ %.1f%%" % (float(sim) * 100.0)) if sim is not None else "—"),
-                font=("Arial", 10, "bold"), text_color="#1e8449", anchor="w").pack(anchor="w", pady=(2, 0))
+            texto_facial = ("No verificado (registro manual)" if es_manual else
+                            (("✓ %.1f%%" % (float(sim) * 100.0)) if sim is not None else "—"))
+            ctk.CTkLabel(info, text="Reconocimiento facial: %s" % texto_facial,
+                         font=("Arial", 10, "bold"), text_color="#1e8449", anchor="w").pack(anchor="w", pady=(2, 0))
 
             tablero_b64 = (m.get("foto_tablero_base64") or "").strip()
             if tablero_b64:

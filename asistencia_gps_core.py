@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -51,8 +52,8 @@ def asegurar_esquema_asistencia(conn) -> None:
             " chofer_nombre VARCHAR(255) NOT NULL DEFAULT '',"
             " fecha_hora TIMESTAMPTZ NOT NULL DEFAULT now(),"
             " fecha_hora_cliente TIMESTAMPTZ,"
-            " latitud NUMERIC(12,8) NOT NULL,"
-            " longitud NUMERIC(12,8) NOT NULL,"
+            " latitud NUMERIC(12,8),"
+            " longitud NUMERIC(12,8),"
             " precision_gps NUMERIC(10,2),"
             " ubicacion_id INTEGER,"
             " ubicacion_nombre VARCHAR(150) DEFAULT '',"
@@ -74,6 +75,8 @@ def asegurar_esquema_asistencia(conn) -> None:
             "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_base64 TEXT",
             "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS foto_tablero_en TIMESTAMPTZ",
             "ALTER TABLE asistencia_marcaciones ADD COLUMN IF NOT EXISTS tablero_obligatorio BOOLEAN NOT NULL DEFAULT TRUE",
+            "ALTER TABLE asistencia_marcaciones ALTER COLUMN latitud DROP NOT NULL",
+            "ALTER TABLE asistencia_marcaciones ALTER COLUMN longitud DROP NOT NULL",
             "CREATE UNIQUE INDEX IF NOT EXISTS uq_asistencia_marcaciones_clave "
             " ON asistencia_marcaciones (clave_cliente) WHERE clave_cliente IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_asistencia_marcaciones_dni_fecha "
@@ -515,3 +518,123 @@ def eliminar_marcas(conn, ids) -> int:
         filas = cur.rowcount
     conn.commit()
     return filas
+
+
+# ---------------------------------------------------------------------------
+# Registro manual por contingencia (desde Flota)
+# ---------------------------------------------------------------------------
+PREFIJO_CLAVE_CONTINGENCIA = "flota-manual-"
+
+
+def listar_horarios_dia(conn, dni: str, dia: date) -> list[datetime]:
+    """Horarios (fecha_hora) de las marcas de un chofer en un día de Perú."""
+    dni_txt = str(dni or "").strip()
+    if not dni_txt or not isinstance(dia, date):
+        return []
+    inicio = datetime.combine(dia, datetime.min.time(), tzinfo=TZ_LIMA).astimezone(timezone.utc)
+    fin = inicio + timedelta(days=1)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT fecha_hora FROM asistencia_marcaciones "
+            "WHERE BTRIM(dni) = %s AND fecha_hora >= %s AND fecha_hora < %s "
+            "ORDER BY fecha_hora ASC, id ASC",
+            (dni_txt, inicio, fin),
+        )
+        return [r[0] for r in cur.fetchall() if isinstance(r[0], datetime)]
+
+
+def _hora_aware(valor: datetime) -> datetime:
+    if valor.tzinfo is None:
+        return valor.replace(tzinfo=timezone.utc)
+    return valor
+
+
+def previsualizar_marca_del_dia(horarios, nueva_fecha_hora) -> dict:
+    """Calcula qué papel tendrá una nueva marca dentro del día del chofer.
+
+    Se usa la misma regla del reporte: primera marca = llegada; última marca =
+    salida (solo si hay dos o más). Si la nueva marca empata en hora con una
+    existente, queda después de ella porque su id será mayor.
+    """
+    if not isinstance(nueva_fecha_hora, datetime):
+        raise ValueError("Falta la fecha y hora de la nueva marca.")
+    existentes = sorted(
+        _hora_aware(h) for h in (horarios or []) if isinstance(h, datetime))
+    nueva = _hora_aware(nueva_fecha_hora)
+    eventos = [(h, 0) for h in existentes] + [(nueva, 1)]
+    eventos.sort(key=lambda x: (x[0], x[1]))
+    idx = next(i for i, e in enumerate(eventos) if e[1] == 1)
+    ordenados = [e[0] for e in eventos]
+    total = len(ordenados)
+    if total == 1:
+        rol, tipo_esperado = "unica", "Llegada"
+    elif idx == 0:
+        rol, tipo_esperado = "llegada", "Llegada"
+    elif idx == total - 1:
+        rol, tipo_esperado = "salida", "Salida"
+    else:
+        rol, tipo_esperado = "intermedia", None
+    return {
+        "rol": rol,
+        "tipo_esperado": tipo_esperado,
+        "total": total,
+        "llegada_antes": existentes[0] if existentes else None,
+        "salida_antes": existentes[-1] if len(existentes) >= 2 else None,
+        "llegada_despues": ordenados[0],
+        "salida_despues": ordenados[-1] if total >= 2 else None,
+    }
+
+
+def crear_marca_contingencia(conn, *, dni, chofer_nombre, fecha_hora,
+                             placa=None, actividad=None, ubicacion_nombre=None,
+                             selfie_base64=None, foto_tablero_base64=None) -> int:
+    """Registra una marca manual desde Flota (contingencia).
+
+    No lleva GPS (latitud y longitud nulas), no tiene verificación facial y la
+    foto del tablero no es obligatoria. No modifica las demás marcas del día.
+    """
+    dni_txt = str(dni or "").strip()
+    nombre_txt = str(chofer_nombre or "").strip()
+    if not dni_txt:
+        raise ValueError("Falta el chofer.")
+    if not isinstance(fecha_hora, datetime):
+        raise ValueError("Falta la fecha y hora de la marca.")
+    if fecha_hora.tzinfo is None:
+        fecha_hora = fecha_hora.replace(tzinfo=TZ_LIMA)
+    selfie = str(selfie_base64 or "").strip() or None
+    tablero = str(foto_tablero_base64 or "").strip() or None
+    placa_txt = str(placa or "").strip() or None
+    actividad_txt = str(actividad or "").strip() or None
+    lugar_txt = str(ubicacion_nombre or "").strip() or None
+    clave = PREFIJO_CLAVE_CONTINGENCIA + uuid.uuid4().hex
+    foto_en = datetime.now(timezone.utc) if tablero else None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO asistencia_marcaciones "
+                "(dni, chofer_nombre, fecha_hora, latitud, longitud, precision_gps, "
+                " ubicacion_id, ubicacion_nombre, distancia_metros, radio_metros, "
+                " selfie_base64, selfie_mime, similitud_facial, verificado_facial, "
+                " clave_cliente, placa, actividad, foto_tablero_base64, foto_tablero_en, "
+                " tablero_obligatorio) "
+                "VALUES (%s, %s, %s, NULL, NULL, NULL, NULL, %s, NULL, NULL, %s, "
+                "        'image/jpeg', NULL, FALSE, %s, %s, %s, %s, %s, FALSE) "
+                "RETURNING id",
+                (dni_txt, nombre_txt, fecha_hora, lugar_txt, selfie, clave,
+                 placa_txt, actividad_txt, tablero, foto_en),
+            )
+            nuevo_id = int(cur.fetchone()[0])
+        conn.commit()
+        return nuevo_id
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+
+
+def es_marca_contingencia(marca) -> bool:
+    """True si la marca fue registrada manualmente desde Flota."""
+    clave = str((marca or {}).get("clave_cliente") or "")
+    return clave.startswith(PREFIJO_CLAVE_CONTINGENCIA)

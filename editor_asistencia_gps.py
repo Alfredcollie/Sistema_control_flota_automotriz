@@ -113,12 +113,15 @@ def _normalizar_actividad(valor):
     raise ValueError("La actividad debe ser Despacho, Producción o (sin actividad).")
 
 
-def validar_campos_marca(campos, ahora=None):
+def validar_campos_marca(campos, ahora=None, permitir_sin_gps=False):
     """Valida el formulario y devuelve las columnas listas para guardar.
 
     `campos` usa las claves: fecha, hora, placa, actividad, latitud, longitud,
     precision_gps, ubicacion_id, ubicacion_nombre, distancia_metros,
     radio_metros, selfie_cambiada y selfie_base64.
+
+    `permitir_sin_gps` se usa con las marcas manuales por contingencia: si la
+    latitud y la longitud están vacías, se guardan como NULL (sin GPS).
     """
     if ahora is None:
         ahora = datetime.now(core.TZ_LIMA)
@@ -131,8 +134,14 @@ def validar_campos_marca(campos, ahora=None):
     if fecha_hora > ahora + timedelta(minutes=2):
         raise ValueError("La fecha y hora de la marca no puede ser futura.")
 
-    latitud = _parsear_float(campos.get("latitud"), "La latitud", -90.0, 90.0, obligatorio=True)
-    longitud = _parsear_float(campos.get("longitud"), "La longitud", -180.0, 180.0, obligatorio=True)
+    lat_txt = str(campos.get("latitud") or "").strip()
+    lon_txt = str(campos.get("longitud") or "").strip()
+    if permitir_sin_gps and not lat_txt and not lon_txt:
+        latitud = None
+        longitud = None
+    else:
+        latitud = _parsear_float(lat_txt, "La latitud", -90.0, 90.0, obligatorio=True)
+        longitud = _parsear_float(lon_txt, "La longitud", -180.0, 180.0, obligatorio=True)
     precision = _parsear_float(campos.get("precision_gps"), "La precisión GPS", 0.0, 99999.0)
     distancia = _parsear_float(campos.get("distancia_metros"), "La distancia", 0.0, None)
     radio = _parsear_float(campos.get("radio_metros"), "El radio", 0.0, None)
@@ -897,8 +906,12 @@ class EditorMarcaDia(ctk.CTkToplevel):
             "selfie_cambiada": self._selfie_cambio is not None,
             "selfie_base64": self._selfie_cambio if isinstance(self._selfie_cambio, str) else "",
         }
+        sin_gps = bool(
+            self._seleccionada is not None
+            and (self._seleccionada.get("latitud") is None
+                 or self._seleccionada.get("longitud") is None))
         try:
-            valores = validar_campos_marca(campos)
+            valores = validar_campos_marca(campos, permitir_sin_gps=sin_gps)
         except ValueError as e:
             messagebox.showwarning("Revisar datos", str(e), parent=self)
             return
