@@ -634,7 +634,8 @@ class ChoferesApp:
                     "ALTER TABLE choferes ADD COLUMN talla_casaca VARCHAR(20) DEFAULT ''",
                     "ALTER TABLE choferes ADD COLUMN banco VARCHAR(80) DEFAULT ''",
                     "ALTER TABLE choferes ADD COLUMN cuenta_bancaria VARCHAR(40) DEFAULT ''",
-                    "ALTER TABLE choferes ADD COLUMN cci VARCHAR(30) DEFAULT ''"
+                    "ALTER TABLE choferes ADD COLUMN cci VARCHAR(30) DEFAULT ''",
+                    "ALTER TABLE choferes ADD COLUMN IF NOT EXISTS es_descansero BOOLEAN NOT NULL DEFAULT FALSE"
                 ]
                 
                 for query in columnas_nuevas:
@@ -1191,6 +1192,22 @@ class ChoferesApp:
         self.cmb_movil.pack(fill="x", padx=10, pady=(0, 10))
         self.cargar_moviles_disponibles()
 
+        # Chofer descansero: la app no le aplica el móvil asignado y, al
+        # iniciar su jornada, elige una unidad operativa que aún no haya
+        # sido tomada ese día.
+        self.var_descansero = tk.BooleanVar(value=False)
+        self.chk_descansero = ctk.CTkCheckBox(
+            self.f_form, text="Chofer descansero", variable=self.var_descansero,
+            font=("Arial", 11, "bold"))
+        self.chk_descansero.pack(anchor="w", padx=10, pady=(0, 2))
+        ctk.CTkLabel(
+            self.f_form,
+            text="Si está marcado, la app no aplica su móvil asignado: al iniciar la "
+                 "jornada el chofer escoge, en un desplegable, una unidad operativa "
+                 "que aún no haya sido tomada ese día.",
+            font=("Arial", 9, "italic"), text_color="#7f8c8d",
+            wraplength=290, justify="left").pack(anchor="w", padx=10, pady=(0, 10))
+
         self.ent_salud_num = crear_campo("N° Seguro de Salud (EsSalud/EPS):", "Código del seguro")
         self.ent_salud_venc = crear_campo_fecha("Vencimiento Seguro Salud:")
         
@@ -1306,7 +1323,8 @@ class ChoferesApp:
         # 📋 Columnas del padrón: DNI/C.E., Nombre y Apellido, Teléfono,
         # Fin de Contrato, Vencimiento del Carné de Salud y Estado.
         # ("id" se mantiene oculto porque se usa internamente para editar/eliminar)
-        columnas = ("id", "dni", "nombres", "telefono", "fin_contrato", "sanidad_venc", "estado")
+        columnas = ("id", "dni", "nombres", "telefono", "fin_contrato", "sanidad_venc",
+                    "estado", "descansero")
         self.tabla = ttk.Treeview(f_tabla, columns=columnas, show="headings")
         self.tabla.heading("id", text="ID")
         self.tabla.heading("dni", text="DNI / C.E.")
@@ -1315,6 +1333,7 @@ class ChoferesApp:
         self.tabla.heading("fin_contrato", text="Fin de Contrato")
         self.tabla.heading("sanidad_venc", text="Venc. Carné de Salud")
         self.tabla.heading("estado", text="Estado")
+        self.tabla.heading("descansero", text="Descansero")
 
         self.tabla.column("id", width=0, stretch=tk.NO)
         self.tabla.column("dni", width=105, anchor="center")
@@ -1323,9 +1342,10 @@ class ChoferesApp:
         self.tabla.column("fin_contrato", width=110, anchor="center")
         self.tabla.column("sanidad_venc", width=140, anchor="center")
         self.tabla.column("estado", width=90, anchor="center")
+        self.tabla.column("descansero", width=85, anchor="center")
 
         self.tabla.config(displaycolumns=("dni", "nombres", "telefono", "fin_contrato",
-                                          "sanidad_venc", "estado"))
+                                          "sanidad_venc", "estado", "descansero"))
 
         # Colores de aviso: estado inactivo/suspendido y contrato por vencer/vencido
         self.tabla.tag_configure("inactivo", foreground="#c0392b")
@@ -1565,6 +1585,7 @@ class ChoferesApp:
         self.ent_cci.delete(0, tk.END)
         self.cmb_estado.set("Activo")
         self._estado_anterior = "Activo"
+        self.var_descansero.set(False)
         self._observacion_estado = ""
         self._actualizar_lbl_observacion()
         
@@ -1605,13 +1626,13 @@ class ChoferesApp:
         filtro = self.ent_buscar.get().strip().lower()
         offset = (self.pagina_actual - 1) * self.registros_por_pagina
         
-        clave_cache = f"choferes_v2_{filtro}_pag_{self.pagina_actual}"
+        clave_cache = f"choferes_v3_{filtro}_pag_{self.pagina_actual}"
         datos = cache_sistema.obtener(clave_cache)
         
         if datos is not None:
             self._pintar_datos(datos)
         else:
-            self.tabla.insert("", tk.END, values=("", "", "Cargando datos...", "", "", "", ""))
+            self.tabla.insert("", tk.END, values=("", "", "Cargando datos...", "", "", "", "", ""))
 
             # El hilo solo consulta la base de datos: el pintado se hace desde el
             # hilo principal (en macOS, tocar Tk desde otro hilo congela la app).
@@ -1627,13 +1648,14 @@ class ChoferesApp:
                     if filtro:
                         cursor.execute("""
                             SELECT id, dni, nombres, telefono, fecha_fin_contrato,
-                                   COALESCE(carnet_sanidad_venc, ''), estado
+                                   COALESCE(carnet_sanidad_venc, ''), estado,
+                                   COALESCE(es_descansero, FALSE)
                             FROM choferes 
                             WHERE dni ILIKE %s OR nombres ILIKE %s OR licencia ILIKE %s OR movil_asignado ILIKE %s
                             ORDER BY nombres ASC LIMIT %s OFFSET %s
                         """, (f"%{filtro}%", f"%{filtro}%", f"%{filtro}%", f"%{filtro}%", self.registros_por_pagina, offset))
                     else:
-                        cursor.execute("SELECT id, dni, nombres, telefono, fecha_fin_contrato, COALESCE(carnet_sanidad_venc, ''), estado FROM choferes ORDER BY nombres ASC LIMIT %s OFFSET %s", (self.registros_por_pagina, offset))
+                        cursor.execute("SELECT id, dni, nombres, telefono, fecha_fin_contrato, COALESCE(carnet_sanidad_venc, ''), estado, COALESCE(es_descansero, FALSE) FROM choferes ORDER BY nombres ASC LIMIT %s OFFSET %s", (self.registros_por_pagina, offset))
                     
                     datos_db = cursor.fetchall()
                     cache_sistema.guardar(clave_cache, datos_db)
@@ -1671,10 +1693,17 @@ class ChoferesApp:
         hoy = datetime.now()
         for r in datos:
             valores = tuple(r)
-            if len(valores) < 7:                     # por si llega una fila antigua
-                valores = valores + ("",) * (7 - len(valores))
+            if len(valores) < 8:                     # por si llega una fila antigua
+                valores = valores + ("",) * (8 - len(valores))
             etiquetas = []
             # 0=id  1=dni  2=nombres  3=telefono  4=fin de contrato  5=venc. carné de salud  6=estado
+            # 7=descansero
+            lista_valores = list(valores)
+            _desc = lista_valores[7]
+            if isinstance(_desc, str):
+                _desc = _desc.strip().lower() in ("true", "t", "1", "sí", "si", "s")
+            lista_valores[7] = "Sí" if bool(_desc) else "—"
+            valores = tuple(lista_valores)
             estado = str(valores[6] or "").strip().lower()
             if estado == "inactivo":
                 etiquetas.append("inactivo")
@@ -1747,6 +1776,7 @@ class ChoferesApp:
         cuenta_bancaria = self.ent_cuenta.get().strip()
         cci = self.ent_cci.get().strip()
         estado = self.cmb_estado.get()
+        es_descansero = bool(self.var_descansero.get())
         observacion = (self._observacion_estado or "").strip()
 
         if not dni or not nombres:
@@ -1835,11 +1865,14 @@ class ChoferesApp:
         try:
             cursor = conn.cursor()
             estado_previo = None
+            descansero_previo = False
             if self.id_edicion:
-                cursor.execute("SELECT COALESCE(estado, 'Activo') FROM choferes WHERE id=%s",
+                cursor.execute("SELECT COALESCE(estado, 'Activo'), COALESCE(es_descansero, FALSE) "
+                               "FROM choferes WHERE id=%s",
                                (self.id_edicion,))
                 _fila_estado = cursor.fetchone()
                 estado_previo = str(_fila_estado[0] or "Activo") if _fila_estado else None
+                descansero_previo = bool(_fila_estado[1]) if _fila_estado else False
                 cursor.execute("""
                     UPDATE choferes SET 
                     dni=%s, nombres=%s, ruc=%s, telefono=%s, correo=%s, licencia=%s, 
@@ -1851,17 +1884,20 @@ class ChoferesApp:
                     licencia2=%s, categoria_licencia2=%s, vencimiento_licencia2=%s,
                     telefono_emergencia=%s, contacto_emergencia_nombre=%s,
                     talla_polo=%s, talla_casaca=%s,
-                    banco=%s, cuenta_bancaria=%s, cci=%s
+                    banco=%s, cuenta_bancaria=%s, cci=%s, es_descansero=%s
                     WHERE id=%s
                 """, (dni, nombres, ruc, tel, correo, licencia, cat, venc, estado,
                       direccion, fec_nac, sexo, hijos, movil, salud_num, salud_venc, vida_num, vida_venc,
                       json_rutas_finales, ini_contrato, fin_contrato, observacion,
                       sanidad_num, sanidad_emision, sanidad_venc, licencia2, cat2, venc2, tel_emergencia,
                       nombre_emergencia, talla_polo, talla_casaca,
-                      banco, cuenta_bancaria, cci, self.id_edicion))
+                      banco, cuenta_bancaria, cci, es_descansero, self.id_edicion))
                 detalle_estado = f" — marcado INACTIVO. Motivo: {observacion}" if estado == "Inactivo" else ""
+                detalle_desc = ""
+                if es_descansero != descansero_previo:
+                    detalle_desc = " — marcado como descansero" if es_descansero else " — ya no es descansero"
                 registrar_auditoria(self.usuario_activo, "Choferes",
-                                    f"Actualizó datos de {nombres}{detalle_estado}"[:240])
+                                    f"Actualizó datos de {nombres}{detalle_estado}{detalle_desc}"[:240])
                 messagebox.showinfo("Éxito", "Datos actualizados correctamente.")
             else:
                 cursor.execute("SELECT id FROM choferes WHERE dni = %s", (dni,))
@@ -1875,17 +1911,18 @@ class ChoferesApp:
                     fecha_inicio_contrato, fecha_fin_contrato, observacion_estado,
                     carnet_sanidad_num, carnet_sanidad_emision, carnet_sanidad_venc, licencia2, categoria_licencia2,
                     vencimiento_licencia2, telefono_emergencia, contacto_emergencia_nombre,
-                    talla_polo, talla_casaca, banco, cuenta_bancaria, cci)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    talla_polo, talla_casaca, banco, cuenta_bancaria, cci, es_descansero)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """, (dni, nombres, ruc, tel, correo, licencia, cat, venc, estado,
                       direccion, fec_nac, sexo, hijos, movil, salud_num, salud_venc, vida_num, vida_venc,
                       json_rutas_finales, ini_contrato, fin_contrato, observacion,
                       sanidad_num, sanidad_emision, sanidad_venc, licencia2, cat2, venc2, tel_emergencia,
                       nombre_emergencia, talla_polo, talla_casaca,
-                      banco, cuenta_bancaria, cci))
+                      banco, cuenta_bancaria, cci, es_descansero))
                 detalle_estado = f" — INACTIVO. Motivo: {observacion}" if estado == "Inactivo" else ""
+                detalle_desc = " — marcado como descansero" if es_descansero else ""
                 registrar_auditoria(self.usuario_activo, "Choferes",
-                                    f"Registró nuevo conductor/personal: {nombres}{detalle_estado}"[:240])
+                                    f"Registró nuevo conductor/personal: {nombres}{detalle_estado}{detalle_desc}"[:240])
                 messagebox.showinfo("Éxito", "Personal registrado correctamente.")
             
             try:
@@ -1944,7 +1981,8 @@ class ChoferesApp:
                 carnet_sanidad_num, carnet_sanidad_venc, licencia2, categoria_licencia2,
                 vencimiento_licencia2, telefono_emergencia, contacto_emergencia_nombre,
                 talla_polo, talla_casaca, COALESCE(carnet_sanidad_emision, ''),
-                COALESCE(banco, ''), COALESCE(cuenta_bancaria, ''), COALESCE(cci, '')
+                COALESCE(banco, ''), COALESCE(cuenta_bancaria, ''), COALESCE(cci, ''),
+                COALESCE(es_descansero, FALSE)
                 FROM choferes WHERE id = %s
             """, (vid,))
             r = cursor.fetchone()
@@ -1988,6 +2026,7 @@ class ChoferesApp:
                     self.cmb_banco.set(r[33] if r[33] in BANCOS_PERU else "Otro / Efectivo")
                 self.ent_cuenta.insert(0, r[34] if len(r) > 34 and r[34] else "")
                 self.ent_cci.insert(0, r[35] if len(r) > 35 and r[35] else "")
+                self.var_descansero.set(bool(r[36]) if len(r) > 36 and r[36] else False)
                 self.ent_ini_contrato.insert(0, r[20] if len(r) > 20 and r[20] else "")
                 self.ent_fin_contrato.insert(0, r[21] if len(r) > 21 and r[21] else "")
                 self._observacion_estado = (r[22] or "") if len(r) > 22 else ""
@@ -2211,4 +2250,3 @@ def actualizar_documento_chofer(id_chofer, clave, fecha_realizado=None, vencimie
         return False, str(e)
     finally:
         liberar_conexion(conn)
-
